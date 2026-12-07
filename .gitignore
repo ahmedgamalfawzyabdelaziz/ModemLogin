@@ -1,0 +1,14 @@
+# build output
+build/
+*.apk
+*.apk.idsig
+# never commit signing material
+keystore.jks
+signing.env
+# test fixtures: local mock-server key material, regenerate with test/make-cert.sh
+test/srv.p12
+test/k.pem
+test/c.pem
+test/out/
+test/out*/
+*.log

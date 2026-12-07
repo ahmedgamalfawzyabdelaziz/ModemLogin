@@ -1,0 +1,1400 @@
+package com.ahmed.modemlogin;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.net.Uri;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.animation.DecelerateInterpolator;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.zip.GZIPInputStream;
+
+/**
+ * One screen: the modem page, edge to edge. Everything else - connection state, saved login,
+ * diagnostics, reconnect - lives behind the small gear in the corner.
+ */
+public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
+
+    /** Set once the current document is painted and shown, so it happens once per page. */
+    private boolean pageShown;
+
+    private static final String HOST = "192.168.1.1";
+    private static final String LOCAL = "http://127.0.0.1:";
+    private static final int SHEET_ANIM_MS = 220;
+
+    private volatile LegacyTlsProxy proxy;
+    private volatile int port;
+    private Prefs prefs;
+    private CredentialStore store;
+
+    private FrameLayout root;
+    private WebView web;
+    private View splash;
+    private ConnectView connect;
+    private StatusStrip strip;
+    private Switch darkSwitch, animSwitch, stripSwitch;
+    private boolean connected;
+    private String lastSpeed;
+    private View errorCard;
+    private TextView errorText;
+    private View sheetRoot;
+    private View scrim;
+    private LinearLayout panel;
+    private TextView statusLine;
+    private TextView note;
+    private TextView cacheInfo;
+    private String lastOkAt;
+    private EditText userField;
+    private EditText passField;
+    private Switch autoSwitch;
+    private TextView plainRow;
+    private LinearLayout speedCard;
+    private LinearLayout netCard;
+    private TextView speedText;
+    private View speedRow;
+    private View netRow;
+    private boolean speedBusy;
+    private boolean netBusy;
+    private LinearLayout auditCard;
+    private View auditRow;
+    private boolean auditBusy;
+    private View diagOverlay;
+    private View logOverlay;
+    private TextView logText;
+    private ScrollView logScroll;
+    private TextView diagText;
+
+    private boolean starting;
+    private boolean sheetOpen;
+    private boolean tlsFailedOnce;
+    private String bcError;
+    private String bcVersion;
+    private String lastAutoUrl;
+    private long lastAutoAt;
+
+    private float density;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        density = getResources().getDisplayMetrics().density;
+        AppLog.init(new File(getFilesDir(), "modem.log"));
+        clearSharedLogs();
+        AppLog.i("app", "start version 3.1 (18) on Android " + Build.VERSION.RELEASE);
+        prefs = new Prefs(this);
+        store = new CredentialStore(this);
+        buildUi();
+        startWork();
+    }
+
+    private int dp(float v) { return Math.round(v * density); }
+
+    private int col(int id) { return getColor(id); }
+
+    // ------------------------------------------------------------------ ui
+
+    private void buildUi() {
+        root = new FrameLayout(this);
+        root.setBackgroundColor(col(R.color.bg));
+
+        web = new WebView(this);
+        web.setVisibility(View.INVISIBLE);
+        noAutofill(web);
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setSaveFormData(false);
+        s.setSavePassword(false);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setBuiltInZoomControls(true);
+        s.setDisplayZoomControls(false);
+        // The page is laid out at the phone's own width at scale 1, from the viewport the proxy
+        // puts at the top of every HTML document (LegacyTlsProxy.FIT). Without it WebView falls back
+        // to a 980 px layout shrunk to fit the screen, which is the small text and the dead band.
+        s.setUseWideViewPort(true);
+        s.setLoadWithOverviewMode(false);
+        // A short page leaves the WebView's own background showing underneath it.
+        web.setBackgroundColor(col(R.color.bg));
+        AppLog.i("app", "start: page fitted to "
+                + Math.round(getResources().getDisplayMetrics().widthPixels / density)
+                + " dp wide, android " + Build.VERSION.RELEASE);
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
+                pageShown = false;
+            }
+
+            @Override
+            public void onPageFinished(WebView v, String url) {
+                if (url == null || !url.startsWith(LOCAL)) return;
+                showPage();
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView v, WebResourceRequest r, WebResourceResponse e) {
+                int code = e.getStatusCode();
+                if (r.isForMainFrame() && code >= 400 && code != 502 && code != 400) showError(R.string.err_generic);
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                return !"127.0.0.1".equals(r.getUrl().getHost());
+            }
+        });
+        root.addView(web, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // the connect screen: the router draws its own signal while the page is being reached
+        FrameLayout sp = new FrameLayout(this);
+        sp.setBackgroundColor(col(R.color.bg));
+        connect = new ConnectView(this);
+        connect.setInk(col(R.color.accent), col(R.color.text_dim), col(R.color.bad));
+        sp.addView(connect, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView caption = new TextView(this);
+        caption.setText(R.string.connect_caption);
+        caption.setTextSize(14);
+        caption.setTextColor(col(R.color.text_dim));
+        caption.setGravity(Gravity.CENTER);
+        caption.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        FrameLayout.LayoutParams capLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        capLp.bottomMargin = dp(96);
+        sp.addView(caption, capLp);
+        splash = sp;
+        root.addView(splash, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // error card
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setBackgroundResource(R.drawable.card_bg);
+        card.setPadding(dp(26), dp(28), dp(26), dp(20));
+        card.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        errorText = new TextView(this);
+        errorText.setTextSize(16);
+        errorText.setTextColor(col(R.color.text));
+        errorText.setGravity(Gravity.CENTER);
+        errorText.setLineSpacing(dp(4), 1f);
+        card.addView(errorText, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView retry = pill(getString(R.string.act_retry), R.drawable.btn_primary, R.color.accent_ink);
+        retry.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { retryNow(); }
+        });
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        rlp.topMargin = dp(20);
+        card.addView(retry, rlp);
+        TextView diagLink = link(getString(R.string.act_diagnostics));
+        diagLink.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showDiagnostics(); }
+        });
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp.topMargin = dp(14);
+        card.addView(diagLink, dlp);
+        errorCard = card;
+        errorCard.setVisibility(View.GONE);
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        clp.leftMargin = dp(28);
+        clp.rightMargin = dp(28);
+        root.addView(errorCard, clp);
+
+        // the gear
+        final GearView gear = new GearView(this);
+        gear.setInk(col(R.color.gear));
+        gear.setAlpha(0.45f);
+        gear.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { openSheet(); }
+        });
+        FrameLayout.LayoutParams glp = new FrameLayout.LayoutParams(dp(44), dp(44),
+                Gravity.BOTTOM | Gravity.END);
+        glp.rightMargin = dp(12);
+        glp.bottomMargin = dp(12);
+        root.addView(gear, glp);
+
+        buildStrip();
+
+        buildSheet();
+        buildDiagnostics();
+        buildLog();
+
+        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                web.setPadding(0, insets.getSystemWindowInsetTop(), 0, 0);
+                return insets;
+            }
+        });
+
+        setContentView(root);
+    }
+
+    private TextView pill(String label, int bg, int inkColor) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextSize(15);
+        t.setGravity(Gravity.CENTER);
+        t.setTextColor(col(inkColor));
+        t.setBackgroundResource(bg);
+        t.setClickable(true);
+        t.setFocusable(true);
+        return t;
+    }
+
+    private TextView link(String label) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextSize(13);
+        t.setTextColor(col(R.color.accent));
+        t.setPadding(dp(8), dp(4), dp(8), dp(4));
+        t.setClickable(true);
+        t.setFocusable(true);
+        return t;
+    }
+
+    private void buildSheet() {
+        sheetRoot = new FrameLayout(this);
+        sheetRoot.setVisibility(View.GONE);
+
+        scrim = new View(this);
+        scrim.setBackgroundColor(col(R.color.scrim));
+        scrim.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { closeSheet(); }
+        });
+        ((FrameLayout) sheetRoot).addView(scrim, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundResource(R.drawable.sheet_bg);
+        panel.setPadding(dp(20), dp(10), dp(20), dp(20));
+        panel.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        scroll.addView(panel, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View handle = new View(this);
+        handle.setBackgroundResource(R.drawable.handle);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(36), dp(4));
+        hlp.gravity = Gravity.CENTER_HORIZONTAL;
+        hlp.topMargin = dp(2);
+        hlp.bottomMargin = dp(16);
+        panel.addView(handle, hlp);
+
+        statusLine = new TextView(this);
+        statusLine.setTextSize(16);
+        statusLine.setTextColor(col(R.color.text));
+        statusLine.setText(R.string.status_offline);
+        panel.addView(statusLine);
+
+        panel.addView(sectionLabel(R.string.section_settings));
+
+        userField = field(R.string.field_user, false);
+        panel.addView(userField);
+        passField = field(R.string.field_pass, true);
+        panel.addView(passField);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        TextView save = pill(getString(R.string.act_save), R.drawable.btn_primary, R.color.accent_ink);
+        save.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { saveLogin(); }
+        });
+        TextView forget = pill(getString(R.string.act_forget), R.drawable.btn_ghost, R.color.text_dim);
+        forget.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { forgetLogin(); }
+        });
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(dp(96), dp(44));
+        flp.setMarginStart(dp(10));
+        actions.addView(save, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        actions.addView(forget, flp);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.topMargin = dp(14);
+        panel.addView(actions, alp);
+
+        LinearLayout autoRow = new LinearLayout(this);
+        autoRow.setOrientation(LinearLayout.HORIZONTAL);
+        autoRow.setGravity(Gravity.CENTER_VERTICAL);
+        autoRow.setPadding(0, dp(16), 0, 0);
+        TextView autoLabel = new TextView(this);
+        autoLabel.setText(R.string.auto_login);
+        autoLabel.setTextSize(15);
+        autoLabel.setTextColor(col(R.color.text));
+        autoRow.addView(autoLabel, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        autoSwitch = new Switch(this);
+        autoSwitch.setChecked(prefs.autoLogin());
+        autoSwitch.setThumbTintList(android.content.res.ColorStateList.valueOf(col(R.color.accent)));
+        autoSwitch.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                prefs.setAutoLogin(on);
+                note.setVisibility(View.INVISIBLE);
+            }
+        });
+        autoRow.addView(autoSwitch);
+        panel.addView(autoRow);
+
+        panel.addView(switchRow(R.string.connect_anim, prefs.connectAnim(),
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                prefs.setConnectAnim(on);
+                AppLog.i("feature", "connect animation " + (on ? "on" : "off"));
+            }
+        }));
+        panel.addView(switchRow(R.string.status_strip, prefs.statusStrip(),
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                prefs.setStatusStrip(on);
+                if (strip != null) {
+                    strip.setVisibility(on ? View.VISIBLE : View.GONE);
+                    if (!on) strip.hide();
+                }
+                AppLog.i("feature", "status strip " + (on ? "on" : "off"));
+            }
+        }));
+
+        cacheInfo = new TextView(this);
+        cacheInfo.setTextSize(12);
+        cacheInfo.setTextColor(col(R.color.text_dim));
+        cacheInfo.setPadding(0, dp(14), 0, 0);
+        cacheInfo.setText(R.string.cache_off);
+        panel.addView(cacheInfo);
+
+        panel.addView(row(R.string.clear_cache, new View.OnClickListener() {
+            public void onClick(View v) {
+                LegacyTlsProxy p = proxy;
+                long freed = p == null ? 0 : p.clearCaches();
+                updateCacheInfo();
+                String mb = String.format(java.util.Locale.US, "%.1f", freed / (1024.0 * 1024.0));
+                Toast.makeText(MainActivity.this, getString(R.string.cache_cleared, mb), Toast.LENGTH_SHORT).show();
+                AppLog.i("cache", "user cleared the cache: " + freed + " bytes");
+            }
+        }));
+
+        note = new TextView(this);
+        note.setTextSize(13);
+        note.setTextColor(col(R.color.text_dim));
+        note.setPadding(0, dp(10), 0, 0);
+        note.setVisibility(View.INVISIBLE);
+        panel.addView(note);
+
+        panel.addView(divider());
+
+        panel.addView(row(R.string.act_reconnect, new View.OnClickListener() {
+            public void onClick(View v) { closeSheet(); retryNow(); }
+        }));
+
+        panel.addView(divider());
+
+        speedRow = row(R.string.act_speed, new View.OnClickListener() {
+            public void onClick(View v) { runSpeedTest(); }
+        });
+        panel.addView(speedRow);
+        speedCard = resultCard();
+        speedText = cardLine();
+        speedCard.addView(speedText);
+        panel.addView(speedCard);
+
+        netRow = row(R.string.act_network, new View.OnClickListener() {
+            public void onClick(View v) { runNetworkCheck(); }
+        });
+        panel.addView(netRow);
+        netCard = resultCard();
+        panel.addView(netCard);
+
+        auditRow = row(R.string.act_settings_audit, new View.OnClickListener() {
+            public void onClick(View v) { runSettingsAudit(); }
+        });
+        panel.addView(auditRow);
+        auditCard = resultCard();
+        panel.addView(auditCard);
+
+        panel.addView(divider());
+
+        panel.addView(row(R.string.act_diagnostics, new View.OnClickListener() {
+            public void onClick(View v) { showDiagnostics(); }
+        }));
+        panel.addView(row(R.string.act_log, new View.OnClickListener() {
+            public void onClick(View v) { showLog(); }
+        }));
+        plainRow = row(R.string.act_plain, new View.OnClickListener() {
+            public void onClick(View v) { confirmPlain(); }
+        });
+        plainRow.setTextColor(col(R.color.text_dim));
+        plainRow.setVisibility(View.GONE);
+        panel.addView(plainRow);
+
+        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM);
+        ((FrameLayout) sheetRoot).addView(scroll, plp);
+        root.addView(sheetRoot, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void buildStrip() {
+        strip = new StatusStrip(this);
+        strip.setOnRefresh(new Runnable() {
+            public void run() { runSpeedTest(); }
+        });
+        strip.setVisibility(prefs.statusStrip() ? View.VISIBLE : View.GONE);
+        root.addView(strip, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        updateStrip();
+    }
+
+    /** One short form of the connection, e.g. "Platform TLSv1", for the strip and the widget. */
+    private String specShort() {
+        LegacyTlsProxy p = proxy;
+        String spec = p == null ? null : p.currentSpec();
+        if (spec == null) return null;
+        String[] parts = spec.split("\\|");
+        if (parts.length < 2) return spec;
+        return parts[0] + " " + parts[1];
+    }
+
+    private void updateStrip() {
+        if (strip == null) return;
+        String shortSpec = specShort();
+        String head = connected
+                ? getString(R.string.strip_state_on, shortSpec == null ? "" : " — " + shortSpec)
+                : getString(R.string.strip_state_off);
+        strip.setLines(head, lastSpeed == null
+                ? getString(R.string.strip_no_speed)
+                : getString(R.string.strip_speed, lastSpeed));
+    }
+
+    private LinearLayout switchRow(int labelRes, boolean value,
+            android.widget.CompoundButton.OnCheckedChangeListener l) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        row.setPadding(0, dp(12), 0, 0);
+        TextView label = new TextView(this);
+        label.setText(labelRes);
+        label.setTextSize(15);
+        label.setTextColor(col(R.color.text));
+        row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch sw = new Switch(this);
+        sw.setChecked(value);
+        sw.setThumbTintList(android.content.res.ColorStateList.valueOf(col(R.color.accent)));
+        sw.setOnCheckedChangeListener(l);
+        row.addView(sw);
+        return row;
+    }
+
+    /** How much the disk cache is holding, in the sheet, so مسح الكاش has a number next to it. */
+    private void updateCacheInfo() {
+        if (cacheInfo == null) return;
+        LegacyTlsProxy p = proxy;
+        DiskCache d = p == null ? null : p.diskCache();
+        cacheInfo.setText(d == null ? getString(R.string.cache_off) : getString(R.string.cache_info, d.describe()));
+    }
+
+    private void showPage() {
+        if (pageShown || isFinishing()) return;
+        pageShown = true;
+        hideSplash();
+        if (web != null) web.setVisibility(View.VISIBLE);
+        autofill();
+        AppLog.i("app", "page shown");
+    }
+
+    private LinearLayout resultCard() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundResource(R.drawable.field_bg);
+        box.setPadding(dp(14), dp(12), dp(14), dp(12));
+        box.setVisibility(View.GONE);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(4);
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    private TextView cardLine() {
+        TextView t = new TextView(this);
+        t.setTextSize(15);
+        t.setTextColor(col(R.color.text));
+        return t;
+    }
+
+    // ------------------------------------------------------------------ speed test
+
+    private void runSpeedTest() {
+        if (speedBusy) return;
+        speedBusy = true;
+        speedCard.setVisibility(View.VISIBLE);
+        speedRow.setAlpha(0.5f);
+        speedText.setTextColor(col(R.color.text_dim));
+        speedText.setText(R.string.speed_running);
+        new Thread(new Runnable() {
+            public void run() {
+                final NetTools.Speed s = NetTools.speedTest(25000000L, 7000L);
+                AppLog.i("speed", s.ok
+                        ? Bidi.ltr(String.format(java.util.Locale.US, "%.1f Mbps", s.mbps)) + ", "
+                                + Bidi.ltr(String.format(java.util.Locale.US, "%d ms", s.latencyMs)) + ", "
+                                + Bidi.ltr(String.format(java.util.Locale.US, "%d bytes", s.bytes))
+                        : "speed test failed");
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        speedBusy = false;
+                        speedRow.setAlpha(1f);
+                        if (s.ok) {
+                            lastSpeed = Bidi.ltr(String.format(java.util.Locale.US, "%.1f Mbps", s.mbps))
+                                    + " · " + Bidi.ltr(String.format(java.util.Locale.US, "%d ms", s.latencyMs));
+                            updateStrip();
+                            speedText.setTextColor(col(R.color.text));
+                            speedText.setText(getString(R.string.speed_result,
+                                    String.format(java.util.Locale.US, "%.1f", s.mbps), s.latencyMs));
+                        } else {
+                            speedText.setTextColor(col(R.color.text_dim));
+                            speedText.setText(R.string.speed_failed);
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    // ------------------------------------------------------------------ network check
+
+    private void runNetworkCheck() {
+        if (netBusy) return;
+        netBusy = true;
+        netRow.setAlpha(0.5f);
+        netCard.removeAllViews();
+        netCard.setVisibility(View.VISIBLE);
+        TextView running = cardLine();
+        running.setTextColor(col(R.color.text_dim));
+        running.setText(R.string.net_running);
+        netCard.addView(running);
+        new Thread(new Runnable() {
+            public void run() {
+                final List<NetTools.Check> checks = NetTools.networkCheck(HOST, 443);
+                String[] tags = { "modem", "dns", "wan", "rtt" };
+                for (NetTools.Check c : checks)
+                    AppLog.i("net", tags[c.kind] + " " + (c.ok ? "ok " + c.ms + "ms" : "failed"));
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        netBusy = false;
+                        netRow.setAlpha(1f);
+                        netCard.removeAllViews();
+                        int[] labels = { R.string.net_modem, R.string.net_dns,
+                                R.string.net_wan, R.string.net_rtt };
+                        for (NetTools.Check c : checks)
+                            netCard.addView(checkRow(getString(labels[c.kind]), c.ok, c.ms));
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private View checkRow(String label, boolean ok, int ms) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(0, dp(5), 0, dp(5));
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextSize(14);
+        l.setTextColor(col(R.color.text));
+        r.addView(l, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView v = new TextView(this);
+        v.setTextSize(14);
+        v.setTextColor(col(ok ? R.color.ok : R.color.bad));
+        v.setText(ok ? "\u2713 " + Bidi.ltr(getString(R.string.net_ms, ms)) : "\u2717 " + getString(R.string.net_failed));
+        r.addView(v);
+        return r;
+    }
+
+    // ------------------------------------------------------------------ read-only settings audit
+
+    private void runSettingsAudit() {
+        if (auditBusy) return;
+        auditBusy = true;
+        auditRow.setAlpha(0.5f);
+        auditCard.removeAllViews();
+        auditCard.setVisibility(View.VISIBLE);
+        auditCard.addView(readOnlyLine());
+        TextView running = cardLine();
+        running.setTextColor(col(R.color.text_dim));
+        running.setText(R.string.audit_running);
+        auditCard.addView(running);
+        final LegacyTlsProxy p = proxy;
+        final String[] cred = store.load();
+        new Thread(new Runnable() {
+            public void run() {
+                final SettingsAudit.Result r = p == null ? null : SettingsAudit.run(p, cred == null ? null : cred[0]);
+                runOnUiThread(new Runnable() {
+                    public void run() { renderAudit(r); }
+                });
+            }
+        }).start();
+    }
+
+    private TextView readOnlyLine() {
+        TextView t = cardLine();
+        t.setText(R.string.audit_readonly);
+        t.setTextSize(12);
+        t.setTextColor(col(R.color.accent));
+        t.setPadding(0, 0, 0, dp(8));
+        return t;
+    }
+
+    private void renderAudit(SettingsAudit.Result r) {
+        auditBusy = false;
+        auditRow.setAlpha(1f);
+        auditCard.removeAllViews();
+        auditCard.addView(readOnlyLine());
+        if (r == null) {
+            TextView t = cardLine();
+            t.setTextColor(col(R.color.text_dim));
+            t.setText(R.string.err_generic);
+            auditCard.addView(t);
+            return;
+        }
+        if (r.sessionExpired) {
+            TextView t = cardLine();
+            t.setTextSize(13);
+            t.setTextColor(col(R.color.text_dim));
+            t.setText(r.sessionCode == null ? getString(R.string.audit_session)
+                    : getString(R.string.audit_session_code, r.sessionCode));
+            t.setPadding(0, 0, 0, dp(8));
+            auditCard.addView(t);
+        } else if (r.sessionDropped) {
+            TextView t = cardLine();
+            t.setTextSize(13);
+            t.setTextColor(col(R.color.text_dim));
+            t.setText(R.string.audit_session);
+            t.setPadding(0, 0, 0, dp(8));
+            auditCard.addView(t);
+        }
+        if (r.items.isEmpty()) {
+            TextView t = cardLine();
+            t.setTextSize(14);
+            t.setTextColor(col(R.color.text_dim));
+            if (r.visitedCount == 0) t.setText(R.string.audit_need_visit);
+            else if (r.values.isEmpty()) t.setText(getString(R.string.audit_no_fields, r.readCount));
+            else t.setText(R.string.audit_none);
+            auditCard.addView(t);
+        }
+        if (r.timedOut) {
+            TextView t = cardLine();
+            t.setTextSize(12);
+            t.setTextColor(col(R.color.text_dim));
+            t.setText(R.string.audit_timed_out);
+            t.setPadding(0, dp(6), 0, 0);
+            auditCard.addView(t);
+        }
+        for (SettingsAudit.Item it : r.items) auditCard.addView(auditItem(it));
+        for (String u : r.unread) {
+            TextView t = cardLine();
+            t.setTextSize(12);
+            t.setTextColor(col(R.color.text_dim));
+            t.setText(getString(R.string.audit_unread, u));
+            t.setPadding(0, dp(6), 0, 0);
+            auditCard.addView(t);
+        }
+    }
+
+    private View auditItem(SettingsAudit.Item it) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, dp(10), 0, dp(10));
+        TextView title = cardLine();
+        title.setText(it.title);
+        title.setTextSize(15);
+        box.addView(title);
+        String[][] lines = {
+                { getString(R.string.audit_why), it.why },
+                { getString(R.string.audit_gain), it.gain },
+                { getString(R.string.audit_risk), it.risk },
+                { getString(R.string.audit_where), it.where } };
+        for (String[] l : lines) {
+            TextView t = cardLine();
+            t.setTextSize(12);
+            t.setTextColor(col(R.color.text_dim));
+            t.setText(getString(R.string.audit_line, l[0], l[1]));
+            t.setLineSpacing(dp(2), 1f);
+            box.addView(t);
+        }
+        return box;
+    }
+
+    private TextView sectionLabel(int res) {
+        TextView t = new TextView(this);
+        t.setText(res);
+        t.setTextSize(13);
+        t.setTextColor(col(R.color.text_dim));
+        t.setPadding(0, dp(22), 0, dp(8));
+        return t;
+    }
+
+    private EditText field(int hint, boolean password) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setTextSize(15);
+        e.setSingleLine(true);
+        e.setTextColor(col(R.color.text));
+        e.setHintTextColor(col(R.color.text_dim));
+        e.setBackgroundResource(R.drawable.field_bg);
+        e.setPadding(dp(14), dp(12), dp(14), dp(12));
+        e.setInputType(InputType.TYPE_CLASS_TEXT
+                | (password ? InputType.TYPE_TEXT_VARIATION_PASSWORD : 0));
+        noAutofill(e);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(10);
+        e.setLayoutParams(lp);
+        return e;
+    }
+
+    private View divider() {
+        View v = new View(this);
+        v.setBackgroundColor(col(R.color.divider));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        lp.topMargin = dp(18);
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    private TextView row(int label, View.OnClickListener l) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextSize(16);
+        t.setTextColor(col(R.color.text));
+        t.setPadding(dp(4), dp(16), dp(4), dp(16));
+        t.setClickable(true);
+        t.setFocusable(true);
+        t.setOnClickListener(l);
+        return t;
+    }
+
+    private void buildDiagnostics() {
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(col(R.color.scrim));
+        overlay.setVisibility(View.GONE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundResource(R.drawable.card_bg);
+        box.setPadding(dp(20), dp(18), dp(20), dp(16));
+        TextView title = new TextView(this);
+        title.setText(R.string.diag_title);
+        title.setTextSize(17);
+        title.setTextColor(col(R.color.text));
+        title.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        box.addView(title);
+        diagText = new TextView(this);
+        diagText.setTextSize(11);
+        diagText.setTextColor(col(R.color.text));
+        diagText.setTypeface(Typeface.MONOSPACE);
+        diagText.setTextIsSelectable(true);
+        diagText.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        diagText.setText(R.string.diag_running);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(diagText);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        slp.topMargin = dp(12);
+        box.addView(sv, slp);
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        TextView copy = pill(getString(R.string.act_copy), R.drawable.btn_ghost, R.color.text_dim);
+        copy.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { copyDiagnostics(); }
+        });
+        TextView close = pill(getString(R.string.act_close), R.drawable.btn_primary, R.color.accent_ink);
+        close.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { diagOverlay.setVisibility(View.GONE); }
+        });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(110), dp(44));
+        clp.setMarginStart(dp(10));
+        bottom.addView(close, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        bottom.addView(copy, clp);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(14);
+        box.addView(bottom, blp);
+        FrameLayout.LayoutParams boxLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        boxLp.setMargins(dp(14), dp(24), dp(14), dp(24));
+        overlay.addView(box, boxLp);
+        diagOverlay = overlay;
+        root.addView(diagOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void buildLog() {
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(col(R.color.scrim));
+        overlay.setVisibility(View.GONE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundResource(R.drawable.card_bg);
+        box.setPadding(dp(20), dp(18), dp(20), dp(16));
+        TextView title = new TextView(this);
+        title.setText(R.string.log_title);
+        title.setTextSize(17);
+        title.setTextColor(col(R.color.text));
+        title.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        box.addView(title);
+        TextView note = new TextView(this);
+        note.setText(R.string.log_note);
+        note.setTextSize(11);
+        note.setTextColor(col(R.color.text_dim));
+        note.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.topMargin = dp(6);
+        box.addView(note, nlp);
+        logText = new TextView(this);
+        logText.setTextSize(10);
+        logText.setTextColor(col(R.color.text));
+        logText.setTypeface(Typeface.MONOSPACE);
+        logText.setTextIsSelectable(true);
+        logText.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        logScroll = new ScrollView(this);
+        logScroll.addView(logText);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        slp.topMargin = dp(12);
+        box.addView(logScroll, slp);
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        TextView close = pill(getString(R.string.act_close), R.drawable.btn_primary, R.color.accent_ink);
+        close.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { logOverlay.setVisibility(View.GONE); }
+        });
+        TextView clear = pill(getString(R.string.act_clear), R.drawable.btn_ghost, R.color.text_dim);
+        clear.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { clearLog(); }
+        });
+        TextView copy = pill(getString(R.string.act_copy), R.drawable.btn_ghost, R.color.text_dim);
+        copy.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { copyLog(); }
+        });
+        TextView share = pill(getString(R.string.act_share), R.drawable.btn_ghost, R.color.text_dim);
+        share.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { shareLog(); }
+        });
+        LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+        sl.setMarginStart(dp(6));
+        bottom.addView(close, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        bottom.addView(clear, sl);
+        bottom.addView(copy, sl);
+        bottom.addView(share, sl);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(14);
+        box.addView(bottom, blp);
+        FrameLayout.LayoutParams boxLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        boxLp.setMargins(dp(14), dp(24), dp(14), dp(24));
+        overlay.addView(box, boxLp);
+        logOverlay = overlay;
+        root.addView(logOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void showLog() {
+        String text = AppLog.dump();
+        logText.setText(text.length() == 0 ? getString(R.string.log_empty) : text);
+        logOverlay.setVisibility(View.VISIBLE);
+        logScroll.post(new Runnable() {
+            public void run() { logScroll.fullScroll(View.FOCUS_DOWN); }
+        });
+    }
+
+    private void copyLog() {
+        // The whole run, not just the tail that happens to still be in the buffer.
+        String text = AppLog.fullText();
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("log", text));
+        Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show();
+    }
+
+    /**
+     * Writes the whole log to a .txt in the app's cache and hands it to the share sheet, so it
+     * leaves the phone as a file instead of a paste that gets cut off.
+     */
+    private void shareLog() {
+        try {
+            java.io.File dir = new java.io.File(getCacheDir(), LogFileProvider.DIR);
+            dir.mkdirs();
+            java.io.File[] stale = dir.listFiles();
+            if (stale != null) for (java.io.File f : stale) f.delete();
+            String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                    .format(new java.util.Date());
+            String name = "modem-log-" + stamp + ".txt";
+            byte[] data = AppLog.fullText().getBytes("UTF-8");
+            java.io.File out = new java.io.File(dir, name);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(out);
+            try { fo.write(data); } finally { fo.close(); }
+            Uri u = LogFileProvider.uriFor(name);
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_STREAM, u);
+            i.putExtra(Intent.EXTRA_SUBJECT, name);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            AppLog.i("log", "share: " + data.length + " bytes as " + name);
+            startActivity(Intent.createChooser(i, getString(R.string.share_log)));
+        } catch (Throwable t) {
+            AppLog.e("log", "share failed", t);
+            Toast.makeText(this, R.string.share_failed, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** A shared log left over from an earlier run is dead weight in the cache. */
+    private void clearSharedLogs() {
+        java.io.File dir = new java.io.File(getCacheDir(), LogFileProvider.DIR);
+        java.io.File[] stale = dir.listFiles();
+        if (stale != null) for (java.io.File f : stale) f.delete();
+    }
+
+    private void clearLog() {
+        AppLog.clear();
+        AppLog.i("app", "log cleared by hand");
+        showLog();
+        Toast.makeText(this, R.string.log_cleared, Toast.LENGTH_SHORT).show();
+    }
+
+    private void copyDiagnostics() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("diagnose", diagText.getText().toString()));
+        Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show();
+    }
+
+    // ------------------------------------------------------------------ sheet
+
+    private void openSheet() {
+        if (sheetOpen) return;
+        sheetOpen = true;
+        refreshSheet();
+        sheetRoot.setVisibility(View.VISIBLE);
+        scrim.setAlpha(0f);
+        scrim.animate().alpha(1f).setDuration(SHEET_ANIM_MS).start();
+        panel.post(new Runnable() {
+            public void run() {
+                panel.setTranslationY(panel.getHeight());
+                panel.animate().translationY(0f).setDuration(SHEET_ANIM_MS)
+                        .setInterpolator(new DecelerateInterpolator()).start();
+            }
+        });
+    }
+
+    private void closeSheet() {
+        if (!sheetOpen) return;
+        sheetOpen = false;
+        panel.animate().translationY(panel.getHeight()).setDuration(SHEET_ANIM_MS)
+                .setInterpolator(new DecelerateInterpolator()).start();
+        scrim.animate().alpha(0f).setDuration(SHEET_ANIM_MS).withEndAction(new Runnable() {
+            public void run() { sheetRoot.setVisibility(View.GONE); }
+        }).start();
+    }
+
+    private void refreshSheet() {
+        LegacyTlsProxy p = proxy;
+        TlsProbe.Selection sel = p == null ? null : p.getSelection();
+        if (sel == null) {
+            statusLine.setText(R.string.status_offline);
+            statusLine.setTextColor(col(R.color.text_dim));
+        } else {
+            statusLine.setText(getString(R.string.status_connected, shortLabel(sel)));
+            statusLine.setTextColor(col(R.color.text));
+        }
+        String[] c = store.load();
+        userField.setText(c != null ? c[0] : "admin");
+        passField.setText("");
+        autoSwitch.setChecked(prefs.autoLogin());
+        note.setVisibility(View.INVISIBLE);
+        plainRow.setVisibility(tlsFailedOnce ? View.VISIBLE : View.GONE);
+    }
+
+    /** "TLS 1.0 / AES-256" - enough to see at a glance, no internals. */
+    private static String shortLabel(TlsProbe.Selection sel) {
+        String suite = sel.negotiatedSuite == null ? "" : sel.negotiatedSuite;
+        String bits = suite.contains("AES_256") ? "AES-256"
+                : suite.contains("AES_128") ? "AES-128"
+                : suite.contains("3DES") ? "3DES" : suite;
+        String proto = "TLSv1".equals(sel.protocol) ? "TLS 1.0" : sel.protocol;
+        return bits.length() == 0 ? proto : proto + " / " + bits;
+    }
+
+    private void showNote(int res) {
+        note.setText(res);
+        note.setTextColor(col(R.color.text_dim));
+        note.setVisibility(View.VISIBLE);
+    }
+
+    private void saveLogin() {
+        String u = userField.getText().toString().trim();
+        String p = passField.getText().toString();
+        if (p.length() == 0) { showNote(R.string.need_pass); return; }
+        try {
+            store.save(u, p);
+            passField.setText("");
+            showNote(R.string.saved_ok);
+        } catch (Exception e) {
+            showNote(R.string.save_failed);
+        }
+    }
+
+    private void forgetLogin() {
+        store.forget();
+        userField.setText("admin");
+        passField.setText("");
+        showNote(R.string.forgotten_ok);
+    }
+
+    // ------------------------------------------------------------------ work
+
+    private List<TlsConnector> connectors() {
+        List<TlsConnector> list = new ArrayList<TlsConnector>();
+        // The platform stack is only an option where it still speaks TLSv1. Android 16 removed it,
+        // so there the Platform attempt is not a faster path that fails, it is not a path at all:
+        // ask once here and say so once, instead of failing it on every connection.
+        boolean platform = PlatformTlsConnector.supportsTlsV1();
+        if (platform) {
+            try { list.add(new PlatformTlsConnector()); } catch (Exception ignored) { }
+        } else {
+            AppLog.i("platform", "TLSv1 not in this platform's stack (Android 16 removed it): "
+                    + "Platform skipped, the raw client is the connection, not a fallback");
+        }
+        try { list.add(new RawTlsConnector()); } catch (Throwable ignored) { }
+        TlsConnector bc = loadBc();
+        if (bc != null) list.add(bc);
+        return list;
+    }
+
+    private TlsConnector loadBc() {
+        try {
+            TlsConnector c = new BcTlsConnector();
+            bcVersion = BcTlsConnector.version();
+            return c;
+        } catch (Throwable t) {
+            bcError = t.getClass().getName() + ": " + t.getMessage();
+            return null;
+        }
+    }
+
+    private void startWork() {
+        if (starting) return;
+        starting = true;
+        failedState(false);
+        showSplash();
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    if (proxy == null) {
+                        LegacyTlsProxy p = new LegacyTlsProxy(HOST, 443, 80, connectors(), MainActivity.this);
+                        p.setHint(prefs.selection());
+                        p.setUserAgent(WebSettings.getDefaultUserAgent(MainActivity.this));
+                        // The whole point of this build: what one run paid for, the next run keeps.
+                        p.setDiskCache(new DiskCache(new java.io.File(getCacheDir(), "http")));
+                        port = p.start();
+                        proxy = p;
+                    }
+                    proxy.prewarm();
+                    proxy.prefetchDashboard("app start");
+                    String spec = proxy.currentSpec();
+                    if (spec != null) prefs.setSelection(spec);
+                    proxy.beginPage();
+                    long t0 = System.currentTimeMillis();
+                    final String html = fetch(LOCAL + port + "/");
+                    // A page can come from the disk cache with the modem switched off, so the
+                    // connection state is the live handshake, never the fact that HTML arrived.
+                    connected = html != null && proxy.currentSpec() != null;
+                    if (connected) {
+                        lastOkAt = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.US)
+                                .format(new java.util.Date());
+                    }
+                    AppLog.i("app", "first page " + (html == null ? "failed" : html.length() + "B")
+                            + " in " + (System.currentTimeMillis() - t0) + "ms, connection "
+                            + proxy.currentSpec());
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            starting = false;
+                            if (isFinishing() || isDestroyed()) return;
+                            connect.setStage(html == null ? ConnectView.FAILED : ConnectView.CONNECTED);
+                            updateStrip();
+                            updateCacheInfo();
+                            showPage(html);
+                        }
+                    });
+                } catch (final Exception e) {
+                    connected = false;
+                    AppLog.e("app", "start failed", e);
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            connect.setStage(ConnectView.FAILED);
+                            updateStrip();
+                        }
+                    });
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            starting = false;
+                            if (isFinishing() || isDestroyed()) return;
+                            showError(R.string.err_generic);
+                        }
+                    });
+                }
+            }
+        }).start();
+    }
+
+    private void retryNow() {
+        LegacyTlsProxy p = proxy;
+        if (p != null) p.reset();
+        startWork();
+    }
+
+    private void showSplash() {
+        splash.setVisibility(View.VISIBLE);
+        splash.animate().cancel();
+        splash.setAlpha(1f);
+        if (prefs.connectAnim()) {
+            AppLog.i("anim", "connect screen started");
+            connect.setStage(ConnectView.CONNECTING);
+            connect.start();
+        }
+    }
+
+    private void hideSplash() {
+        if (splash.getVisibility() != View.VISIBLE) return;
+        connect.stop();
+        splash.animate().alpha(0f).setDuration(180).withEndAction(new Runnable() {
+            public void run() { splash.setVisibility(View.GONE); }
+        }).start();
+    }
+
+    /** The page HTML is already in hand, so the first frame is the finished page, not a white screen. */
+    private void showPage(String html) {
+        String base = LOCAL + port + "/";
+        if (html != null) {
+            web.loadDataWithBaseURL(base, html, "text/html", "utf-8", base);
+        } else {
+            web.loadUrl(base);
+        }
+    }
+
+    private void failedState(boolean on) {
+        if (on) {
+            hideSplash();
+            web.setVisibility(View.INVISIBLE);
+            errorCard.setVisibility(View.VISIBLE);
+        } else {
+            errorCard.setVisibility(View.GONE);
+        }
+    }
+
+    private void showError(int res) {
+        failedState(true);
+        errorText.setText(res);
+    }
+
+    @Override
+    public void onProxyError(final int kind) {
+        runOnUiThread(new Runnable() {
+            public void run() {
+                if (web.getVisibility() == View.VISIBLE) return;
+                if (kind == LegacyTlsProxy.ERR_TLS) tlsFailedOnce = true;
+                showError(kind == LegacyTlsProxy.ERR_NO_NETWORK || kind == LegacyTlsProxy.ERR_UNREACHABLE
+                        || kind == LegacyTlsProxy.ERR_TIMEOUT ? R.string.err_network
+                        : kind == LegacyTlsProxy.ERR_TLS ? R.string.err_secure : R.string.err_generic);
+            }
+        });
+    }
+
+    private void confirmPlain() {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.dlg_title)
+                .setMessage(R.string.dlg_message)
+                .setNegativeButton(R.string.dlg_no, null)
+                .setPositiveButton(R.string.dlg_yes, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        closeSheet();
+                        if (proxy != null) proxy.setPlainMode(true);
+                        startWork();
+                    }
+                }).show();
+    }
+
+    /** Fetches the first page through the proxy so the WebView can show it complete. Null on any doubt. */
+    private static String fetch(String url) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(7000);
+            c.setReadTimeout(9000);
+            c.setInstanceFollowRedirects(true);
+            c.setRequestProperty("Accept-Encoding", "identity");
+            if (c.getResponseCode() != 200) return null;
+            InputStream in = c.getInputStream();
+            if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0 && bo.size() < 2 * 1024 * 1024) bo.write(buf, 0, n);
+            in.close();
+            String s = bo.toString("UTF-8");
+            return s.length() < 40 || s.indexOf('<') < 0 ? null : s;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    // ------------------------------------------------------------------ saved login
+
+    private static void noAutofill(View v) {
+        if (Build.VERSION.SDK_INT >= 26) v.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+    }
+
+    private static String js(String s) {
+        StringBuilder sb = new StringBuilder("\"");
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\\') sb.append('\\').append(c);
+            else if (c < 0x20 || c == '<' || c == '>' || c == '&' || c == '\u2028' || c == '\u2029')
+                sb.append(String.format("\\u%04x", (int) c));
+            else sb.append(c);
+        }
+        return sb.append('"').toString();
+    }
+
+    /**
+     * Fills the two fields and, when automatic login is on, submits once. The guard keeps a wrong
+     * password from bouncing between the form and the error page on every load.
+     */
+    private void autofill() {
+        final String[] c = store.load();
+        if (c == null) return;
+        String url = web.getUrl();
+        if (url == null || !url.startsWith(LOCAL)) return;
+        boolean auto = prefs.autoLogin();
+        long now = System.currentTimeMillis();
+        if (auto && url.equals(lastAutoUrl) && now - lastAutoAt < 20000) auto = false;
+        if (auto) { lastAutoUrl = url; lastAutoAt = now; }
+        String script = "(function(u,p,auto){"
+                + "function q(s){try{return document.querySelector(s);}catch(e){return null;}}"
+                + "function setv(e,v){if(!e)return;var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');"
+                + "if(d&&d.set)d.set.call(e,v);else e.value=v;"
+                + "e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}"
+                + "var pw=document.getElementById('Frm_Password')||q('input[name=\"Frm_Password\"]')||q('input[type=\"password\"]')"
+                + "||document.getElementById('password')||q('input[name=\"password\"]');"
+                + "if(!pw)return;"
+                + "var us=document.getElementById('Frm_Username')||q('input[name=\"Frm_Username\"]')"
+                + "||document.getElementById('username')||q('input[name=\"username\"]');"
+                + "setv(us,u);setv(pw,p);"
+                + "if(!auto)return;"
+                + "var f=pw.form;if(!f)return;"
+                + "setTimeout(function(){try{if(f.requestSubmit)f.requestSubmit();else f.submit();}catch(e){}},90);"
+                + "})(" + js(c[0]) + "," + js(c[1]) + "," + (auto ? "true" : "false") + ");";
+        web.evaluateJavascript(script, null);
+    }
+
+    // ------------------------------------------------------------------ diagnostics
+
+    private void showDiagnostics() {
+        diagOverlay.setVisibility(View.VISIBLE);
+        diagText.setText(R.string.diag_running);
+        final LegacyTlsProxy p = proxy;
+        new Thread(new Runnable() {
+            public void run() {
+                StringBuilder head = new StringBuilder();
+                if (bcError != null) head.append("BC: NOT LOADED  ").append(bcError).append('\n');
+                else if (bcVersion != null) head.append("BC: loaded, ").append(bcVersion).append('\n');
+                else head.append("BC: not started yet\n");
+                head.append("الهدف: ").append(HOST).append('\n');
+                final String prefix = head.toString();
+                if (p == null) {
+                    final String out = prefix + getString(R.string.err_generic);
+                    runOnUiThread(new Runnable() { public void run() { diagText.setText(out); } });
+                    return;
+                }
+                String report = p.diagnose(new TlsProbe.Progress() {
+                    public void step(final String text) {
+                        runOnUiThread(new Runnable() { public void run() { diagText.setText(prefix + text); } });
+                    }
+                });
+                TlsProbe.Selection sel = p.getSelection();
+                if (sel != null) report = report + "\n" + getString(R.string.diag_selected) + " " + sel.describe();
+                final String out = prefix + "\n" + report;
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        diagText.setText(out);
+                        String spec = p.currentSpec();
+                        if (spec != null) prefs.setSelection(spec);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    // ------------------------------------------------------------------ lifecycle
+
+    @Override
+    public void onBackPressed() {
+        if (diagOverlay != null && diagOverlay.getVisibility() == View.VISIBLE) {
+            diagOverlay.setVisibility(View.GONE);
+            return;
+        }
+        if (logOverlay != null && logOverlay.getVisibility() == View.VISIBLE) {
+            logOverlay.setVisibility(View.GONE);
+            return;
+        }
+        if (sheetOpen) { closeSheet(); return; }
+        super.onBackPressed();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (proxy != null) proxy.stop();
+        if (web != null) web.destroy();
+        super.onDestroy();
+    }
+}

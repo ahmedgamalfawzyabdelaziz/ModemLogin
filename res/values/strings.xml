@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Zte login</string>
+
+    <!-- the one status line inside the sheet -->
+    <string name="status_connected">متصل — %1$s</string>
+    <string name="status_offline">غير متصل</string>
+
+    <!-- sheet -->
+    <string name="section_settings">الإعدادات</string>
+    <string name="field_user">اسم المستخدم</string>
+    <string name="field_pass">كلمة المرور</string>
+    <string name="act_save">حفظ</string>
+    <string name="act_forget">نسيان</string>
+    <string name="auto_login">دخول تلقائي</string>
+    <string name="act_diagnostics">تشخيص</string>
+    <string name="act_reconnect">إعادة الاتصال</string>
+    <string name="act_plain">اتصال غير مشفر</string>
+
+    <!-- short confirmations, shown in the sheet itself -->
+    <string name="saved_ok">تم الحفظ على هذا الهاتف</string>
+    <string name="forgotten_ok">تم حذف البيانات المحفوظة</string>
+    <string name="need_pass">اكتب كلمة المرور أولاً</string>
+    <string name="save_failed">تعذر الحفظ</string>
+    <string name="has_saved">توجد بيانات محفوظة</string>
+
+    <!-- error card: one sentence, no codes -->
+    <string name="err_network">تعذر الوصول إلى المودم. تأكد أنك على شبكة الواي فاي الخاصة به.</string>
+    <string name="err_secure">لم يكتمل الاتصال الآمن بالمودم.</string>
+    <string name="err_generic">تعذر فتح صفحة المودم.</string>
+    <string name="act_retry">إعادة المحاولة</string>
+
+    <!-- plain-HTTP warning, unchanged behaviour behind the button -->
+    <string name="dlg_title">تحذير</string>
+    <string name="dlg_message">سيتم الاتصال بالمودم عبر HTTP بدون تشفير، ويمكن لأي شخص على الشبكة رؤية ما ترسله. هل تريد المتابعة؟</string>
+    <string name="dlg_yes">متابعة</string>
+    <string name="dlg_no">إلغاء</string>
+
+    <!-- speed test and network check, only when tapped -->
+    <string name="act_speed">فحص السرعة</string>
+    <string name="act_network">فحص الشبكة</string>
+    <string name="speed_running">جارٍ فحص السرعة…</string>
+    <string name="speed_result">التنزيل %1$s ميجا/ث · الاستجابة %2$d مللي</string>
+    <string name="speed_failed">تعذر قياس السرعة. تحقق من اتصال الإنترنت.</string>
+    <string name="net_running">جارٍ فحص الشبكة…</string>
+    <string name="net_modem">الاتصال بالمودم</string>
+    <string name="net_dns">أسماء النطاقات</string>
+    <string name="net_wan">الإنترنت</string>
+    <string name="net_rtt">زمن الوصول للمودم</string>
+    <string name="net_ms">%1$d مللي</string>
+    <string name="net_failed">فشل</string>
+
+    <!-- read-only settings audit -->
+    <string name="act_settings_audit">فحص الإعدادات</string>
+    <string name="audit_readonly">قراءة فقط — مفيش أي تغيير اتطلب من المودم</string>
+    <string name="audit_running">جارٍ قراءة إعدادات المودم…</string>
+    <string name="audit_need_visit">لسه مفيش صفحات مسجّلة من اللي فتحتها. افتح صفحة إعدادات الواي فاي جوّه التطبيق مرة واحدة، وبعدين شغّل الفحص تاني.</string>
+    <string name="audit_no_fields">قرأت %1$d صفحة، بس مفيش فيها قيم إعدادات أعرفها. مش هأقترح حاجة من غير قيم حقيقية.</string>
+    <string name="audit_none">مفيش حاجة واضحة تستاهل التغيير في اللي قدرت أقراه.</string>
+    <string name="audit_session_code">المودم رد إن الجلسة انتهت (%1$s). سجّل دخول من الصفحة تاني، وبعدين شغّل الفحص.</string>
+    <string name="audit_timed_out">وقفت بدري: كل صفحة بتاخد وقت طويل عند المودم. جرّب الفحص تاني وهو متصل.</string>
+    <string name="audit_session">الجلسة قفلت، فالصفحة رجعت لشاشة الدخول. سجّل دخول من الصفحة وبعدين أعد الفحص.</string>
+    <string name="audit_unread">مقدرتش أقرا: %1$s</string>
+    <string name="audit_why">ليه: %1$s</string>
+    <string name="audit_gain">المكسب: %1$s</string>
+    <string name="audit_risk">الخطر: %1$s</string>
+    <string name="audit_where">المكان: %1$s</string>
+    <string name="audit_line">%1$s %2$s</string>
+
+    <!-- diagnostics overlay -->
+    <string name="connect_caption">بيوصل للمودم…</string>
+    <string name="strip_refresh">قياس</string>
+    <string name="strip_state_on">متصل%s</string>
+    <string name="strip_state_off">مش متصل</string>
+    <string name="strip_speed">آخر قياس: %1$s</string>
+    <string name="strip_no_speed">مفيش قياس سرعة لسه</string>
+    <string name="dark_unsupported">الوضع الداكن مش مدعوم على نسخة أندرويد دي، فالصفحة هتفضل زي ما المودم بيبعتها</string>
+    <string name="connect_anim">حركة الاتصال</string>
+    <string name="status_strip">الشريط العلوي</string>
+    <string name="clear_cache">مسح الكاش</string>
+    <string name="cache_info">الكاش على القرص: %1$s</string>
+    <string name="cache_off">الكاش على القرص: لسه ما اتعملش</string>
+    <string name="cache_cleared">اتمسح %1$s MB من الكاش</string>
+    <string name="act_log">السجل</string>
+    <string name="log_title">السجل</string>
+    <string name="log_note">مفيش هنا كلمة السر ولا الكوكيز ولا محتوى الصفحات. السجل محلي على الموبايل بس، ومش بيتبعت لأي حتة.</string>
+    <string name="log_empty">السجل فاضي.</string>
+    <string name="log_cleared">اتمسح</string>
+    <string name="act_clear">مسح</string>
+    <string name="diag_title">تشخيص</string>
+    <string name="diag_running">جارٍ الفحص…</string>
+    <string name="diag_selected">الاتصال المعتمد:</string>
+    <string name="diag_bc_failed">تعذر تحميل مكتبة التشفير المضمّنة:</string>
+    <string name="act_copy">نسخ</string>
+    <string name="act_share">مشاركة</string>
+    <string name="share_log">مشاركة السجل</string>
+    <string name="share_failed">مش عارف أشارك السجل</string>
+    <string name="act_close">إغلاق</string>
+    <string name="copied">تم النسخ</string>
+</resources>

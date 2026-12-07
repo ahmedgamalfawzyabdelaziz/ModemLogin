@@ -1,0 +1,36 @@
+import javax.net.ssl.*; import java.io.*; import java.security.KeyStore; import java.nio.charset.StandardCharsets; import java.util.zip.*;
+/** Mock modem: args = port protocol suite. Accepts ONLY that protocol and cipher suite. */
+public class LegacyServer { 
+  static int PORT;
+  public static void main(String[] a) throws Exception {
+  PORT=Integer.parseInt(a[0]);
+  KeyStore ks=KeyStore.getInstance("PKCS12"); ks.load(new FileInputStream("srv.p12"),"changeit".toCharArray());
+  KeyManagerFactory kmf=KeyManagerFactory.getInstance("SunX509"); kmf.init(ks,"changeit".toCharArray());
+  SSLContext c=SSLContext.getInstance("TLS"); c.init(kmf.getKeyManagers(),null,null);
+  SSLServerSocket ss=(SSLServerSocket)c.getServerSocketFactory().createServerSocket(PORT);
+  ss.setEnabledProtocols(new String[]{a[1]}); ss.setEnabledCipherSuites(new String[]{a[2]});
+  System.out.println("legacy server up "+a[1]+" "+a[2]); System.out.flush();
+  while(true){ final SSLSocket s=(SSLSocket)ss.accept(); new Thread(()->serve(s)).start(); } }
+  static void serve(SSLSocket s){ try{
+    InputStream in=s.getInputStream(); BufferedReader r=new BufferedReader(new InputStreamReader(in,StandardCharsets.ISO_8859_1)); String l=r.readLine(); String h; String cookie="-"; int len=0; String ae="-";
+    while((h=r.readLine())!=null&&!h.isEmpty()){ String lc=h.toLowerCase(); if(lc.startsWith("cookie:")) cookie=h.substring(7).trim(); if(lc.startsWith("content-length:")) len=Integer.parseInt(h.substring(15).trim()); if(lc.startsWith("accept-encoding:")) ae=h.substring(16).trim(); }
+    char[] bb=new char[len]; int off=0; while(off<len){int k=r.read(bb,off,len-off); if(k<0)break; off+=k;} String reqBody=new String(bb,0,off);
+    String path=l.split(" ")[1]; String me="https://127.0.0.1:"+PORT;
+    System.out.println("server saw ["+s.getSession().getProtocol()+" "+s.getSession().getCipherSuite()+"] "+l+" cookie="+cookie+" ae="+ae);
+    OutputStream o=s.getOutputStream(); String hd; byte[] body=new byte[0];
+    if(path.equals("/r1")) hd="HTTP/1.1 302 Found\r\nLocation: r2\r\nSet-Cookie: A=1; Path=/; Secure\r\nContent-Length: 0\r\n\r\n";
+    else if(path.equals("/r2")) hd="HTTP/1.1 301 Moved\r\nLocation: "+me+"/final\r\nSet-Cookie: B=2; Path=/; Domain=127.0.0.1\r\nContent-Length: 0\r\n\r\n";
+    else if(path.equals("/httpredir")) hd="HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:"+PORT+"/final\r\nContent-Length: 0\r\n\r\n";
+    else if(path.equals("/loop1")) hd="HTTP/1.1 302 Found\r\nLocation: /loop2\r\nContent-Length: 0\r\n\r\n";
+    else if(path.equals("/loop2")) hd="HTTP/1.1 302 Found\r\nLocation: "+me+"/loop1\r\nContent-Length: 0\r\n\r\n";
+    else if(path.equals("/offsite")) hd="HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\nContent-Length: 0\r\n\r\n";
+    else if(path.equals("/post")) { body=("posted:"+reqBody+" cookie="+cookie).getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    else if(path.equals("/307")) hd="HTTP/1.1 307 Temporary Redirect\r\nLocation: /post\r\nContent-Length: 0\r\n\r\n";
+    else if(path.equals("/abs")) { body=("<html><a href=\""+me+"/x\">x</a> <img src=\"http://127.0.0.1:"+PORT+"/y.png\"><script>var u='https://127.0.0.1/z';</script></html>").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    else if(path.equals("/app.js")) { body=("var base=\""+me+"\";").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: application/x-javascript\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    else if(path.equals("/chunkgz")) { ByteArrayOutputStream bo=new ByteArrayOutputStream(); GZIPOutputStream gz=new GZIPOutputStream(bo); gz.write(("<html>"+me+"/chunk-gz</html>").getBytes()); gz.close(); byte[] z=bo.toByteArray();
+        o.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n").getBytes());
+        int half=z.length/2; o.write((Integer.toHexString(half)+"\r\n").getBytes()); o.write(z,0,half); o.write("\r\n".getBytes());
+        o.write((Integer.toHexString(z.length-half)+"\r\n").getBytes()); o.write(z,half,z.length-half); o.write("\r\n0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
+    else { body=("<html><body>MODEM LOGIN PAGE OK "+path+" cookie="+cookie+"</body></html>").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    o.write(hd.getBytes(StandardCharsets.ISO_8859_1)); o.write(body); o.flush(); s.close(); }catch(Exception e){System.out.println("server err "+e.getMessage());} } }
