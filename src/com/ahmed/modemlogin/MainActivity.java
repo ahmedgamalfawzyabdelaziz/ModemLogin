@@ -19,6 +19,7 @@ import android.view.animation.DecelerateInterpolator;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
+import android.webkit.ValueCallback;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
@@ -110,7 +111,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         density = getResources().getDisplayMetrics().density;
         AppLog.init(new File(getFilesDir(), "modem.log"));
         clearSharedLogs();
-        AppLog.i("app", "start version 3.2 (19) on Android " + Build.VERSION.RELEASE);
+        AppLog.i("app", "start version 3.2.1 (20) on Android " + Build.VERSION.RELEASE);
         prefs = new Prefs(this);
         store = new CredentialStore(this);
         buildUi();
@@ -1384,17 +1385,51 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "function setv(e,v){if(!e)return;var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');"
                 + "if(d&&d.set)d.set.call(e,v);else e.value=v;"
                 + "e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}"
-                + "var pw=document.getElementById('Frm_Password')||q('input[name=\"Frm_Password\"]')||q('input[type=\"password\"]')"
-                + "||document.getElementById('password')||q('input[name=\"password\"]');"
-                + "if(!pw)return;"
-                + "var us=document.getElementById('Frm_Username')||q('input[name=\"Frm_Username\"]')"
-                + "||document.getElementById('username')||q('input[name=\"username\"]');"
+                + "var pw=document.getElementById('Frm_Password')||q('input[name=Frm_Password]')||q('input[type=password]')"
+                + "||document.getElementById('password')||q('input[name=password]');"
+                + "if(!pw)return 'nofield';"
+                + "var us=document.getElementById('Frm_Username')||q('input[name=Frm_Username]')"
+                + "||document.getElementById('username')||q('input[name=username]');"
                 + "setv(us,u);setv(pw,p);"
-                + "if(!auto)return;"
-                + "var f=pw.form;if(!f)return;"
-                + "setTimeout(function(){try{if(f.requestSubmit)f.requestSubmit();else f.submit();}catch(e){}},90);"
+                + "var f=pw.form;"
+                + "function tf(){return q('input[id*=oken i]')||q('input[name*=oken i]');}"
+                + "function post(f2){try{f2.method='post';}catch(e){}try{f2.submit();}"
+                + "catch(e){try{if(f2.requestSubmit)f2.requestSubmit();}catch(e2){}}}"
+                + "function login(f2){var done=false;"
+                + "function fin(tok){if(done)return;done=true;var t=tf();if(t&&tok){try{t.value=tok;}catch(e){}}post(f2);}"
+                + "try{var x=new XMLHttpRequest();"
+                + "x.open('GET','/function_module/login_module/login_page/logintoken_lua.lua',true);"
+                + "x.onreadystatechange=function(){if(x.readyState===4){var b=(x.responseText||'').trim();"
+                + "var Q=String.fromCharCode(34),i=b.indexOf(Q),j=b.lastIndexOf(Q);"
+                + "fin(i>=0&&j>i?b.substring(i+1,j):b);}};"
+                + "x.send();setTimeout(function(){fin(null);},1500);}catch(e){fin(null);}}"
+                + "if(!auto||!f)return auto?'noform':'filled';"
+                // One line, no credentials and no query: what the form itself is, at submit time.
+                + "var info='method='+(f.method||'get')+' action='+(f.getAttribute('action')||'none')"
+                + "+' token field '+(tf()?'yes':'no');"
+                + "var el=null;"
+                + "var sel=['input[type=submit]','button[type=submit]','#loginBtn',"
+                + "'input[name*=ogin i]','button[name*=ogin i]','input[type=button]','button','a[onclick]'];"
+                + "for(var i=0;i<sel.length&&!el;i++){try{var cs=document.querySelectorAll(sel[i]);"
+                + "for(var j=0;j<cs.length;j++){var t=cs[j];var ty=(t.type||'').toLowerCase();"
+                + "if(ty==='hidden'||t.disabled)continue;el=t;break;}}catch(e){}}"
+                + "var where=location.href;"
+                + "setTimeout(function(){"
+                // The page's own control is refused by this firmware too (he tried it by hand), so
+                // the token and the POST are the primary path. The click is kept for the case where
+                // the firmware does navigate, and the direct submit as the last resort.
+                + "try{login(f);}catch(e){}"
+                + "setTimeout(function(){try{if(location.href===where&&document.body&&document.body.contains(pw)){"
+                + "if(el){el.click();}else if(f.requestSubmit){f.requestSubmit();}else{f.submit();}}"
+                + "}catch(e){}},2500);"
+                + "},90);"
+                + "return info+' control='+(el?'found':'none');"
                 + "})(" + js(c[0]) + "," + js(c[1]) + "," + (auto ? "true" : "false") + ");";
-        web.evaluateJavascript(script, null);
+        web.evaluateJavascript(script, new ValueCallback<String>() {
+            public void onReceiveValue(String v) {
+                AppLog.i("login", "login form: " + (v == null ? "?" : v.replace("\"", "")));
+            }
+        });
     }
 
     // ------------------------------------------------------------------ diagnostics

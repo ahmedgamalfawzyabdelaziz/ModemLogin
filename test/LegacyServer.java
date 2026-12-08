@@ -2,6 +2,8 @@ import javax.net.ssl.*; import java.io.*; import java.security.KeyStore; import 
 /** Mock modem: args = port protocol suite. Accepts ONLY that protocol and cipher suite. */
 public class LegacyServer { 
   static int PORT;
+  static boolean DUMP = System.getProperty("dump.headers") != null;
+  static java.util.List<String> HEADERS = new java.util.ArrayList<String>();
   public static void main(String[] a) throws Exception {
   PORT=Integer.parseInt(a[0]);
   KeyStore ks=KeyStore.getInstance("PKCS12"); ks.load(new FileInputStream("srv.p12"),"changeit".toCharArray());
@@ -12,16 +14,28 @@ public class LegacyServer {
   System.out.println("legacy server up "+a[1]+" "+a[2]); System.out.flush();
   while(true){ final SSLSocket s=(SSLSocket)ss.accept(); new Thread(()->serve(s)).start(); } }
   static void serve(SSLSocket s){ try{
-    InputStream in=s.getInputStream(); BufferedReader r=new BufferedReader(new InputStreamReader(in,StandardCharsets.ISO_8859_1)); String l=r.readLine(); String h; String cookie="-"; int len=0; String ae="-";
-    while((h=r.readLine())!=null&&!h.isEmpty()){ String lc=h.toLowerCase(); if(lc.startsWith("cookie:")) cookie=h.substring(7).trim(); if(lc.startsWith("content-length:")) len=Integer.parseInt(h.substring(15).trim()); if(lc.startsWith("accept-encoding:")) ae=h.substring(16).trim(); }
+    InputStream in=s.getInputStream(); BufferedReader r=new BufferedReader(new InputStreamReader(in,StandardCharsets.ISO_8859_1)); String l=r.readLine(); String h; String cookie="-"; int len=0; String ae="-"; String inm=null;
+    HEADERS.clear(); HEADERS.add(l);
+    while((h=r.readLine())!=null&&!h.isEmpty()){ HEADERS.add(h); String lc=h.toLowerCase(); if(lc.startsWith("cookie:")) cookie=h.substring(7).trim(); if(lc.startsWith("content-length:")) len=Integer.parseInt(h.substring(15).trim()); if(lc.startsWith("accept-encoding:")) ae=h.substring(16).trim(); }
     char[] bb=new char[len]; int off=0; while(off<len){int k=r.read(bb,off,len-off); if(k<0)break; off+=k;} String reqBody=new String(bb,0,off);
     String path=l.split(" ")[1]; String me="https://127.0.0.1:"+PORT;
     // The real modem closes the connection, with no response at all, for a request it refuses.
     // A stale session cookie is one thing it refuses; the app has to recover from that.
     if(cookie.indexOf("stale=1")>=0){ System.out.println("server closed on stale cookie: "+path); s.close(); return; }
+    // This firmware refuses a login that arrives as a GET with the credentials in the query: it
+    // closes the connection with no response at all. Same shape as the user's phone.
+    if(path.indexOf("?")>=0 && path.toLowerCase().indexOf("frm_username=")>=0){
+      System.out.println("server closed on a GET login (no token, credentials in the query)"); s.close(); return; }
     System.out.println("server saw ["+s.getSession().getProtocol()+" "+s.getSession().getCipherSuite()+"] "+l+" cookie="+cookie+" ae="+ae);
+    if(DUMP) { System.out.println("--- request headers as the modem sees them ---");
+      for(String x : HEADERS) System.out.println("   "+x);
+      System.out.println("--- end ---"); }
     OutputStream o=s.getOutputStream(); String hd; byte[] body=new byte[0];
-    if(path.equals("/r1")) hd="HTTP/1.1 302 Found\r\nLocation: r2\r\nSet-Cookie: A=1; Path=/; Secure\r\nContent-Length: 0\r\n\r\n";
+    if(inm!=null){ System.out.println("server answered 304 for "+path+" (it saw if-none-match)"); o.write("HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
+    if(l.startsWith("POST ")&&path.equals("/")){ body=("<html><body>WELCOME DASHBOARD</body></html>").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n\r\n";
+        System.out.println("server accepted POST / login: user="+reqBody.contains("Frm_Username=")+" password="+reqBody.contains("Frm_Password=")+" token="+reqBody.contains("TOK-abc123")); }
+    else if(path.indexOf("logintoken_lua.lua")>=0) { body=("var loginToken=\"TOK-abc123\";").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    else if(path.equals("/r1")) hd="HTTP/1.1 302 Found\r\nLocation: r2\r\nSet-Cookie: A=1; Path=/; Secure\r\nContent-Length: 0\r\n\r\n";
     else if(path.equals("/r2")) hd="HTTP/1.1 301 Moved\r\nLocation: "+me+"/final\r\nSet-Cookie: B=2; Path=/; Domain=127.0.0.1\r\nContent-Length: 0\r\n\r\n";
     else if(path.equals("/httpredir")) hd="HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:"+PORT+"/final\r\nContent-Length: 0\r\n\r\n";
     else if(path.equals("/loop1")) hd="HTTP/1.1 302 Found\r\nLocation: /loop2\r\nContent-Length: 0\r\n\r\n";
@@ -38,7 +52,11 @@ public class LegacyServer {
     else if(path.equals("/")) { StringBuilder b=new StringBuilder("<html><head><link rel=\"stylesheet\" href=\"/css/a.css\">");
         for(int i=1;i<=6;i++) b.append("<script src=\"/js/a").append(i).append(".js\"></script>");
         for(int i=1;i<=13;i++) b.append("<img src=\"/img/a").append(i).append(".gif\">");
-        b.append("</head><body><input type=password name=\"password\"><input name=\"Frm_Username\"></body></html>");
+        b.append("</head><body><form id=\"loginForm\" method=\"get\" action=\"/\">"
+            + "<input name=\"Frm_Username\" id=\"Frm_Username\"><input type=\"password\" name=\"Frm_Password\" id=\"Frm_Password\">"
+            + "<input type=\"hidden\" name=\"Frm_LoginToken\" id=\"Frm_LoginToken\" value=\"\">"
+            + "<input type=\"submit\" value=\"Login\"></form>"
+            + "<script src=\"/function_module/login_module/login_page/logintoken_lua.lua\"></script></body></html>");
         body=b.toString().getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".css")) { body=("body{color:#111;font:12px sans-serif}").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".js")) { body=("var modem=1;function f(){return \""+path+"\";}").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: application/x-javascript\r\nContent-Length: "+body.length+"\r\n\r\n"; }

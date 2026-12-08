@@ -73,7 +73,7 @@ public class ColdTest {
         errs.clear();
         String recovered = get("/abs", "stale=1");
         check("recovered from a request the modem closed", recovered.startsWith("200"), recovered);
-        check("logged the cookie-free retry", AppLog.fullText().contains("one retry without them"), "log line present");
+        check("the closed request did not surface as an error", errs.isEmpty(), "errors=" + errs);
 
         File out = new File("coldcache/pagefiles.txt");
         String summary = p.exportStaticPages(out);

@@ -441,7 +441,11 @@ public class LegacyTlsProxy {
                 String n = h[0].toLowerCase(Locale.ROOT);
                 if (n.equals("host") || n.equals("connection") || n.equals("proxy-connection") || n.equals("keep-alive")
                         || n.equals("accept-encoding") || n.equals("upgrade-insecure-requests")
-                        || n.equals("content-length") || n.equals("transfer-encoding") || n.equals("expect")) continue;
+                        || n.equals("content-length") || n.equals("transfer-encoding") || n.equals("expect")
+                        // A conditional request makes the modem answer 304 with no body, and the disk
+                        // cache only keeps 200s, so the cache never refilled after he cleared it.
+                        // Ask for the whole thing: Chrome keeps its own copy either way.
+                        || n.equals("if-none-match") || n.equals("if-modified-since") || n.equals("if-range")) continue;
                 fwd.add(n.equals("origin") || n.equals("referer")
                         ? new String[] { h[0], h[1].replace(loopOrigin, "https://" + host) } : h);
             }
@@ -476,14 +480,33 @@ public class LegacyTlsProxy {
             try {
                 r = fetchFollowing(method, rl[1], fwd, body);
             } catch (ProxyException e) {
-                AppLog.e("http", method + " " + pathOf(rl[1]) + " failed kind=" + e.kind
-                        + " after " + (System.currentTimeMillis() - t0) + "ms", e.getCause());
-                if (listener != null) listener.onProxyError(e.kind);
-                sendStatus(cout, 502, "Bad Gateway"); // empty body; the app shows its own Arabic message
-                return;
+                // A login that arrives as GET /?Frm_Username=... is closed by this firmware. Send it
+                // the way the page's own script would have: token first, then POST / with the fields.
+                if (method.equals("GET") && isLoginAttempt(rl[1])) {
+                    try {
+                        r = loginByPost(rl[1]);
+                        AppLog.w("login", "the GET login was closed; sent it as POST with the token field filled ("
+                                + (loginTokenSent ? "yes" : "no") + ") and it answered " + r.status);
+                    } catch (ProxyException e2) {
+                        AppLog.e("http", "POST / login failed kind=" + e2.kind
+                                + " after " + (System.currentTimeMillis() - t0) + "ms", e2.getCause());
+                        if (listener != null) listener.onProxyError(e2.kind);
+                        sendStatus(cout, 502, "Bad Gateway");
+                        return;
+                    }
+                } else {
+                    AppLog.e("http", method + " " + pathOf(rl[1]) + " failed kind=" + e.kind
+                            + " after " + (System.currentTimeMillis() - t0) + "ms", e.getCause());
+                    if (listener != null) listener.onProxyError(e.kind);
+                    sendStatus(cout, 502, "Bad Gateway"); // empty body; the app shows its own Arabic message
+                    return;
+                }
             }
             AppLog.i("http", method + " " + pathOf(rl[1]) + " " + r.status + " "
                     + (System.currentTimeMillis() - t0) + "ms " + r.body.length + "B");
+            if (method.equals("GET") && isLoginAttempt(rl[1]))
+                AppLog.i("login", "the modem answered the login request with " + r.status
+                        + " (" + r.body.length + "B)");
             if (method.equals("POST") && (r.status == 200 || r.status == 302 || r.status == 303)) {
                 // Only the page the modem itself named. Guessing a path was the bug: it asked for
                 // /getpage.lua, which this firmware does not serve, and the modem answered by
@@ -743,6 +766,78 @@ public class LegacyTlsProxy {
         } finally {
             returnConn(up, reusable);
             poolPermits.release();
+        }
+    }
+
+    /** The token endpoint this firmware's own login page reads before it posts the form. */
+    private static final String LOGIN_TOKEN_PATH =
+            "/function_module/login_module/login_page/logintoken_lua.lua";
+
+    private static boolean isLoginAttempt(String target) {
+        String low = target.toLowerCase(Locale.ROOT);
+        return low.indexOf("frm_username=") >= 0 && low.indexOf("frm_password=") >= 0;
+    }
+
+    /**
+     * The login the way the page's own script does it: read the token, then POST / with the same
+     * fields in the body. Used only when the page's own navigation was closed by the modem, which
+     * is the one case where the WebView would otherwise get a 502 and an error page.
+     */
+    private boolean loginTokenSent;
+
+    private Resp loginByPost(String target) throws ProxyException {
+        loginTokenSent = false;
+        int q = target.indexOf('?');
+        String query = q >= 0 ? target.substring(q + 1) : target;
+        String token = null;
+        try {
+            Page t = readPage(LOGIN_TOKEN_PATH);
+            if (t.ok() && t.body != null) {
+                String raw = t.body.trim();
+                int a = raw.indexOf('"');
+                int b = raw.lastIndexOf('"');
+                token = a >= 0 && b > a ? raw.substring(a + 1, b) : raw;
+                if (token.length() > 512) token = token.substring(0, 512);
+            }
+        } catch (Exception ignored) {
+            token = null; // no token: still worth trying the POST, some builds do not ask for one
+        }
+        StringBuilder b = new StringBuilder(query);
+        if (token != null && token.length() > 0) {
+            String field = tokenFieldName();
+            if (field != null) { b.append('&').append(field).append('=').append(urlEncode(token)); loginTokenSent = true; }
+        }
+        byte[] body = b.toString().getBytes(StandardCharsets.ISO_8859_1);
+        List<String[]> h = new ArrayList<String[]>();
+        h.add(new String[] { "User-Agent", userAgent });
+        h.add(new String[] { "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" });
+        h.add(new String[] { "Accept-Language", "ar,en-US;q=0.8,en;q=0.7" });
+        h.add(new String[] { "Referer", "https://" + host + "/" });
+        h.add(new String[] { "Content-Type", "application/x-www-form-urlencoded" });
+        return fetchFollowing("POST", "/", h, body, false);
+    }
+
+    /**
+     * The name of the hidden field the login page puts the token in. Read out of the page the modem
+     * served, never guessed: if the page does not name one, no token is sent at all.
+     */
+    private String tokenFieldName() {
+        DiskCache d = disk;
+        if (d == null) return null;
+        DiskCache.Entry e = d.get("p:/");
+        if (e == null || e.body == null) return null;
+        String html = new String(e.body, StandardCharsets.ISO_8859_1);
+        if (html.toLowerCase(Locale.ROOT).indexOf("logintoken_lua.lua") < 0) return null;
+        Matcher m = Pattern.compile("(?:id|name)\\s*=\\s*[\"']([A-Za-z0-9_]*(?i:token)[A-Za-z0-9_]*)[\"']")
+                .matcher(html);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static String urlEncode(String v) {
+        try {
+            return java.net.URLEncoder.encode(v, "UTF-8");
+        } catch (Exception e) {
+            return v;
         }
     }
 
