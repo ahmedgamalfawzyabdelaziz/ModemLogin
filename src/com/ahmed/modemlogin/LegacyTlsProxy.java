@@ -1371,6 +1371,144 @@ public class LegacyTlsProxy {
         return keep.size() + " files, " + out.length() + " bytes";
     }
 
+    // ---------------------------------------------------------------- the page pack
+
+    /** Where the pack records what it seeded: the id on the first line, then one path per line. */
+    private static final String PACK_META = "m:pack";
+
+    private static String headerOf(java.util.List<String[]> headers, String name) {
+        if (headers == null) return null;
+        for (String[] h : headers) if (h[0] != null && h[0].equalsIgnoreCase(name)) return h[1];
+        return null;
+    }
+
+    /** Seeds the disk cache from a page pack. Returns a summary for the log, or null when it seeded nothing. */
+    public String seedPack(java.util.List<PagePack.Entry> entries, String packId) {
+        DiskCache d = disk;
+        if (d == null || entries == null || entries.isEmpty()) return null;
+        int files = 0;
+        long bytes = 0;
+        StringBuilder paths = new StringBuilder();
+        for (PagePack.Entry e : entries) {
+            // A pack never carries the page or the token file, only the static files it can cache.
+            if (!isStaticAsset(e.path)) continue;
+            // Never over a file the app already fetched from the modem: the modem's copy wins.
+            if (d.get("a:" + e.path) != null) continue;
+            d.put("a:" + e.path, e.statusLine, e.status, e.headers, e.body);
+            files++;
+            bytes += e.body.length;
+            if (paths.length() > 0) paths.append('\n');
+            paths.append(e.path);
+        }
+        if (files == 0) return null;
+        byte[] meta = (packId + "\n" + paths).getBytes(StandardCharsets.ISO_8859_1);
+        d.put(PACK_META, "HTTP/1.1 200 OK", 200, new ArrayList<String[]>(), meta);
+        return files + " files, " + bytes + " bytes, pack " + packId;
+    }
+
+    /** The id of the pack that seeded this cache, or null when no pack has. */
+    public String packId() {
+        DiskCache d = disk;
+        if (d == null) return null;
+        DiskCache.Entry m = d.get(PACK_META);
+        if (m == null || m.body == null) return null;
+        String all = new String(m.body, StandardCharsets.ISO_8859_1);
+        int nl = all.indexOf('\n');
+        return nl < 0 ? all.trim() : all.substring(0, nl).trim();
+    }
+
+    /** The last pack check: {current, replaced, dropped, failed}, or null when none has run. */
+    public int[] lastPack;
+
+    /** How long ago the pack seeded this cache, or -1 when no pack has. */
+    public long packAgeMs() {
+        DiskCache d = disk;
+        if (d == null) return -1;
+        DiskCache.Entry m = d.get(PACK_META);
+        if (m == null) return -1;
+        return System.currentTimeMillis() - m.storedAt;
+    }
+
+    /** The paths the pack seeded, or null when none has. */
+    public java.util.List<String> packPaths() {
+        DiskCache d = disk;
+        if (d == null) return null;
+        DiskCache.Entry m = d.get(PACK_META);
+        if (m == null || m.body == null) return null;
+        String[] lines = new String(m.body, StandardCharsets.ISO_8859_1).split("\n");
+        java.util.List<String> out = new ArrayList<String>();
+        for (int i = 1; i < lines.length; i++) if (lines[i].startsWith("/")) out.add(lines[i].trim());
+        return out.isEmpty() ? null : out;
+    }
+
+    /**
+     * Checks every file the pack seeded against the modem, with the validator the modem itself sent.
+     * A 304 keeps the packed copy; a 200 replaces it. That is what stops a stale pack from pinning
+     * an old page: the first start after a firmware change replaces every file that changed, and the
+     * log names each one with its old and new size.
+     */
+    public String revalidatePack() {
+        java.util.List<String> paths = packPaths();
+        if (paths == null) return null;
+        // This firmware sends the same ETag string on every file ("4b34b59d..."), so the tag says
+        // nothing about which file changed: a conditional request for a file that did change would
+        // come back 304 and the pack would keep its old bytes. A validator is only used when every
+        // path carries its own; otherwise the bytes are compared.
+        java.util.Set<String> tags = new java.util.HashSet<String>();
+        boolean ownValidators = true;
+        for (String path : paths) {
+            DiskCache d0 = disk;
+            DiskCache.Entry e0 = d0 == null ? null : d0.get("a:" + path);
+            String tag = e0 == null ? null : headerOf(e0.headers, "etag");
+            if (tag == null || tag.length() == 0) continue;
+            if (!tags.add(tag)) { ownValidators = false; break; }
+        }
+        if (!ownValidators) AppLog.i("pack", "the modem's ETag is the same on every file, so the check "
+                + "compares the bytes instead of trusting it");
+        int current = 0, replaced = 0, dropped = 0, failed = 0;
+        for (String path : paths) {
+            DiskCache d = disk;
+            DiskCache.Entry cached = d == null ? null : d.get("a:" + path);
+            if (cached == null) continue;
+            java.util.List<String[]> h = new ArrayList<String[]>();
+            h.add(new String[] { "User-Agent", userAgent });
+            h.add(new String[] { "Accept", "*/*" });
+            h.add(new String[] { "Referer", "https://" + host + "/" });
+            String etag = null, lastMod = null;
+            for (String[] hh : cached.headers) {
+                if (hh[0].equalsIgnoreCase("etag")) etag = hh[1];
+                if (hh[0].equalsIgnoreCase("last-modified")) lastMod = hh[1];
+            }
+            if (ownValidators && etag != null) h.add(new String[] { "If-None-Match", etag });
+            if (ownValidators && lastMod != null) h.add(new String[] { "If-Modified-Since", lastMod });
+            try {
+                // Through the serial pool, so the check queues behind the page instead of opening a
+                // second connection the modem would refuse.
+                Resp r = fetchFollowing("GET", path, h, new byte[0], true);
+                if (r.status == 304) { current++; continue; }
+                if (r.status == 200 && r.body != null && r.body.length > 0) {
+                    if (java.util.Arrays.equals(r.body, cached.body)) { current++; continue; }
+                    diskPut("a:" + path, r);
+                    replaced++;
+                    AppLog.w("pack", "replaced " + path + ": " + cached.body.length + "B -> " + r.body.length + "B");
+                } else if (r.status == 404 || r.status == 410) {
+                    if (d != null && d.remove("a:" + path)) {
+                        dropped++;
+                        AppLog.w("pack", "dropped " + path + ": the modem no longer serves it");
+                    } else failed++;
+                } else failed++;
+            } catch (Exception e) {
+                failed++;
+                AppLog.w("pack", "could not check " + path + ": " + e.getClass().getSimpleName());
+            }
+        }
+        lastPack = new int[] { current, replaced, dropped, failed };
+        String summary = "pack revalidated: " + current + " current, " + replaced + " replaced, "
+                + dropped + " dropped, " + failed + " failed";
+        AppLog.i("pack", summary);
+        return summary;
+    }
+
     /** Hex, not base64: java.util.Base64 needs API 26 and this app runs from 24. */
     private static String hex(byte[] b) {
         char[] digits = "0123456789abcdef".toCharArray();

@@ -74,6 +74,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private TextView statusLine;
     private TextView note;
     private TextView cacheInfo;
+    private TextView packInfo;
     private String lastOkAt;
     private EditText userField;
     private EditText passField;
@@ -82,6 +83,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private int autoTries;
     private String autoTriedUrl;
     private boolean autoCapped;
+    private boolean packChecked;
     private TextView plainRow;
     private LinearLayout speedCard;
     private LinearLayout netCard;
@@ -399,10 +401,18 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         cacheInfo.setText(R.string.cache_off);
         panel.addView(cacheInfo);
 
+        packInfo = new TextView(this);
+        packInfo.setTextSize(12);
+        packInfo.setTextColor(col(R.color.text_dim));
+        packInfo.setPadding(0, dp(6), 0, 0);
+        packInfo.setText(R.string.pack_none);
+        panel.addView(packInfo);
+
         panel.addView(row(R.string.clear_cache, new View.OnClickListener() {
             public void onClick(View v) {
                 LegacyTlsProxy p = proxy;
                 long freed = p == null ? 0 : p.clearCaches();
+                if (p != null) seedPackIfNeeded(p); // the pack lives in the APK, so it comes back
                 updateCacheInfo();
                 String mb = String.format(java.util.Locale.US, "%.1f", freed / (1024.0 * 1024.0));
                 Toast.makeText(MainActivity.this, getString(R.string.cache_cleared, mb), Toast.LENGTH_SHORT).show();
@@ -533,6 +543,68 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         LegacyTlsProxy p = proxy;
         DiskCache d = p == null ? null : p.diskCache();
         cacheInfo.setText(d == null ? getString(R.string.cache_off) : getString(R.string.cache_info, d.describe()));
+        if (packInfo == null) return;
+        java.util.List<String> paths = p == null ? null : p.packPaths();
+        if (paths == null) { packInfo.setText(R.string.pack_none); return; }
+        int[] last = p.lastPack;
+        String tail = last == null
+                ? getString(R.string.pack_unchecked)
+                : getString(R.string.pack_checked, last[0], last[1], last[2]);
+        packInfo.setText(getString(R.string.pack_info, paths.size()) + tail);
+    }
+
+    /** Imports the page pack that ships inside the APK, once per pack id. */
+    private void seedPackIfNeeded(final LegacyTlsProxy p) {
+        try {
+            boolean found = false;
+            String[] listed = getAssets().list("");
+            if (listed != null) for (String s : listed) if ("pagepack.mpk".equals(s)) { found = true; break; }
+            if (!found) return;
+            java.io.InputStream in = getAssets().open("pagepack.mpk");
+            java.util.List<PagePack.Entry> entries;
+            try { entries = PagePack.parse(in); } finally { in.close(); }
+            if (entries == null) { AppLog.w("pack", "the shipped page pack could not be read; ignored"); return; }
+            String id = entries.size() + "-" + packDigest(entries);
+            if (id.equals(p.packId())) return; // this very pack already seeded the cache
+            String summary = p.seedPack(entries, id);
+            if (summary != null) AppLog.i("pack", "seeded " + summary);
+        } catch (Exception e) {
+            AppLog.w("pack", "page pack not seeded: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /** A short digest of the pack's contents, so a different pack is never taken for this one. */
+    private static String packDigest(java.util.List<PagePack.Entry> entries) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            for (PagePack.Entry e : entries) { md.update(e.path.getBytes("UTF-8")); md.update(e.body); }
+            byte[] d = md.digest();
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < 8; i++) b.append(String.format("%02x", d[i]));
+            return b.toString();
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    /** One pack check per session, in the background, a few seconds after the page is usable. */
+    private void checkPackOnce() {
+        if (packChecked) return;
+        packChecked = true;
+        new Thread(new Runnable() {
+            public void run() {
+                LegacyTlsProxy p = proxy;
+                if (p == null || p.packPaths() == null) return;
+                // A pack seeded minutes ago came from this modem; checking it would only cost
+                // handshakes on the first start. Once every six hours is enough to catch a change.
+                long age = p.packAgeMs();
+                if (age >= 0 && age < 6L * 60 * 60 * 1000) return;
+                // Late enough that his first taps are not queued behind the check on the one
+                // connection the modem allows.
+                try { Thread.sleep(20000); } catch (InterruptedException ignored) { return; }
+                p.revalidatePack();
+            }
+        }, "pack-check").start();
     }
 
     private void showPage() {
@@ -542,6 +614,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         if (web != null) web.setVisibility(View.VISIBLE);
         autofill();
         AppLog.i("app", "page shown");
+        checkPackOnce();
     }
 
     private LinearLayout resultCard() {
@@ -1196,6 +1269,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                         p.setUserAgent(WebSettings.getDefaultUserAgent(MainActivity.this));
                         // The whole point of this build: what one run paid for, the next run keeps.
                         p.setDiskCache(new DiskCache(new java.io.File(getCacheDir(), "http")));
+                        seedPackIfNeeded(p);
                         port = p.start();
                         proxy = p;
                     }
@@ -1384,8 +1458,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             if (shownPath.equals(autoTriedUrl)) autoTries++; else { autoTriedUrl = shownPath; autoTries = 1; }
             if (autoTries > AUTO_LOGIN_MAX) {
                 auto = false;
-                if (!autoCapped) { autoCapped = true; AppLog.i("login", "auto login stopped after "
-                        + AUTO_LOGIN_MAX + " attempts on " + shownPath + "; leaving the form to him"); }
+                autoCapped = true; // reported below, where the page itself says whether the form is gone
             } else {
                 AppLog.i("login", "auto login attempt " + autoTries + " of " + AUTO_LOGIN_MAX + " on " + shownPath);
             }
@@ -1475,9 +1548,19 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "})(" + js(c[0]) + "," + js(c[1]) + ","
                 + (auto ? (autoTries >= 2 ? "'click'" : "true") : "false") + ");";
         final boolean wasAuto = auto;
+        final boolean cappedNow = autoCapped;
+        final int tries = autoTries;
         web.evaluateJavascript(script, new ValueCallback<String>() {
             public void onReceiveValue(String v) {
-                AppLog.i("login", "login form: " + (v == null ? "?" : v.replace("\"", "")));
+                String shown = v == null ? "?" : v.replace("\"", "");
+                if (shown.contains("nofield") && tries > 0) {
+                    // The page no longer has a password field: the login landed. Say so, not a cap.
+                    AppLog.i("login", "the login form is gone after " + tries + " attempt(s): the login landed");
+                } else if (cappedNow) {
+                    AppLog.i("login", "auto login stopped after " + AUTO_LOGIN_MAX + " attempts on " + shownPath
+                            + "; the form is still there, leaving it to him");
+                }
+                AppLog.i("login", "login form: " + shown);
             }
         });
         if (wasAuto) {

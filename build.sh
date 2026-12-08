@@ -23,7 +23,19 @@ JAVA
 
 $BT/aapt2 compile --dir res -o build/res
 $BT/aapt2 link -I $AJ --manifest AndroidManifest.xml --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 23 --version-name 3.2.4 --java build/gen -o build/unsigned.apk build/res/*.flat
+  --version-code 24 --version-name 3.3 --java build/gen -o build/unsigned.apk build/res/*.flat
+# The page pack: the modem's own static files, exported from the app and shipped inside the APK.
+# No file means no pack, and the app starts with an empty cache exactly as before.
+PACK=${PACK:-pagepack.mpk}
+if [ -f "$PACK" ]; then
+  mkdir -p build/assets
+  cp "$PACK" build/assets/pagepack.mpk
+  (cd build && zip -q unsigned.apk assets/pagepack.mpk)
+  echo "page pack inside the APK: $PACK ($(stat -c%s "$PACK") bytes, sha256 $(sha256sum "$PACK" | cut -c1-16))"
+else
+  echo "no page pack in this build: $PACK not found"
+fi
+
 javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -cp "$AJ:$LIB/bcprov.jar:$LIB/bctls.jar:$LIB/bcutil.jar" \
   -d build/classes $(find src build/gen -name '*.java')
 

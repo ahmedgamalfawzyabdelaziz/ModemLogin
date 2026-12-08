@@ -158,6 +158,19 @@ public final class DiskCache {
         return e;
     }
 
+    /** Drops one entry: used when the modem says a file it used to serve is gone. */
+    public boolean remove(String key) {
+        if (!enabled()) return false;
+        File f = fileFor(key);
+        long len = f.isFile() ? f.length() : 0;
+        if (!f.delete()) return false;
+        synchronized (this) {
+            total -= len;
+            if (count > 0) count--;
+        }
+        return true;
+    }
+
     /** Stores one response. Silently does nothing when it is too big or the disk refuses. */
     public void put(String key, String statusLine, int status, List<String[]> headers, byte[] body) {
         if (!enabled() || body == null || body.length > MAX_ITEM) return;

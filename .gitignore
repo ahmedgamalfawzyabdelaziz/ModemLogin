@@ -12,3 +12,7 @@ test/c.pem
 test/out/
 test/out*/
 *.log
+
+# the page pack is a build input, never part of the repo
+*.mpk
+pagepack.mpk

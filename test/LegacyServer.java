@@ -3,6 +3,10 @@ import javax.net.ssl.*; import java.io.*; import java.security.KeyStore; import 
 public class LegacyServer { 
   static int PORT;
   static boolean DUMP = System.getProperty("dump.headers") != null;
+  /** PackTest only: send the modem's own validators, answer 304 only when the tag still matches, and
+   *  let the test change a file's bytes or make a file disappear mid-session. */
+  static boolean PACKSRV = Boolean.getBoolean("pack.server");
+  static volatile boolean V2, GONE, SHARED;
   static java.util.List<String> HEADERS = new java.util.ArrayList<String>();
     /** The login page this firmware serves, with its token field and its own token script. */
     static boolean FIRST_REFUSED;
@@ -65,7 +69,16 @@ public class LegacyServer {
       for(String x : HEADERS) System.out.println("   "+x);
       System.out.println("--- end ---"); }
     OutputStream o=s.getOutputStream(); String hd; byte[] body=new byte[0];
-    if(inm!=null){ System.out.println("server answered 304 for "+path+" (it saw if-none-match)"); o.write("HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
+    String etagOf = PACKSRV ? (SHARED ? "\"shared\"" : "\"" + Integer.toHexString((path + (V2 ? ":v2" : ":v1")).hashCode()) + "\"") : null;
+    if(PACKSRV && path.equals("/switch-shared")){ SHARED=true; System.out.println("server: one ETag for every file now");
+      o.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nSHARE\n".getBytes()); o.flush(); s.close(); return; }
+    if(PACKSRV && path.equals("/switch-v2")){ V2=true; System.out.println("server: every asset changed to v2");
+      o.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nv2\n".getBytes()); o.flush(); s.close(); return; }
+    if(PACKSRV && path.equals("/switch-gone")){ GONE=true; System.out.println("server: /js/a3.js is gone now");
+      o.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nGONE\n".getBytes()); o.flush(); s.close(); return; }
+    if(PACKSRV && GONE && path.equals("/js/a3.js")){ System.out.println("server answered 404 for "+path);
+      o.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
+    if(inm!=null && (PACKSRV && SHARED || !PACKSRV || inm.equals(etagOf))){ System.out.println("server answered 304 for "+path+" (it saw if-none-match"+(PACKSRV?" matching":"")+")"); o.write("HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
     if(l.startsWith("POST ")&&path.equals("/")){
         // What this firmware demands of a login, and why it refuses: the same rules his page implies.
         String u=field(reqBody,"Frm_Username"), p=field(reqBody,"Frm_Password");
@@ -107,8 +120,10 @@ public class LegacyServer {
         o.write((Integer.toHexString(z.length-half)+"\r\n").getBytes()); o.write(z,half,z.length-half); o.write("\r\n0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
     else if(path.equals("/")) { body=loginPage().getBytes();
         hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n"; }
-    else if(path.endsWith(".css")) { body=("body{color:#111;font:12px sans-serif}").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: "+body.length+"\r\n\r\n"; }
-    else if(path.endsWith(".js")) { body=("var modem=1;function f(){return \""+path+"\";}").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: application/x-javascript\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    else if(path.endsWith(".css")) { body=("body{color:#111;font:12px sans-serif}"+(V2?"/*v2*/":"")).getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    else if(path.endsWith(".js")) { body=("var modem=1;function f(){return \""+path+"\";}"+(V2?"/*v2*/":"")).getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: application/x-javascript\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".gif")) { body=new byte[]{71,73,70,56,57,97,1,0,1,0}; hd="HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else { body=("<html><body>MODEM LOGIN PAGE OK "+path+" cookie="+cookie+"</body></html>").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    if(PACKSRV && etagOf!=null && hd!=null && hd.startsWith("HTTP/1.1 200")){ int cut=hd.lastIndexOf("\r\n\r\n");
+      hd=hd.substring(0,cut)+"\r\nETag: "+etagOf+"\r\nLast-Modified: Mon, 07 Dec 2026 10:00:00 GMT"+hd.substring(cut); }
     o.write(hd.getBytes(StandardCharsets.ISO_8859_1)); o.write(body); o.flush(); s.close(); }catch(Exception e){System.out.println("server err "+e.getMessage());} } }
