@@ -1561,12 +1561,18 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "'input[name*=ogin i]','button[name*=ogin i]','input[type=button]','button','a[onclick]'];"
                 // His own tap lands first time, and it does it after the page's own token fetch. Attempt two
                 // therefore waits for that fetch and clicks the page's own control, and posts nothing itself.
-                + "setTimeout(function(){try{if(document.body&&document.body.contains(pw)){var el2=null;"
+                // The click is what starts the page's own token fetch, so there is nothing to wait for:
+                // click as soon as the form is there, and click once more if the page is still sitting
+                // on the form four seconds later. After a real submit the page navigates and this
+                // timer dies with it, so the second click only ever happens when the first did nothing.
+                + "function clk(n){try{if(!document.body||!document.body.contains(pw))return;var el2=null;"
                 + "for(var k=0;k<sel2.length&&!el2;k++){try{var c2=document.querySelectorAll(sel2[k]);"
-                + "for(var n=0;n<c2.length;n++){var q2=c2[n];var ty2=(q2.type||'').toLowerCase();"
+                + "for(var m=0;m<c2.length;m++){var q2=c2[m];var ty2=(q2.type||'').toLowerCase();"
                 + "if(ty2==='hidden'||q2.disabled)continue;el2=q2;break;}}catch(e){}}"
-                + "if(el2){el2.click();window.__ml_state='clicked';}else{f.submit();window.__ml_state='clicked-submit';}}}catch(e){"
-                + "window.__ml_state='click-failed';}},12000);"
+                + "if(el2){el2.click();window.__ml_state='clicked';}else{f.submit();window.__ml_state='clicked-submit';}}"
+                + "catch(e){window.__ml_state='click-failed';}}"
+                + "setTimeout(function(){clk(1);},300);"
+                + "setTimeout(function(){clk(2);},4000);"
                 + "return 'click mode, nothing posted by the app';}"
                 // One line, no credentials and no query: what the form is, and the field names it carries.
                 + "var info='method='+(f.method||'get')+' action='+(f.getAttribute('action')||'none')"
