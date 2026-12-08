@@ -167,6 +167,9 @@ public class LegacyTlsProxy {
 
     public void setPlainMode(boolean plain) { plainMode = plain; }
     public boolean isPlainMode() { return plainMode; }
+
+    /** True once a POST in this session came back as anything other than the login page. */
+    public boolean loggedIn() { return loggedInThisRun; }
     public TlsProbe.Selection getSelection() { return selection; }
 
     /** The combination to try first next time, as a short string; null until something worked. */

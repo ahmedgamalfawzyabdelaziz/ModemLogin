@@ -14,6 +14,7 @@ final class Prefs {
     private static final String KEY_AUTO_LOGIN = "auto_login";
     private static final String KEY_ANIM = "connect_anim";
     private static final String KEY_STRIP = "status_strip";
+    private static final String KEY_REFUSALS = "post_refusals";
 
     private final SharedPreferences sp;
 
@@ -52,4 +53,12 @@ final class Prefs {
     boolean statusStrip() { return sp.getBoolean(KEY_STRIP, true); }
 
     void setStatusStrip(boolean on) { sp.edit().putBoolean(KEY_STRIP, on).apply(); }
+
+    /**
+     * How many starts in a row the modem has refused the app's own login. Survives restarts on
+     * purpose: it is what lets a later start skip a path this modem keeps refusing.
+     */
+    int postRefusals() { return sp.getInt(KEY_REFUSALS, 0); }
+
+    void setPostRefusals(int n) { sp.edit().putInt(KEY_REFUSALS, n < 0 ? 0 : n).apply(); }
 }

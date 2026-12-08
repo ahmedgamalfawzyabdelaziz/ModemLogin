@@ -80,9 +80,12 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private EditText passField;
     private Switch autoSwitch;
     private static final int AUTO_LOGIN_MAX = 2;
+    /** How long a start that skipped the app's own login waits before it counts as not getting in. */
+    private static final int SKIP_CHECK_MS = 20000;
     private int autoTries;
     private String autoTriedUrl;
     private boolean autoCapped;
+    private LoginPolicy policy;
     private boolean packChecked;
     private boolean packAsset;
     private TextView plainRow;
@@ -119,6 +122,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         // Read from the package, never a literal: a log that names the wrong build costs a night.
         AppLog.i("app", "start version " + versionName() + " (" + versionCode() + ") on Android " + Build.VERSION.RELEASE);
         prefs = new Prefs(this);
+        policy = new LoginPolicy(prefs.postRefusals());
         store = new CredentialStore(this);
         buildUi();
         startWork();
@@ -415,6 +419,11 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 LegacyTlsProxy p = proxy;
                 long freed = p == null ? 0 : p.clearCaches();
                 if (p != null) seedPackIfNeeded(p); // the pack lives in the APK, so it comes back
+                boolean wasSkipping = policy != null && policy.skipping();
+                if (policy != null) policy.reset();
+                prefs.setPostRefusals(0); // clearing the cache is always a way back to the known-good path
+                if (wasSkipping)
+                    AppLog.i("login", "the cache was cleared: the app's own login is tried first again");
                 updateCacheInfo();
                 String mb = String.format(java.util.Locale.US, "%.1f", freed / (1024.0 * 1024.0));
                 Toast.makeText(MainActivity.this, getString(R.string.cache_cleared, mb), Toast.LENGTH_SHORT).show();
@@ -1500,13 +1509,25 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         String url = web.getUrl();
         if (url == null || !url.startsWith(LOCAL)) return;
         boolean auto = prefs.autoLogin();
+        // Fixed once per start, so a refusal counted now cannot change this start's own path.
+        policy.beginRun();
         final String shownPath = url.split("\\?", 2)[0]; // never the query: a login attempt carries the password in it
+        boolean clickMode = false;
         if (auto) {
             if (shownPath.equals(autoTriedUrl)) autoTries++; else { autoTriedUrl = shownPath; autoTries = 1; }
             if (autoTries > AUTO_LOGIN_MAX) {
                 auto = false;
                 autoCapped = true; // reported below, where the page itself says whether the form is gone
             } else {
+                clickMode = policy.clickMode(autoTries, AUTO_LOGIN_MAX);
+                if (autoTries == 1) {
+                    if (clickMode) {
+                        AppLog.i("login", "this start skips the app's own login: the modem refused it "
+                                + policy.refusals() + " times in a row, so it goes straight to the click");
+                    } else {
+                        policy.posted();
+                    }
+                }
                 AppLog.i("login", "auto login attempt " + autoTries + " of " + AUTO_LOGIN_MAX + " on " + shownPath);
             }
         }
@@ -1599,21 +1620,39 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "},90);"
                 + "return info+' control='+(el?'found':'none');"
                 + "})(" + js(c[0]) + "," + js(c[1]) + ","
-                + (auto ? (autoTries >= 2 ? "'click'" : "true") : "false") + ");";
+                + (auto ? (clickMode ? "'click'" : "true") : "false") + ");";
         final boolean wasAuto = auto;
         final boolean cappedNow = autoCapped;
         final int tries = autoTries;
+        final boolean clickedFirst = clickMode && autoTries == 1 && policy.skippingRun();
         web.evaluateJavascript(script, new ValueCallback<String>() {
             public void onReceiveValue(String v) {
                 String shown = v == null ? "?" : v.replace("\"", "");
+                boolean form = !shown.contains("nofield");
                 if (shown.contains("nofield") && tries > 0) {
                     // The page no longer has a password field: the login landed. Say so, not a cap.
                     AppLog.i("login", "the login form is gone after " + tries + " attempt(s): the login landed");
+                    // Only a real session ends the streak; a blank or error page is not one.
+                    int was = proxy != null && proxy.loggedIn() ? policy.accepted() : 0;
+                    if (was > 0) {
+                        prefs.setPostRefusals(0);
+                        AppLog.i("login", "the app's own login went through, so the streak is over: " + was + " back to 0");
+                    }
                 } else if (cappedNow) {
                     AppLog.i("login", "auto login stopped after " + AUTO_LOGIN_MAX + " attempts on " + shownPath
                             + "; the form is still there, leaving it to him");
+                } else if (form && tries >= 2 && policy.postedThisRun()) {
+                    // The app's own login posted and the modem handed the form back: that is a refusal.
+                    int n = policy.refused();
+                    prefs.setPostRefusals(n);
+                    if (n == LoginPolicy.SKIP_AT)
+                        AppLog.i("login", "the modem has refused the app's own login " + n
+                                + " times in a row: from the next start it goes straight to the click");
                 }
                 AppLog.i("login", "login form: " + shown);
+                if (clickedFirst && form) web.postDelayed(new Runnable() {
+                    public void run() { checkSkipOutcome(); }
+                }, SKIP_CHECK_MS);
             }
         });
         if (wasAuto) {
@@ -1634,6 +1673,22 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 AppLog.i("login", "auto login state after " + afterSeconds + "s: " + st);
             }
         });
+    }
+
+    /**
+     * A start that skipped the app's own login gets one look: if the modem has not given this session
+     * a page behind the login, the click did not work, and the next start goes back to the app's own
+     * login. Called from a timer after the click and again when the app closes.
+     */
+    private void checkSkipOutcome() {
+        LoginPolicy pol = policy;
+        if (pol == null || !pol.skippingRun()) return;
+        LegacyTlsProxy p = proxy;
+        if (p != null && p.loggedIn()) return; // the click got in
+        if (pol.skipFailed()) {
+            prefs.setPostRefusals(0);
+            AppLog.i("login", "the click did not get in this time: the app's own login is back for the next start");
+        }
     }
 
     // ------------------------------------------------------------------ diagnostics
@@ -1692,6 +1747,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
     @Override
     protected void onDestroy() {
+        checkSkipOutcome(); // a start that skipped the app's own login and never got in hands it back
         if (proxy != null) proxy.stop();
         if (web != null) web.destroy();
         super.onDestroy();
