@@ -10,11 +10,18 @@ public class LegacyServer {
   /** StalePageTest only: GET / is the dashboard while a session is live, the login page otherwise. */
   static boolean SESS = Boolean.getBoolean("session.pages");
   static volatile boolean LOGGED;
+  /** His firmware: the page behind the login carries a password field, and the session is keyed on a
+   *  cookie, so a request with the cookie gets the dashboard and one without gets the login page. */
+  static boolean HOSTILE = Boolean.getBoolean("hostile.dashboard");
+  static volatile String lastRootCookie = "";
+  static volatile int rootCount;
   static java.util.List<String> HEADERS = new java.util.ArrayList<String>();
     /** The page behind the login: no password field, and it only makes sense with a live session. */
     static String dashboardPage(){ StringBuilder b=new StringBuilder(
         "<html><head><title>ZTE</title></head><body><div id=\"main\">WELCOME DASHBOARD</div>");
       for(int i=0;i<120;i++) b.append("<div class=\"row\">interface ").append(i).append("</div>");
+      if(HOSTILE) b.append("<form id=\"relogin\" method=\"post\" action=\"/\"><input name=\"Frm_Username\">"
+          + "<input type=\"password\" name=\"Frm_Password\" id=\"Frm_Password\"></form>");
       b.append("</body></html>"); return b.toString(); }
 
     /** The login page this firmware serves, with its token field and its own token script. */
@@ -103,10 +110,10 @@ public class LegacyServer {
         else if(decoy!=null&&decoy.length()>0) why="decoy password filled";
         else if(t==null||!t.equals(TOKEN)) why="no token";
         else if(!ses) why="no session cookie";
-        if(why==null){ body=(SESS ? dashboardPage() : "<html><body>WELCOME DASHBOARD</body></html>").getBytes();
+        if(why==null){ body=((SESS||HOSTILE) ? dashboardPage() : "<html><body>WELCOME DASHBOARD</body></html>").getBytes();
           if(SESS) LOGGED=true;
           hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n"
-             +(SESS?"Set-Cookie: SESSION=on; Path=/\r\n":"")+"\r\n";
+             +((SESS||HOSTILE)?"Set-Cookie: SESSION=on; Path=/\r\n":"")+"\r\n";
           System.out.println("server accepted POST / login: userlen="+u.length()+" passlen="+p.length()+" tokenlen="+t.length()+" cookie=true"); }
         else { body=loginPage().getBytes();
           hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n";
@@ -131,8 +138,12 @@ public class LegacyServer {
         o.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n").getBytes());
         int half=z.length/2; o.write((Integer.toHexString(half)+"\r\n").getBytes()); o.write(z,0,half); o.write("\r\n".getBytes());
         o.write((Integer.toHexString(z.length-half)+"\r\n").getBytes()); o.write(z,half,z.length-half); o.write("\r\n0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
-    else if(path.equals("/")) { body=(SESS && LOGGED ? dashboardPage() : loginPage()).getBytes();
+    else if(path.equals("/")) { lastRootCookie=cookie; rootCount++;
+        boolean live = HOSTILE ? cookie.indexOf("SESSION=on")>=0 : (SESS && LOGGED);
+        body=(live ? dashboardPage() : loginPage()).getBytes();
         hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    else if(path.equals("/last-cookie")) { body=(rootCount+" "+(lastRootCookie.isEmpty()?"-":lastRootCookie)).getBytes();
+        hd="HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".css")) { body=("body{color:#111;font:12px sans-serif}"+(V2?"/*v2*/":"")).getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".js")) { body=("var modem=1;function f(){return \""+path+"\";}"+(V2?"/*v2*/":"")).getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: application/x-javascript\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".gif")) { body=new byte[]{71,73,70,56,57,97,1,0,1,0}; hd="HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: "+body.length+"\r\n\r\n"; }

@@ -1380,7 +1380,17 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
     private void retryNow() {
         LegacyTlsProxy p = proxy;
-        if (p != null) p.reset();
+        // Judge the start that is ending before its state is dropped, then start over: a reconnect is a
+        // fresh start, and the counter that stops the app trying twice in one start must not carry over.
+        checkSkipOutcome();
+        autoTries = 0;
+        autoTriedUrl = null;
+        autoCapped = false;
+        if (policy != null) policy.restart();
+        if (p != null) {
+            p.reset();
+            p.skipPageCacheOnce(); // a reconnect asks the modem, not our own disk
+        }
         startWork();
     }
 
@@ -1629,14 +1639,20 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             public void onReceiveValue(String v) {
                 String shown = v == null ? "?" : v.replace("\"", "");
                 boolean form = !shown.contains("nofield");
+                boolean fromCache = proxy != null && proxy.pageCameFromCache(shownPath);
                 if (shown.contains("nofield") && tries > 0) {
-                    // The page no longer has a password field: the login landed. Say so, not a cap.
-                    AppLog.i("login", "the login form is gone after " + tries + " attempt(s): the login landed");
-                    // Only a real session ends the streak; a blank or error page is not one.
-                    int was = proxy != null && proxy.loggedIn() ? policy.accepted() : 0;
-                    if (was > 0) {
-                        prefs.setPostRefusals(0);
-                        AppLog.i("login", "the app's own login went through, so the streak is over: " + was + " back to 0");
+                    if (fromCache) {
+                        // Our own cached copy: a page with no form on it says nothing about the session.
+                        AppLog.i("login", "the page has no login form, but it came from our own cache: not a login");
+                    } else {
+                        // The modem answered this session with a page that has no form: the login landed.
+                        AppLog.i("login", "the login form is gone after " + tries + " attempt(s): the login landed");
+                        policy.landed();
+                        int was = policy.accepted();
+                        if (was > 0) {
+                            prefs.setPostRefusals(0);
+                            AppLog.i("login", "the app's own login went through, so the streak is over: " + was + " back to 0");
+                        }
                     }
                 } else if (cappedNow) {
                     AppLog.i("login", "auto login stopped after " + AUTO_LOGIN_MAX + " attempts on " + shownPath
@@ -1683,8 +1699,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private void checkSkipOutcome() {
         LoginPolicy pol = policy;
         if (pol == null || !pol.skippingRun()) return;
+        if (pol.landedThisRun()) return; // the modem served this session a page with no login form
         LegacyTlsProxy p = proxy;
-        if (p != null && p.loggedIn()) return; // the click got in
+        if (p != null && p.loggedIn()) return; // the app's own login landed
         if (pol.skipFailed()) {
             prefs.setPostRefusals(0);
             AppLog.i("login", "the click did not get in this time: the app's own login is back for the next start");

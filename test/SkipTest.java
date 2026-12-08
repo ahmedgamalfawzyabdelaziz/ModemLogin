@@ -80,6 +80,27 @@ public class SkipTest {
         check("the cap still clicks", p10.clickMode(2, 2) && p10.clickMode(3, 2), "tries=2,3");
         check("a normal first attempt still posts", !p10.clickMode(1, 2), "tries=1");
 
+        // A skipping start the modem lets in keeps the skip; one that does not hands it back.
+        LoginPolicy p11 = new LoginPolicy(LoginPolicy.SKIP_AT);
+        p11.beginRun();
+        check("a skipping start clicks first", p11.clickMode(1, 2) && !p11.landedThisRun(), "mode=click");
+        p11.landed();
+        check("the landing is recorded for this start", p11.landedThisRun(), "landed=true");
+        check("a landed skipping start is not a failed one",
+                !p11.skipFailed() && p11.refusals() == LoginPolicy.SKIP_AT, "streak=" + p11.refusals());
+
+        // A reconnect starts this start over: the streak stays, what this start has done does not.
+        LoginPolicy p12 = new LoginPolicy(1);
+        p12.beginRun();
+        p12.posted();
+        p12.refused();
+        p12.restart();
+        check("a reconnect forgets this start's own state",
+                !p12.postedThisRun() && !p12.landedThisRun() && !p12.skippingRun(), "restart");
+        p12.beginRun();
+        check("a reconnect keeps the streak", p12.skipping() && p12.skippingRun(), "skipping=true");
+        check("and the start after a reconnect clicks first", p12.clickMode(1, 2), "mode=click");
+
         System.out.println(bad == 0 ? "ALL SKIP TESTS PASSED" : bad + " FAILED");
         if (bad != 0) System.exit(1);
     }

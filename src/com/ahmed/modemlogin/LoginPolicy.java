@@ -17,6 +17,7 @@ final class LoginPolicy {
     private boolean skippingRun;
     private boolean posted;
     private boolean counted;
+    private boolean landed;
 
     LoginPolicy(int refusals) {
         this.refusals = refusals < 0 ? 0 : refusals;
@@ -52,6 +53,27 @@ final class LoginPolicy {
     }
 
     /**
+     * The modem served this start a page with no login form, so the session is live. A page the app
+     * served itself from its own cache proves nothing and must never be reported here.
+     */
+    void landed() {
+        landed = true;
+    }
+
+    boolean landedThisRun() {
+        return landed;
+    }
+
+    /** A reconnect starts this start over. The streak is kept; what this start has done is not. */
+    void restart() {
+        began = false;
+        skippingRun = false;
+        posted = false;
+        counted = false;
+        landed = false;
+    }
+
+    /**
      * Which way an attempt goes: the click when the cap is reached, or on the first attempt of a start
      * that has stopped trying the app's own login.
      */
@@ -79,7 +101,7 @@ final class LoginPolicy {
      * it again: the worst case is one slow start, never a build that cannot log in.
      */
     boolean skipFailed() {
-        if (!began || !skippingRun || refusals == 0) return false;
+        if (!began || !skippingRun || landed || refusals == 0) return false;
         refusals = 0;
         return true;
     }

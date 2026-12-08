@@ -93,6 +93,12 @@ public class LegacyTlsProxy {
     /** Cookies the modem has handed out, so a read-only page fetch is as authenticated as the page. */
     private final java.util.Map<String, String> sessionCookies = new java.util.LinkedHashMap<String, String>();
 
+    /** Which paths the last serve of them came from the page cache. Read by the app's landing test. */
+    private final java.util.Map<String, Boolean> pageFromCache = new java.util.concurrent.ConcurrentHashMap<String, Boolean>();
+
+    /** A reconnect sets this: the next page request asks the modem, not our own disk. */
+    private volatile boolean skipPageCacheOnce;
+
     // ---- upstream: this firmware holds one conversation at a time. A second connection opened
     // ---- while one is in flight comes back closed, so parallelism is not a tuning question here,
     // ---- it is unsupported. One request at a time, in order, on one connection. What makes a
@@ -170,6 +176,12 @@ public class LegacyTlsProxy {
 
     /** True once a POST in this session came back as anything other than the login page. */
     public boolean loggedIn() { return loggedInThisRun; }
+
+    /** True when the last serve of this path was our own cached copy, not the modem's answer. */
+    public boolean pageCameFromCache(String path) { return Boolean.TRUE.equals(pageFromCache.get(path)); }
+
+    /** The next page request goes to the modem. A reconnect wants the modem's answer, not our disk. */
+    public void skipPageCacheOnce() { skipPageCacheOnce = true; }
     public TlsProbe.Selection getSelection() { return selection; }
 
     /** The combination to try first next time, as a short string; null until something worked. */
@@ -259,6 +271,16 @@ public class LegacyTlsProxy {
      * own frameset makes: user agent, accept, language and a referer on its own origin.
      */
     public Page readPage(String path) {
+        return readPage(path, true);
+    }
+
+    /**
+     * The same read, optionally with no cookie at all. A sessionless read asks the question a browser
+     * that has never logged in asks, and that is the only answer worth trusting as the login page: with
+     * the session cookies the modem answers with the page behind the login, which on this firmware also
+     * carries a password field.
+     */
+    Page readPage(String path, boolean withSession) {
         List<String[]> h = new ArrayList<String[]>();
         h.add(new String[] { "User-Agent", userAgent });
         h.add(new String[] { "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" });
@@ -267,7 +289,7 @@ public class LegacyTlsProxy {
         try {
             // Its own connection on purpose: the prefetch must not depend on a pooled socket that
             // the modem may already have dropped, and it must not take one from the page either.
-            Resp r = fetchFollowing("GET", path, h, new byte[0], false);
+            Resp r = fetchFollowing("GET", path, h, new byte[0], false, withSession);
             String body = r.body.length > 0 ? new String(r.body, StandardCharsets.ISO_8859_1) : null;
             if (r.status != 200) return new Page(r.status, body, "HTTP " + r.status, false);
             if (body == null) return new Page(r.status, null, "empty body", false);
@@ -457,8 +479,14 @@ public class LegacyTlsProxy {
 
             String pageKey = method.equals("GET") ? targetPath(rl[1]) : null;
             if (pageKey != null) {
-                Cached ph = pageGet(pageKey);
-                if (ph == null) ph = pageDiskGet(pageKey);
+                Cached ph = null;
+                if (skipPageCacheOnce) {
+                    skipPageCacheOnce = false;
+                    AppLog.i("cache", "page " + pageKey + " goes to the modem: this is a reconnect");
+                } else {
+                    ph = pageGet(pageKey);
+                    if (ph == null) ph = pageDiskGet(pageKey);
+                }
                 if (ph != null && !isLoginDocument(ph.body)) {
                     // A page behind the login belongs to one session. Serving it to the next one
                     // handed him a dashboard whose navigation went nowhere and whose login form
@@ -472,10 +500,12 @@ public class LegacyTlsProxy {
                 }
                 if (ph != null) {
                     synchronized (this) { cacheHitCount++; }
+                    pageFromCache.put(pageKey, Boolean.TRUE);
                     AppLog.i("cache", "page hit " + pageKey + " " + ph.body.length + "B");
                     rewriteAndSend(fromCache(ph), cout, loopOrigin);
                     return;
                 }
+                pageFromCache.put(pageKey, Boolean.FALSE);
             }
             String cacheKey = method.equals("GET") && isStatic(rl[1]) ? targetPath(rl[1]) : null;
             if (cacheKey != null) {
@@ -564,7 +594,14 @@ public class LegacyTlsProxy {
                 if (ct != null && ct.toLowerCase(Locale.ROOT).indexOf("html") >= 0) {
                     String pp = targetPath(rl[1]);
                     synchronized (visitedPages) { visitedPages.add(pp); }
-                    if (looksLikeLoginPage(r)) {
+                    if (hasCookieHeader(hdrs)) {
+                        // The browser came with a cookie, so this answer belongs to that session and is
+                        // never the login page, however much it looks like one: this firmware's page
+                        // behind the login carries a password field too.
+                        forgetPage(pp);
+                        AppLog.i("cache", "not stored " + pp + " " + r.body.length
+                                + "B: the request carried a cookie, so the page belongs to that session");
+                    } else if (looksLikeLoginPage(r)) {
                         diskPut("p:" + pp, r);
                         loggedInThisRun = false; // the session is gone: the cached login page is good again
                     } else {
@@ -588,12 +625,19 @@ public class LegacyTlsProxy {
 
     private Resp fetchFollowing(String method, String target, List<String[]> headers, byte[] body,
                                 boolean pooled) throws ProxyException {
+        return fetchFollowing(method, target, headers, body, pooled, true);
+    }
+
+    private Resp fetchFollowing(String method, String target, List<String[]> headers, byte[] body,
+                                boolean pooled, boolean withSession) throws ProxyException {
         boolean tls = !plainMode;
         int port = tls ? tlsPort : plainPort;
         String path = target;
         Set<String> seen = new HashSet<String>();
         List<String> cookiesOut = new ArrayList<String>();
-        Map<String, String> jar = new LinkedHashMap<String, String>(sessionCookies);
+        Map<String, String> jar = withSession
+                ? new LinkedHashMap<String, String>(sessionCookies)
+                : new LinkedHashMap<String, String>();
         for (int hop = 0; ; hop++) {
             String key = (tls ? "https" : "http") + "://" + host + ":" + port + " " + method + " " + path;
             if (!seen.add(key) || hop > MAX_HOPS) throw new ProxyException(ERR_LOOP, null);
@@ -608,7 +652,8 @@ public class LegacyTlsProxy {
                 }
             }
             if (!redirect) {
-                sessionCookies.putAll(jar);
+                // A sessionless read learns nothing: its cookies are not the session's.
+                if (withSession) sessionCookies.putAll(jar);
                 r.remove("set-cookie");
                 for (String c : cookiesOut) r.headers.add(new String[] { "Set-Cookie", c });
                 return r;
@@ -1191,7 +1236,11 @@ public class LegacyTlsProxy {
      */
     private void refreshPageNow(String path) {
         try {
-            Page p = readPage(path);
+            // Without the session cookies on purpose. With them the modem answers with the page behind
+            // the login, and this firmware's page behind the login carries a password field, so every
+            // check downstream would take it for the login page and keep it. A sessionless read can
+            // only ever be the login page: that is what a browser that has never logged in gets.
+            Page p = readPage(path, false);
             if (!p.ok()) {
                 AppLog.w("cache", "page refresh failed " + path + ": " + p.why);
                 return;
