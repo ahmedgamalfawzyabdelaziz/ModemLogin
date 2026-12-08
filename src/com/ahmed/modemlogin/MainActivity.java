@@ -84,6 +84,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private String autoTriedUrl;
     private boolean autoCapped;
     private boolean packChecked;
+    private boolean packAsset;
     private TextView plainRow;
     private LinearLayout speedCard;
     private LinearLayout netCard;
@@ -115,7 +116,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         density = getResources().getDisplayMetrics().density;
         AppLog.init(new File(getFilesDir(), "modem.log"));
         clearSharedLogs();
-        AppLog.i("app", "start version 3.2.4 (23) on Android " + Build.VERSION.RELEASE);
+        // Read from the package, never a literal: a log that names the wrong build costs a night.
+        AppLog.i("app", "start version " + versionName() + " (" + versionCode() + ") on Android " + Build.VERSION.RELEASE);
         prefs = new Prefs(this);
         store = new CredentialStore(this);
         buildUi();
@@ -545,21 +547,62 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         cacheInfo.setText(d == null ? getString(R.string.cache_off) : getString(R.string.cache_info, d.describe()));
         if (packInfo == null) return;
         java.util.List<String> paths = p == null ? null : p.packPaths();
-        if (paths == null) { packInfo.setText(R.string.pack_none); return; }
+        if (paths == null) {
+            // Two different things, two different sentences: no pack in this APK, or a pack that
+            // has not been recorded in the cache yet.
+            packInfo.setText(packAsset ? R.string.pack_not_recorded : R.string.pack_none);
+            return;
+        }
         int[] last = p.lastPack;
         String tail = last == null
                 ? getString(R.string.pack_unchecked)
                 : getString(R.string.pack_checked, last[0], last[1], last[2]);
-        packInfo.setText(getString(R.string.pack_info, paths.size()) + tail);
+        int[] counts = p.packCounts();
+        String head = getString(R.string.pack_info, paths.size());
+        if (counts != null && counts[0] < counts[1]) {
+            head += getString(R.string.pack_already, counts[1] - counts[0]);
+        }
+        packInfo.setText(head + tail);
+    }
+
+    /** The version name the phone is actually running. */
+    private String versionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    /** The version code the phone is actually running. */
+    @SuppressWarnings("deprecation")
+    private int versionCode() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /** True when this APK carries a pack at all, whatever the cache holds. */
+    private boolean hasPackAsset() {
+        try {
+            String[] listed = getAssets().list("");
+            if (listed != null) for (String s : listed) if ("pagepack.mpk".equals(s)) return true;
+        } catch (Exception ignored) { }
+        return false;
     }
 
     /** Imports the page pack that ships inside the APK, once per pack id. */
     private void seedPackIfNeeded(final LegacyTlsProxy p) {
         try {
             boolean found = false;
-            String[] listed = getAssets().list("");
-            if (listed != null) for (String s : listed) if ("pagepack.mpk".equals(s)) { found = true; break; }
-            if (!found) return;
+            packAsset = hasPackAsset();
+            found = packAsset;
+            if (!found) {
+                AppLog.i("pack", "this build carries no page pack");
+                return;
+            }
             java.io.InputStream in = getAssets().open("pagepack.mpk");
             java.util.List<PagePack.Entry> entries;
             try { entries = PagePack.parse(in); } finally { in.close(); }
@@ -567,7 +610,11 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             String id = entries.size() + "-" + packDigest(entries);
             if (id.equals(p.packId())) return; // this very pack already seeded the cache
             String summary = p.seedPack(entries, id);
-            if (summary != null) AppLog.i("pack", "seeded " + summary);
+            if (summary != null) {
+                AppLog.i("pack", "seeded " + summary);
+            } else {
+                AppLog.w("pack", "the pack holds no static file; nothing seeded");
+            }
         } catch (Exception e) {
             AppLog.w("pack", "page pack not seeded: " + e.getClass().getSimpleName());
         }

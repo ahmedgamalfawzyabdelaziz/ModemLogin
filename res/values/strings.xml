@@ -87,6 +87,8 @@
     <string name="cache_cleared">اتمسح %1$s MB من الكاش</string>
     <string name="pack_none">حزمة الصفحة: مفيش في النسخة دي</string>
     <string name="pack_info">حزمة الصفحة: %1$d ملف</string>
+    <string name="pack_already"> (%1$d منهم كانوا موجودين)</string>
+    <string name="pack_not_recorded">حزمة الصفحة: في النسخة، ولسه ما اتحطتش في الكاش</string>
     <string name="pack_unchecked">، والتحقق من المودم لسه ما اتعملش</string>
     <string name="pack_checked">، مطابق للمودم: %1$d، اتغيّر: %2$d، اتشال: %3$d</string>
     <string name="act_log">السجل</string>

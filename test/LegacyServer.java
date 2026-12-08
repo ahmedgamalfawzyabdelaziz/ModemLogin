@@ -7,7 +7,16 @@ public class LegacyServer {
    *  let the test change a file's bytes or make a file disappear mid-session. */
   static boolean PACKSRV = Boolean.getBoolean("pack.server");
   static volatile boolean V2, GONE, SHARED;
+  /** StalePageTest only: GET / is the dashboard while a session is live, the login page otherwise. */
+  static boolean SESS = Boolean.getBoolean("session.pages");
+  static volatile boolean LOGGED;
   static java.util.List<String> HEADERS = new java.util.ArrayList<String>();
+    /** The page behind the login: no password field, and it only makes sense with a live session. */
+    static String dashboardPage(){ StringBuilder b=new StringBuilder(
+        "<html><head><title>ZTE</title></head><body><div id=\"main\">WELCOME DASHBOARD</div>");
+      for(int i=0;i<120;i++) b.append("<div class=\"row\">interface ").append(i).append("</div>");
+      b.append("</body></html>"); return b.toString(); }
+
     /** The login page this firmware serves, with its token field and its own token script. */
     static boolean FIRST_REFUSED;
 
@@ -72,6 +81,8 @@ public class LegacyServer {
     String etagOf = PACKSRV ? (SHARED ? "\"shared\"" : "\"" + Integer.toHexString((path + (V2 ? ":v2" : ":v1")).hashCode()) + "\"") : null;
     if(PACKSRV && path.equals("/switch-shared")){ SHARED=true; System.out.println("server: one ETag for every file now");
       o.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nSHARE\n".getBytes()); o.flush(); s.close(); return; }
+    if(path.equals("/switch-logout")){ LOGGED=false; System.out.println("server: the session ended");
+      o.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nOUT\n".getBytes()); o.flush(); s.close(); return; }
     if(PACKSRV && path.equals("/switch-v2")){ V2=true; System.out.println("server: every asset changed to v2");
       o.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nv2\n".getBytes()); o.flush(); s.close(); return; }
     if(PACKSRV && path.equals("/switch-gone")){ GONE=true; System.out.println("server: /js/a3.js is gone now");
@@ -92,8 +103,10 @@ public class LegacyServer {
         else if(decoy!=null&&decoy.length()>0) why="decoy password filled";
         else if(t==null||!t.equals(TOKEN)) why="no token";
         else if(!ses) why="no session cookie";
-        if(why==null){ body=("<html><body>WELCOME DASHBOARD</body></html>").getBytes();
-          hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n\r\n";
+        if(why==null){ body=(SESS ? dashboardPage() : "<html><body>WELCOME DASHBOARD</body></html>").getBytes();
+          if(SESS) LOGGED=true;
+          hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n"
+             +(SESS?"Set-Cookie: SESSION=on; Path=/\r\n":"")+"\r\n";
           System.out.println("server accepted POST / login: userlen="+u.length()+" passlen="+p.length()+" tokenlen="+t.length()+" cookie=true"); }
         else { body=loginPage().getBytes();
           hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n";
@@ -118,7 +131,7 @@ public class LegacyServer {
         o.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n").getBytes());
         int half=z.length/2; o.write((Integer.toHexString(half)+"\r\n").getBytes()); o.write(z,0,half); o.write("\r\n".getBytes());
         o.write((Integer.toHexString(z.length-half)+"\r\n").getBytes()); o.write(z,half,z.length-half); o.write("\r\n0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
-    else if(path.equals("/")) { body=loginPage().getBytes();
+    else if(path.equals("/")) { body=(SESS && LOGGED ? dashboardPage() : loginPage()).getBytes();
         hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".css")) { body=("body{color:#111;font:12px sans-serif}"+(V2?"/*v2*/":"")).getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".js")) { body=("var modem=1;function f(){return \""+path+"\";}"+(V2?"/*v2*/":"")).getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: application/x-javascript\r\nContent-Length: "+body.length+"\r\n\r\n"; }

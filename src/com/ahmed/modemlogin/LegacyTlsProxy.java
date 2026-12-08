@@ -120,6 +120,8 @@ public class LegacyTlsProxy {
     // ---- the same cache on disk. One handshake costs the modem about 0.8 s and it serialises them,
     // ---- so what a previous run already paid for must not be paid again after the app is closed.
     private volatile DiskCache disk;
+    /** Set when a login lands in this run: from then on a page is always fetched, never served stale. */
+    private volatile boolean loggedInThisRun;
     private int diskHitCount;
     private final java.util.Set<String> refreshing = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
@@ -454,6 +456,17 @@ public class LegacyTlsProxy {
             if (pageKey != null) {
                 Cached ph = pageGet(pageKey);
                 if (ph == null) ph = pageDiskGet(pageKey);
+                if (ph != null && !isLoginDocument(ph.body)) {
+                    // A page behind the login belongs to one session. Serving it to the next one
+                    // handed him a dashboard whose navigation went nowhere and whose login form
+                    // was not there. Only the login document is ever served from cache.
+                    forgetPage(pageKey);
+                    ph = null;
+                } else if (ph != null && loggedInThisRun) {
+                    // The login page is cached for the cold start, not for after a login: once the
+                    // session is live the modem's own answer is the only correct one.
+                    ph = null;
+                }
                 if (ph != null) {
                     synchronized (this) { cacheHitCount++; }
                     AppLog.i("cache", "page hit " + pageKey + " " + ph.body.length + "B");
@@ -525,6 +538,10 @@ public class LegacyTlsProxy {
                     AppLog.e("login", "the token retry failed kind=" + e2.kind, e2.getCause());
                 }
             }
+            if (method.equals("POST") && (r.status == 200 || r.status == 302 || r.status == 303)
+                    && !looksLikeLoginPage(r)) {
+                loggedInThisRun = true;
+            }
             if (method.equals("POST") && (r.status == 200 || r.status == 302 || r.status == 303)) {
                 // Only the page the modem itself named. Guessing a path was the bug: it asked for
                 // /getpage.lua, which this firmware does not serve, and the modem answered by
@@ -542,8 +559,14 @@ public class LegacyTlsProxy {
             if (r.status == 200 && method.equals("GET")) {
                 String ct = r.header("Content-Type");
                 if (ct != null && ct.toLowerCase(Locale.ROOT).indexOf("html") >= 0) {
-                    synchronized (visitedPages) { visitedPages.add(targetPath(rl[1])); }
-                    diskPut("p:" + targetPath(rl[1]), r);
+                    String pp = targetPath(rl[1]);
+                    synchronized (visitedPages) { visitedPages.add(pp); }
+                    if (looksLikeLoginPage(r)) {
+                        diskPut("p:" + pp, r);
+                        loggedInThisRun = false; // the session is gone: the cached login page is good again
+                    } else {
+                        forgetPage(pp); // the page behind the login is never cached
+                    }
                 }
             }
             rewriteAndSend(r, cout, loopOrigin);
@@ -1146,14 +1169,7 @@ public class LegacyTlsProxy {
             Thread t = new Thread(new Runnable() {
                 public void run() {
                     try {
-                        Page p = readPage(path);
-                        if (p.ok()) {
-                            AppLog.i("cache", "page refreshed " + path + " " + p.body.length() + "B");
-                        } else {
-                            AppLog.w("cache", "page refresh failed " + path + ": " + p.why);
-                        }
-                    } catch (Throwable t2) {
-                        AppLog.w("cache", "page refresh threw " + path + ": " + t2);
+                        refreshPageNow(path);
                     } finally {
                         refreshing.remove(path);
                     }
@@ -1163,6 +1179,55 @@ public class LegacyTlsProxy {
             t.start();
         }
         return c;
+    }
+
+    /**
+     * Fetches a page again and replaces what the cache holds. A refresh that only logs the new size
+     * is a lie: the next request went on reading the old body. A page behind the login is dropped
+     * instead of stored.
+     */
+    private void refreshPageNow(String path) {
+        try {
+            Page p = readPage(path);
+            if (!p.ok()) {
+                AppLog.w("cache", "page refresh failed " + path + ": " + p.why);
+                return;
+            }
+            byte[] b = p.body.getBytes(StandardCharsets.ISO_8859_1);
+            if (!isLoginDocument(b)) {
+                forgetPage(path);
+                AppLog.i("cache", "page refreshed " + path + " " + b.length + "B, not the login page: dropped");
+                return;
+            }
+            DiskCache d = disk;
+            if (d != null) {
+                java.util.List<String[]> h = new ArrayList<String[]>();
+                h.add(new String[] { "Content-Type", "text/html; charset=utf-8" });
+                h.add(new String[] { "Content-Length", String.valueOf(b.length) });
+                d.put("p:" + path, "HTTP/1.1 200 OK", 200, h, b);
+            }
+            synchronized (pageCache) { pageCache.remove(path); }
+            AppLog.i("cache", "page refreshed " + path + " " + b.length + "B, cache replaced");
+        } catch (Throwable t) {
+            AppLog.w("cache", "page refresh threw " + path + ": " + t);
+        }
+    }
+
+    /** Drops a cached document, in memory and on disk. */
+    private void forgetPage(String path) {
+        synchronized (pageCache) { pageCache.remove(path); }
+        DiskCache d = disk;
+        if (d != null && d.remove("p:" + path)) {
+            AppLog.i("cache", "dropped the cached page " + path + ": it belongs to a session, not to the next one");
+        }
+    }
+
+    /** True when a body is the modem's login form: the only document worth keeping. */
+    private static boolean isLoginDocument(byte[] body) {
+        if (body == null || body.length == 0) return false;
+        String b = new String(body, StandardCharsets.ISO_8859_1).toLowerCase(Locale.ROOT);
+        return b.indexOf("frm_password") >= 0 || b.indexOf("type=\"password\"") >= 0
+                || b.indexOf("type=password") >= 0;
     }
 
     private Cached cacheGet(String key) {
@@ -1305,8 +1370,12 @@ public class LegacyTlsProxy {
                             + "; prefetch switched off for this session, the cache carries it");
                     return;
                 }
-                if (p.body.toLowerCase(Locale.ROOT).indexOf("name=\"password\"") >= 0) {
-                    AppLog.i("prefetch", path + " answered the login page, not cached");
+                byte[] pb = p.body.getBytes(StandardCharsets.ISO_8859_1);
+                if (!isLoginDocument(pb)) {
+                    // Prefetched, then thrown away: a dashboard is only good for the session that
+                    // fetched it, and the next one must never be served it.
+                    AppLog.i("prefetch", path + " ready (" + pb.length + "B) " + why
+                            + ", not cached: it belongs to this session");
                     return;
                 }
                 Cached c = new Cached();
@@ -1386,24 +1455,26 @@ public class LegacyTlsProxy {
     public String seedPack(java.util.List<PagePack.Entry> entries, String packId) {
         DiskCache d = disk;
         if (d == null || entries == null || entries.isEmpty()) return null;
-        int files = 0;
+        int files = 0, already = 0;
         long bytes = 0;
         StringBuilder paths = new StringBuilder();
         for (PagePack.Entry e : entries) {
             // A pack never carries the page or the token file, only the static files it can cache.
             if (!isStaticAsset(e.path)) continue;
-            // Never over a file the app already fetched from the modem: the modem's copy wins.
-            if (d.get("a:" + e.path) != null) continue;
+            if (paths.length() > 0) paths.append('\n');
+            paths.append(e.path);
+            // Never over a file the app already fetched from the modem: the modem's copy wins. The
+            // pack is still recorded, so the sheet can say what it covers instead of "no pack".
+            if (d.get("a:" + e.path) != null) { already++; continue; }
             d.put("a:" + e.path, e.statusLine, e.status, e.headers, e.body);
             files++;
             bytes += e.body.length;
-            if (paths.length() > 0) paths.append('\n');
-            paths.append(e.path);
         }
-        if (files == 0) return null;
-        byte[] meta = (packId + "\n" + paths).getBytes(StandardCharsets.ISO_8859_1);
+        if (paths.length() == 0) return null; // a pack with no static file in it at all
+        byte[] meta = (packId + "\n" + files + " " + (files + already) + "\n" + paths)
+                .getBytes(StandardCharsets.ISO_8859_1);
         d.put(PACK_META, "HTTP/1.1 200 OK", 200, new ArrayList<String[]>(), meta);
-        return files + " files, " + bytes + " bytes, pack " + packId;
+        return files + " of " + (files + already) + " files, " + bytes + " bytes, pack " + packId;
     }
 
     /** The id of the pack that seeded this cache, or null when no pack has. */
@@ -1419,6 +1490,22 @@ public class LegacyTlsProxy {
 
     /** The last pack check: {current, replaced, dropped, failed}, or null when none has run. */
     public int[] lastPack;
+
+    /** {seeded, covered} as recorded when the pack landed, or null. */
+    public int[] packCounts() {
+        DiskCache d = disk;
+        if (d == null) return null;
+        DiskCache.Entry m = d.get(PACK_META);
+        if (m == null || m.body == null) return null;
+        String[] lines = new String(m.body, StandardCharsets.ISO_8859_1).split("\n");
+        if (lines.length < 2) return null;
+        String[] n = lines[1].trim().split(" ");
+        try {
+            return new int[] { Integer.parseInt(n[0]), Integer.parseInt(n[1]) };
+        } catch (Exception e) {
+            return null;
+        }
+    }
 
     /** How long ago the pack seeded this cache, or -1 when no pack has. */
     public long packAgeMs() {

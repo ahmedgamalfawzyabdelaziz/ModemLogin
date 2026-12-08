@@ -93,7 +93,7 @@ public class PackTest {
         LegacyTlsProxy p2 = proxyOn(up, d2);
         port = p2.start();
         String seeded = p2.seedPack(entries, "pack-A");
-        check("the pack seeded the cache", seeded != null && seeded.startsWith("4 files"), String.valueOf(seeded));
+        check("the pack seeded the cache", seeded != null && seeded.startsWith("4 of 4 files"), String.valueOf(seeded));
         check("the pack id is recorded", "pack-A".equals(p2.packId()), String.valueOf(p2.packId()));
         DiskCache c2 = new DiskCache(d2);
         check("nothing put the page in the cache", c2.get("p:/") == null && c2.get("a:/") == null,
@@ -121,7 +121,8 @@ public class PackTest {
         String seeded2 = p2.seedPack(entries, "pack-B");
         check("seeding skips a slot the app already filled",
                 "fetched from the modem".equals(new String(c2.get("a:/js/a2.js").body, "UTF-8")), "kept the fetched copy");
-        check("seeding again over a full cache seeds nothing", seeded2 == null, String.valueOf(seeded2));
+        check("seeding again over a full cache seeds nothing new, and still records the pack",
+                seeded2 != null && seeded2.startsWith("0 of 4") && "pack-B".equals(p2.packId()), String.valueOf(seeded2));
 
         // ---- 5. a stale pack: the modem's files changed, so the packed bytes must go
         req("/switch-v2");
@@ -197,7 +198,7 @@ public class PackTest {
         }
         String s4 = p4.seedPack(shared, "pack-shared");
         check("a pack whose ETag is one string on every file still seeds",
-                s4 != null && s4.startsWith("4 files"), String.valueOf(s4));
+                s4 != null && s4.startsWith("4 of 4 files"), String.valueOf(s4));
         req("/switch-shared");
         String rv4 = p4.revalidatePack();
         // a3 was dropped in the round above and the modem still 404s it, so three are replaced.
