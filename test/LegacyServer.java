@@ -7,6 +7,9 @@ public class LegacyServer {
     /** The login page this firmware serves, with its token field and its own token script. */
     static boolean FIRST_REFUSED;
 
+    /** This firmware's token: eight digits inside an XML element, 57 bytes in all, exactly like his. */
+    static final String TOKEN = "69599146";
+
     /** The message this firmware shows on a refused login. Visible text, so the app's log can carry it. */
     static final String LOGIN_MSG = "LOGIN FAILED: wrong user name or password";
 
@@ -74,11 +77,11 @@ public class LegacyServer {
         if(u==null||u.length()==0) why="no user name";
         else if(p==null||p.length()==0) why="no password";
         else if(decoy!=null&&decoy.length()>0) why="decoy password filled";
-        else if(t==null||!t.equals("TOK-abc123")) why="no token";
+        else if(t==null||!t.equals(TOKEN)) why="no token";
         else if(!ses) why="no session cookie";
         if(why==null){ body=("<html><body>WELCOME DASHBOARD</body></html>").getBytes();
           hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n\r\n";
-          System.out.println("server accepted POST / login: userlen="+u.length()+" passlen="+p.length()+" token=true cookie=true"); }
+          System.out.println("server accepted POST / login: userlen="+u.length()+" passlen="+p.length()+" tokenlen="+t.length()+" cookie=true"); }
         else { body=loginPage().getBytes();
           hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n";
           System.out.println("server refused POST / login: reason="+why+" userlen="+(u==null?0:u.length())
@@ -86,7 +89,7 @@ public class LegacyServer {
               +" token="+(t!=null)+" cookie="+ses+" (answered the login page)"); } }
     else if(path.indexOf("logintoken_lua.lua")>=0) { long dl=Long.getLong("token.delay.ms",0L);
         if(dl>0){ try{ Thread.sleep(dl); }catch(Exception ig){} System.out.println("server delayed the token by "+dl+" ms"); }
-        body=("var loginToken=\"TOK-abc123\";").getBytes();
+        body=("<ajax_response_xml_root>"+TOKEN+"</ajax_response_xml_root>").getBytes();
         hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: TOKSESS=tk1; Path=/\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.equals("/r1")) hd="HTTP/1.1 302 Found\r\nLocation: r2\r\nSet-Cookie: A=1; Path=/; Secure\r\nContent-Length: 0\r\n\r\n";
     else if(path.equals("/r2")) hd="HTTP/1.1 301 Moved\r\nLocation: "+me+"/final\r\nSet-Cookie: B=2; Path=/; Domain=127.0.0.1\r\nContent-Length: 0\r\n\r\n";

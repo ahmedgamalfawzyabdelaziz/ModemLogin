@@ -911,14 +911,27 @@ public class LegacyTlsProxy {
      */
     private static String tokenValue(String body) {
         if (body == null) return null;
+        String v = null;
+        // 1) the page's own shape: logintoken = "..."
         Matcher m = Pattern.compile("(?i)(?:login)?token\\s*=\\s*[\"']([^\"']{1,512})[\"']").matcher(body);
-        String v = m.find() ? m.group(1) : null;
+        if (m.find()) v = m.group(1);
+        // 2) this firmware's shape: <ajax_response_xml_root>69599146</ajax_response_xml_root>
+        if (v == null) {
+            Matcher x = Pattern.compile(">([^<>]{1,128})<").matcher(body);
+            while (x.find()) {
+                String t = x.group(1).trim();
+                if (t.length() > 0 && !t.matches("(?i).*\\b(xml|html|body|head|meta|div|span)\\b.*")) { v = t; break; }
+            }
+        }
+        // 3) last resort: the text between the first and last quote
         if (v == null) {
             int a = body.indexOf('"'), b = body.lastIndexOf('"');
             v = a >= 0 && b > a ? body.substring(a + 1, b) : body.trim();
         }
         v = v.trim();
-        return v.length() == 0 || v.length() > 512 ? null : v;
+        if (v.length() == 0 || v.length() > 512) return null;
+        AppLog.i("login", "the token endpoint gave " + v.length() + " characters");
+        return v;
     }
 
     /** The name of the token input in a login page, or null when the page names none. */

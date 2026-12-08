@@ -113,7 +113,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         density = getResources().getDisplayMetrics().density;
         AppLog.init(new File(getFilesDir(), "modem.log"));
         clearSharedLogs();
-        AppLog.i("app", "start version 3.2.3 (22) on Android " + Build.VERSION.RELEASE);
+        AppLog.i("app", "start version 3.2.4 (23) on Android " + Build.VERSION.RELEASE);
         prefs = new Prefs(this);
         store = new CredentialStore(this);
         buildUi();
@@ -1418,7 +1418,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "else{window.__ml_state='submit-failed:'+((e&&e.name)||'?');}}"
                 + "catch(e2){window.__ml_state='submit-failed:'+((e2&&e2.name)||'?');}}}"
                 + "function tok(b){b=(b||'').trim();var m=b.match(/(?:login)?token\\s*=\\s*[\"']([^\"']{1,512})[\"']/i);"
-                + "if(m)return m[1];var i=b.indexOf(String.fromCharCode(34)),j=b.lastIndexOf(String.fromCharCode(34));"
+                + "if(m)return m[1];var x=b.match(/>([^<>]{1,128})</);"
+                + "if(x&&x[1].trim())return x[1].trim();"
+                + "var i=b.indexOf(String.fromCharCode(34)),j=b.lastIndexOf(String.fromCharCode(34));"
                 + "return i>=0&&j>i?b.substring(i+1,j):b;}"
                 + "function login(f2){var done=false;"
                 + "function fin(tok){if(done)return;done=true;var t=tf();"
@@ -1435,6 +1437,17 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "setTimeout(function(){if(done)return;if(tf()){window.__ml_state='token-timeout';}"
                 + "else{fin(null);}},8000);}catch(e){if(tf()){window.__ml_state='token-request-failed';}else{fin(null);}}}"
                 + "if(!auto||!f){window.__ml_state=auto?'noform':'filled';return auto?'noform':'filled';}"
+                + "if(auto==='click'){var sel2=['input[type=submit]','button[type=submit]','#loginBtn',"
+                + "'input[name*=ogin i]','button[name*=ogin i]','input[type=button]','button','a[onclick]'];"
+                // His own tap lands first time, and it does it after the page's own token fetch. Attempt two
+                // therefore waits for that fetch and clicks the page's own control, and posts nothing itself.
+                + "setTimeout(function(){try{if(document.body&&document.body.contains(pw)){var el2=null;"
+                + "for(var k=0;k<sel2.length&&!el2;k++){try{var c2=document.querySelectorAll(sel2[k]);"
+                + "for(var n=0;n<c2.length;n++){var q2=c2[n];var ty2=(q2.type||'').toLowerCase();"
+                + "if(ty2==='hidden'||q2.disabled)continue;el2=q2;break;}}catch(e){}}"
+                + "if(el2){el2.click();window.__ml_state='clicked';}else{f.submit();window.__ml_state='clicked-submit';}}}catch(e){"
+                + "window.__ml_state='click-failed';}},12000);"
+                + "return 'click mode, nothing posted by the app';}"
                 // One line, no credentials and no query: what the form is, and the field names it carries.
                 + "var info='method='+(f.method||'get')+' action='+(f.getAttribute('action')||'none')"
                 + "+' token field '+(tf()?'yes':'no')+' fields='+names()+' filled='+state()"
@@ -1459,7 +1472,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "else if(window.__ml_state==='start'){window.__ml_state='idle';}}catch(e){}},9500);"
                 + "},90);"
                 + "return info+' control='+(el?'found':'none');"
-                + "})(" + js(c[0]) + "," + js(c[1]) + "," + (auto ? "true" : "false") + ");";
+                + "})(" + js(c[0]) + "," + js(c[1]) + ","
+                + (auto ? (autoTries >= 2 ? "'click'" : "true") : "false") + ");";
         final boolean wasAuto = auto;
         web.evaluateJavascript(script, new ValueCallback<String>() {
             public void onReceiveValue(String v) {
