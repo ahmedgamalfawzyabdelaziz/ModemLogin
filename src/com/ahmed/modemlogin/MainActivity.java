@@ -78,6 +78,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private EditText userField;
     private EditText passField;
     private Switch autoSwitch;
+    private static final int AUTO_LOGIN_MAX = 2;
+    private int autoTries;
+    private String autoTriedUrl;
+    private boolean autoCapped;
     private TextView plainRow;
     private LinearLayout speedCard;
     private LinearLayout netCard;
@@ -100,8 +104,6 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private boolean tlsFailedOnce;
     private String bcError;
     private String bcVersion;
-    private String lastAutoUrl;
-    private long lastAutoAt;
 
     private float density;
 
@@ -111,7 +113,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         density = getResources().getDisplayMetrics().density;
         AppLog.init(new File(getFilesDir(), "modem.log"));
         clearSharedLogs();
-        AppLog.i("app", "start version 3.2.1 (20) on Android " + Build.VERSION.RELEASE);
+        AppLog.i("app", "start version 3.2.2 (21) on Android " + Build.VERSION.RELEASE);
         prefs = new Prefs(this);
         store = new CredentialStore(this);
         buildUi();
@@ -1377,36 +1379,61 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         String url = web.getUrl();
         if (url == null || !url.startsWith(LOCAL)) return;
         boolean auto = prefs.autoLogin();
-        long now = System.currentTimeMillis();
-        if (auto && url.equals(lastAutoUrl) && now - lastAutoAt < 20000) auto = false;
-        if (auto) { lastAutoUrl = url; lastAutoAt = now; }
+        final String shownPath = url.split("\\?", 2)[0]; // never the query: a login attempt carries the password in it
+        if (auto) {
+            if (shownPath.equals(autoTriedUrl)) autoTries++; else { autoTriedUrl = shownPath; autoTries = 1; }
+            if (autoTries > AUTO_LOGIN_MAX) {
+                auto = false;
+                if (!autoCapped) { autoCapped = true; AppLog.i("login", "auto login stopped after "
+                        + AUTO_LOGIN_MAX + " attempts on " + shownPath + "; leaving the form to him"); }
+            } else {
+                AppLog.i("login", "auto login attempt " + autoTries + " of " + AUTO_LOGIN_MAX + " on " + shownPath);
+            }
+        }
         String script = "(function(u,p,auto){"
                 + "function q(s){try{return document.querySelector(s);}catch(e){return null;}}"
                 + "function setv(e,v){if(!e)return;var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');"
                 + "if(d&&d.set)d.set.call(e,v);else e.value=v;"
                 + "e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}"
+                + "window.__ml_state='start';window.__ml_posted=false;"
                 + "var pw=document.getElementById('Frm_Password')||q('input[name=Frm_Password]')||q('input[type=password]')"
                 + "||document.getElementById('password')||q('input[name=password]');"
-                + "if(!pw)return 'nofield';"
+                + "if(!pw){window.__ml_state='nofield';return 'nofield';}"
                 + "var us=document.getElementById('Frm_Username')||q('input[name=Frm_Username]')"
                 + "||document.getElementById('username')||q('input[name=username]');"
                 + "setv(us,u);setv(pw,p);"
                 + "var f=pw.form;"
                 + "function tf(){return q('input[id*=oken i]')||q('input[name*=oken i]');}"
-                + "function post(f2){try{f2.method='post';}catch(e){}try{f2.submit();}"
-                + "catch(e){try{if(f2.requestSubmit)f2.requestSubmit();}catch(e2){}}}"
+                // Names only, and whether each of the three is non-empty. No value ever leaves the page.
+                + "function names(){try{var o=[],e=f.elements||[];for(var i=0;i<e.length;i++){var n=e[i].name||e[i].id;"
+                + "if(n&&o.indexOf(n)<0)o.push(n);}return o.join(',');}catch(e){return '?';}}"
+                + "function state(){try{var t=tf();return 'u:'+(us&&us.value?'yes':'no')+' p:'+(pw&&pw.value?'yes':'no')"
+                + "+' t:'+(t&&t.value?'yes':'no');}catch(e){return '?';}}"
+                + "function post(f2){try{f2.method='post';}catch(e){}"
+                + "try{f2.submit();window.__ml_posted=true;window.__ml_state='posted';}"
+                + "catch(e){try{if(f2.requestSubmit){f2.requestSubmit();window.__ml_posted=true;window.__ml_state='posted';}"
+                + "else{window.__ml_state='submit-failed:'+((e&&e.name)||'?');}}"
+                + "catch(e2){window.__ml_state='submit-failed:'+((e2&&e2.name)||'?');}}}"
                 + "function login(f2){var done=false;"
-                + "function fin(tok){if(done)return;done=true;var t=tf();if(t&&tok){try{t.value=tok;}catch(e){}}post(f2);}"
+                + "function fin(tok){if(done)return;done=true;var t=tf();"
+                + "if(t&&tok){try{t.value=tok;window.__ml_state='token-ok';}catch(e){window.__ml_state='token-set-failed';}}"
+                + "else if(!tok){window.__ml_state='token-none';}"
+                + "post(f2);}"
                 + "try{var x=new XMLHttpRequest();"
                 + "x.open('GET','/function_module/login_module/login_page/logintoken_lua.lua',true);"
                 + "x.onreadystatechange=function(){if(x.readyState===4){var b=(x.responseText||'').trim();"
                 + "var Q=String.fromCharCode(34),i=b.indexOf(Q),j=b.lastIndexOf(Q);"
                 + "fin(i>=0&&j>i?b.substring(i+1,j):b);}};"
-                + "x.send();setTimeout(function(){fin(null);},1500);}catch(e){fin(null);}}"
-                + "if(!auto||!f)return auto?'noform':'filled';"
-                // One line, no credentials and no query: what the form itself is, at submit time.
+                + "x.send();"
+                // A cold cache puts the token request behind twenty static files on the one serial
+                // connection, and a token-less POST is refused by this firmware anyway. Wait for the
+                // token, and when the page has a token field never post without it.
+                + "setTimeout(function(){if(done)return;if(tf()){window.__ml_state='token-timeout';}"
+                + "else{fin(null);}},8000);}catch(e){if(tf()){window.__ml_state='token-request-failed';}else{fin(null);}}}"
+                + "if(!auto||!f){window.__ml_state=auto?'noform':'filled';return auto?'noform':'filled';}"
+                // One line, no credentials and no query: what the form is, and the field names it carries.
                 + "var info='method='+(f.method||'get')+' action='+(f.getAttribute('action')||'none')"
-                + "+' token field '+(tf()?'yes':'no');"
+                + "+' token field '+(tf()?'yes':'no')+' fields='+names()+' filled='+state();"
                 + "var el=null;"
                 + "var sel=['input[type=submit]','button[type=submit]','#loginBtn',"
                 + "'input[name*=ogin i]','button[name*=ogin i]','input[type=button]','button','a[onclick]'];"
@@ -1415,19 +1442,40 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "if(ty==='hidden'||t.disabled)continue;el=t;break;}}catch(e){}}"
                 + "var where=location.href;"
                 + "setTimeout(function(){"
-                // The page's own control is refused by this firmware too (he tried it by hand), so
-                // the token and the POST are the primary path. The click is kept for the case where
-                // the firmware does navigate, and the direct submit as the last resort.
-                + "try{login(f);}catch(e){}"
-                + "setTimeout(function(){try{if(location.href===where&&document.body&&document.body.contains(pw)){"
-                + "if(el){el.click();}else if(f.requestSubmit){f.requestSubmit();}else{f.submit();}}"
-                + "}catch(e){}},2500);"
+                // The token and the POST are the primary path. The page's own control is kept for the
+                // case where the firmware does navigate, and never fires once a POST has gone out.
+                + "try{login(f);}catch(e){window.__ml_state='login-threw';}"
+                + "setTimeout(function(){try{if(window.__ml_posted)return;"
+                + "if(location.href===where&&document.body&&document.body.contains(pw)){"
+                + "if(el){el.click();window.__ml_state='clicked';}"
+                + "else if(f.requestSubmit){f.requestSubmit();window.__ml_posted=true;window.__ml_state='posted';}"
+                + "else{f.submit();window.__ml_posted=true;window.__ml_state='posted';}}"
+                + "else if(window.__ml_state==='start'){window.__ml_state='idle';}}catch(e){}},9500);"
                 + "},90);"
                 + "return info+' control='+(el?'found':'none');"
                 + "})(" + js(c[0]) + "," + js(c[1]) + "," + (auto ? "true" : "false") + ");";
+        final boolean wasAuto = auto;
         web.evaluateJavascript(script, new ValueCallback<String>() {
             public void onReceiveValue(String v) {
                 AppLog.i("login", "login form: " + (v == null ? "?" : v.replace("\"", "")));
+            }
+        });
+        if (wasAuto) {
+            // The page reports where its own login flow stopped. Without this a token fetch that never
+            // becomes a POST leaves no trace at all, which is exactly what happened on 3.2.1.
+            web.postDelayed(new Runnable() { public void run() { readLoginState(2); } }, 2000);
+            web.postDelayed(new Runnable() { public void run() { readLoginState(6); } }, 6000);
+        }
+    }
+
+    /** Reads the page's own report of where its login flow stopped, and logs it. */
+    private void readLoginState(final int afterSeconds) {
+        if (web == null) return;
+        web.evaluateJavascript("window.__ml_state||'gone'", new ValueCallback<String>() {
+            public void onReceiveValue(String v) {
+                String st = v == null ? "?" : v.replace("\"", "");
+                if (st.startsWith("posted") || st.startsWith("clicked")) return; // it moved on by itself
+                AppLog.i("login", "auto login state after " + afterSeconds + "s: " + st);
             }
         });
     }

@@ -507,6 +507,22 @@ public class LegacyTlsProxy {
             if (method.equals("GET") && isLoginAttempt(rl[1]))
                 AppLog.i("login", "the modem answered the login request with " + r.status
                         + " (" + r.body.length + "B)");
+            if (method.equals("POST") && isLoginForm(body) && looksLikeLoginPage(r)) {
+                // The page posted its own form and the modem handed the login page back: exactly what
+                // his 3.2.1 log shows. One server-side retry, with the token fetched in this session.
+                AppLog.w("login", "the POST carried the credentials and came back as the login page; retrying with the token");
+                try {
+                    Resp r2 = loginByPost("/?" + new String(body, StandardCharsets.ISO_8859_1));
+                    if (!looksLikeLoginPage(r2)) {
+                        r = r2;
+                        AppLog.w("login", "the token retry answered " + r2.status + " (" + r2.body.length + "B)");
+                    } else {
+                        AppLog.w("login", "the token retry answered the login page too (" + r2.body.length + "B)");
+                    }
+                } catch (ProxyException e2) {
+                    AppLog.e("login", "the token retry failed kind=" + e2.kind, e2.getCause());
+                }
+            }
             if (method.equals("POST") && (r.status == 200 || r.status == 302 || r.status == 303)) {
                 // Only the page the modem itself named. Guessing a path was the bug: it asked for
                 // /getpage.lua, which this firmware does not serve, and the modem answered by
@@ -773,6 +789,13 @@ public class LegacyTlsProxy {
     private static final String LOGIN_TOKEN_PATH =
             "/function_module/login_module/login_page/logintoken_lua.lua";
 
+    /** True when a POST body carries both credential fields. */
+    private static boolean isLoginForm(byte[] body) {
+        if (body == null || body.length == 0) return false;
+        String b = new String(body, StandardCharsets.ISO_8859_1).toLowerCase(Locale.ROOT);
+        return b.indexOf("frm_username=") >= 0 && b.indexOf("frm_password=") >= 0;
+    }
+
     private static boolean isLoginAttempt(String target) {
         String low = target.toLowerCase(Locale.ROOT);
         return low.indexOf("frm_username=") >= 0 && low.indexOf("frm_password=") >= 0;
@@ -784,6 +807,7 @@ public class LegacyTlsProxy {
      * is the one case where the WebView would otherwise get a 502 and an error page.
      */
     private boolean loginTokenSent;
+    private String tokenField;
 
     private Resp loginByPost(String target) throws ProxyException {
         loginTokenSent = false;
@@ -814,7 +838,17 @@ public class LegacyTlsProxy {
         h.add(new String[] { "Accept-Language", "ar,en-US;q=0.8,en;q=0.7" });
         h.add(new String[] { "Referer", "https://" + host + "/" });
         h.add(new String[] { "Content-Type", "application/x-www-form-urlencoded" });
-        return fetchFollowing("POST", "/", h, body, false);
+        // Field names only, and the cookies the token response set: if the firmware binds the token to
+        // the session, a POST on a fresh jar is refused and the log has to show which of the two it was.
+        StringBuilder fields = new StringBuilder("Frm_Username,Frm_Password");
+        if (loginTokenSent) fields.append(',').append(tokenField == null ? "?" : tokenField);
+        AppLog.i("login", "login POST fields: " + fields + " (names only), token field "
+                + (loginTokenSent ? "filled" : "missing") + ", cookies carried: " + keys(sessionCookies));
+        Resp r = fetchFollowing("POST", "/", h, body, false);
+        if (looksLikeLoginPage(r))
+            AppLog.w("login", "the modem answered the login POST with the login page again (" + r.body.length
+                    + "B); body starts: " + snippet(r.body));
+        return r;
     }
 
     /**
@@ -822,15 +856,59 @@ public class LegacyTlsProxy {
      * served, never guessed: if the page does not name one, no token is sent at all.
      */
     private String tokenFieldName() {
-        DiskCache d = disk;
-        if (d == null) return null;
-        DiskCache.Entry e = d.get("p:/");
-        if (e == null || e.body == null) return null;
-        String html = new String(e.body, StandardCharsets.ISO_8859_1);
-        if (html.toLowerCase(Locale.ROOT).indexOf("logintoken_lua.lua") < 0) return null;
+        String html = null;
+        Cached mem = pageGet("/");
+        if (mem != null && mem.body != null) html = new String(mem.body, StandardCharsets.ISO_8859_1);
+        if (html == null) {
+            DiskCache d = disk;
+            if (d != null) {
+                DiskCache.Entry e = d.get("p:/");
+                if (e != null && e.body != null) html = new String(e.body, StandardCharsets.ISO_8859_1);
+            }
+        }
+        if (html != null) {
+            String name = parseTokenField(html);
+            if (name != null) { tokenField = name; return name; }
+        }
+        // He cleared the cache by hand once and the POST then went out with no token at all: the name
+        // is remembered for the session, and if it was never learned the login page is read once.
+        if (tokenField != null) return tokenField;
+        Page lp = readPage("/");
+        if (lp.ok() && lp.body != null) {
+            String name = parseTokenField(lp.body);
+            if (name != null) tokenField = name;
+        }
+        return tokenField;
+    }
+
+    /** The name of the token input in a login page, or null when the page names none. */
+    private static String parseTokenField(String html) {
+        if (html == null || html.toLowerCase(Locale.ROOT).indexOf("logintoken_lua.lua") < 0) return null;
         Matcher m = Pattern.compile("(?:id|name)\\s*=\\s*[\"']([A-Za-z0-9_]*(?i:token)[A-Za-z0-9_]*)[\"']")
                 .matcher(html);
         return m.find() ? m.group(1) : null;
+    }
+
+    /** True when the body is the modem's login form rather than the page behind it. */
+    private static boolean looksLikeLoginPage(Resp r) {
+        if (r == null || r.status != 200 || r.body == null) return false;
+        String b = new String(r.body, StandardCharsets.ISO_8859_1).toLowerCase(Locale.ROOT);
+        return b.indexOf("frm_password") >= 0 || b.indexOf("type=\"password\"") >= 0
+                || b.indexOf("type=password") >= 0;
+    }
+
+    /** The first 200 characters of a body, whitespace collapsed. Secrets are scrubbed on the way to the log. */
+    private static String snippet(byte[] body) {
+        if (body == null || body.length == 0) return "(empty)";
+        String t = new String(body, StandardCharsets.ISO_8859_1).replaceAll("\\s+", " ").trim();
+        return t.length() > 200 ? t.substring(0, 200) : t;
+    }
+
+    private static String keys(Map<String, String> m) {
+        if (m == null || m.isEmpty()) return "none";
+        StringBuilder b = new StringBuilder();
+        for (String k : m.keySet()) { if (b.length() > 0) b.append(','); b.append(k); }
+        return b.toString();
     }
 
     private static String urlEncode(String v) {

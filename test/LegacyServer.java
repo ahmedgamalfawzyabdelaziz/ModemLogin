@@ -4,6 +4,21 @@ public class LegacyServer {
   static int PORT;
   static boolean DUMP = System.getProperty("dump.headers") != null;
   static java.util.List<String> HEADERS = new java.util.ArrayList<String>();
+    /** The login page this firmware serves, with its token field and its own token script. */
+    static boolean FIRST_REFUSED;
+
+    static String loginPage() {
+        StringBuilder b=new StringBuilder("<html><head><link rel=\"stylesheet\" href=\"/css/a.css\">");
+        for(int i=1;i<=6;i++) b.append("<script src=\"/js/a").append(i).append(".js\"></script>");
+        for(int i=1;i<=13;i++) b.append("<img src=\"/img/a").append(i).append(".gif\">");
+        b.append("</head><body><form id=\"loginForm\" method=\"get\" action=\"/\">"
+            + "<input name=\"Frm_Username\" id=\"Frm_Username\"><input type=\"password\" name=\"Frm_Password\" id=\"Frm_Password\">"
+            + "<input type=\"hidden\" name=\"Frm_LoginToken\" id=\"Frm_LoginToken\" value=\"\">"
+            + "<input type=\"submit\" value=\"Login\"></form>"
+            + "<script src=\"/function_module/login_module/login_page/logintoken_lua.lua\"></script></body></html>");
+        return b.toString();
+    }
+
   public static void main(String[] a) throws Exception {
   PORT=Integer.parseInt(a[0]);
   KeyStore ks=KeyStore.getInstance("PKCS12"); ks.load(new FileInputStream("srv.p12"),"changeit".toCharArray());
@@ -32,9 +47,22 @@ public class LegacyServer {
       System.out.println("--- end ---"); }
     OutputStream o=s.getOutputStream(); String hd; byte[] body=new byte[0];
     if(inm!=null){ System.out.println("server answered 304 for "+path+" (it saw if-none-match)"); o.write("HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
-    if(l.startsWith("POST ")&&path.equals("/")){ body=("<html><body>WELCOME DASHBOARD</body></html>").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n\r\n";
-        System.out.println("server accepted POST / login: user="+reqBody.contains("Frm_Username=")+" password="+reqBody.contains("Frm_Password=")+" token="+reqBody.contains("TOK-abc123")); }
-    else if(path.indexOf("logintoken_lua.lua")>=0) { body=("var loginToken=\"TOK-abc123\";").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    if(l.startsWith("POST ")&&path.equals("/")){
+        // This firmware binds the token to the session that asked for it: a POST without the cookie the
+        // token response set is handed the login page again, exactly like the user's log shows.
+        boolean tok = reqBody.contains("TOK-abc123"), ses = cookie.indexOf("TOKSESS=")>=0;
+        if(Boolean.getBoolean("refuse.first.post") && !FIRST_REFUSED){ FIRST_REFUSED=true; tok=false;
+          System.out.println("server refusing the first POST on purpose"); }
+        if(tok && ses){ body=("<html><body>WELCOME DASHBOARD</body></html>").getBytes();
+          hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n\r\n";
+          System.out.println("server accepted POST / login: user="+reqBody.contains("Frm_Username=")+" password="+reqBody.contains("Frm_Password=")+" token=true cookie=true"); }
+        else { body=loginPage().getBytes();
+          hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n";
+          System.out.println("server refused POST / login: user="+reqBody.contains("Frm_Username=")+" password="+reqBody.contains("Frm_Password=")+" token="+tok+" cookie="+ses+" (answered the login page)"); } }
+    else if(path.indexOf("logintoken_lua.lua")>=0) { long dl=Long.getLong("token.delay.ms",0L);
+        if(dl>0){ try{ Thread.sleep(dl); }catch(Exception ig){} System.out.println("server delayed the token by "+dl+" ms"); }
+        body=("var loginToken=\"TOK-abc123\";").getBytes();
+        hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: TOKSESS=tk1; Path=/\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.equals("/r1")) hd="HTTP/1.1 302 Found\r\nLocation: r2\r\nSet-Cookie: A=1; Path=/; Secure\r\nContent-Length: 0\r\n\r\n";
     else if(path.equals("/r2")) hd="HTTP/1.1 301 Moved\r\nLocation: "+me+"/final\r\nSet-Cookie: B=2; Path=/; Domain=127.0.0.1\r\nContent-Length: 0\r\n\r\n";
     else if(path.equals("/httpredir")) hd="HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:"+PORT+"/final\r\nContent-Length: 0\r\n\r\n";
@@ -49,15 +77,8 @@ public class LegacyServer {
         o.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n").getBytes());
         int half=z.length/2; o.write((Integer.toHexString(half)+"\r\n").getBytes()); o.write(z,0,half); o.write("\r\n".getBytes());
         o.write((Integer.toHexString(z.length-half)+"\r\n").getBytes()); o.write(z,half,z.length-half); o.write("\r\n0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
-    else if(path.equals("/")) { StringBuilder b=new StringBuilder("<html><head><link rel=\"stylesheet\" href=\"/css/a.css\">");
-        for(int i=1;i<=6;i++) b.append("<script src=\"/js/a").append(i).append(".js\"></script>");
-        for(int i=1;i<=13;i++) b.append("<img src=\"/img/a").append(i).append(".gif\">");
-        b.append("</head><body><form id=\"loginForm\" method=\"get\" action=\"/\">"
-            + "<input name=\"Frm_Username\" id=\"Frm_Username\"><input type=\"password\" name=\"Frm_Password\" id=\"Frm_Password\">"
-            + "<input type=\"hidden\" name=\"Frm_LoginToken\" id=\"Frm_LoginToken\" value=\"\">"
-            + "<input type=\"submit\" value=\"Login\"></form>"
-            + "<script src=\"/function_module/login_module/login_page/logintoken_lua.lua\"></script></body></html>");
-        body=b.toString().getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    else if(path.equals("/")) { body=loginPage().getBytes();
+        hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".css")) { body=("body{color:#111;font:12px sans-serif}").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".js")) { body=("var modem=1;function f(){return \""+path+"\";}").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: application/x-javascript\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".gif")) { body=new byte[]{71,73,70,56,57,97,1,0,1,0}; hd="HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: "+body.length+"\r\n\r\n"; }

@@ -18,6 +18,19 @@ public class LoginTest {
         return code + " " + b.trim();
     }
 
+    static String post(String path, String body) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setInstanceFollowRedirects(false);
+        c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+        c.getOutputStream().write(body.getBytes("UTF-8"));
+        int code = c.getResponseCode();
+        InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
+        String b = in == null ? "" : new String(in.readAllBytes());
+        return code + " " + b.trim();
+    }
+
     static void check(String what, boolean ok, String detail) {
         System.out.println((ok ? "PASS " : "FAIL ") + what + " [" + detail + "]");
         if (!ok) bad++;
@@ -44,6 +57,14 @@ public class LoginTest {
                 login.startsWith("200") && login.contains("DASHBOARD"), first(login));
         String log = AppLog.fullText();
         check("route A carried the token on the POST", log.contains("token field filled (yes)"), "log line");
+        check("route A logged the POST field names", log.contains("login POST fields: Frm_Username,Frm_Password"), "log line");
+        check("route A carried the token session cookie", log.contains("cookie names: TOKSESS"), "log line");
+
+        String posted = post("/", "Frm_Username=admin&Frm_Password=secret123&Frm_Login=1");
+        check("a refused POST login is retried with the token and lands",
+                posted.startsWith("200") && posted.contains("DASHBOARD"), first(posted));
+        check("the refused POST was logged with its body",
+                AppLog.fullText().contains("came back as the login page"), "log line");
 
         String asset = get("/css/a.css", "\"abc\"");
         check("conditional asset request answered 200 with a body", asset.startsWith("200") && asset.length() > 20,
