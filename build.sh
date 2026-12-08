@@ -23,7 +23,7 @@ JAVA
 
 $BT/aapt2 compile --dir res -o build/res
 $BT/aapt2 link -I $AJ --manifest AndroidManifest.xml --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 21 --version-name 3.2.2 --java build/gen -o build/unsigned.apk build/res/*.flat
+  --version-code 22 --version-name 3.2.3 --java build/gen -o build/unsigned.apk build/res/*.flat
 javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -cp "$AJ:$LIB/bcprov.jar:$LIB/bctls.jar:$LIB/bcutil.jar" \
   -d build/classes $(find src build/gen -name '*.java')
 

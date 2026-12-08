@@ -53,7 +53,7 @@ public class ColdLoginTest {
             check("round " + round + ": the token came back", tok.startsWith("200") && tok.contains("TOK-abc123"), first(tok));
             String token = tok.contains("\"") ? tok.substring(tok.indexOf('"') + 1, tok.lastIndexOf('"')) : "";
 
-            String post = req("POST", "/", "Frm_Username=admin&Frm_Password=secret123&Frm_LoginToken=" + token);
+            String post = req("POST", "/", "Frm_Username=admin&Frm_Password=secret123&Frm_Logintoken=" + token);
             check("round " + round + ": the POST with the token lands on the dashboard",
                     post.startsWith("200") && post.contains("DASHBOARD"), first(post));
 
@@ -62,6 +62,13 @@ public class ColdLoginTest {
                     noTok.startsWith("200") && noTok.contains("DASHBOARD"), first(noTok));
             check("round " + round + ": the retry logged its reason",
                     AppLog.fullText().contains("came back as the login page"), "log line");
+            check("round " + round + ": the wire body is logged with lengths",
+                    AppLog.fullText().contains("login POST body:"), "log line");
+            String decoy = req("POST", "/", "Frm_Username=admin&Frm_Password=secret123&FakePasPassword=x&Frm_Logintoken=" + token);
+            check("round " + round + ": a filled decoy password is refused, like his page would be",
+                    decoy.startsWith("200") && !decoy.contains("DASHBOARD"), first(decoy));
+            check("round " + round + ": the modem's own refusal text survives the log",
+                    AppLog.fullText().contains("LOGIN FAILED"), "log line");
             p.stop();
         }
         System.out.println(bad == 0 ? "ALL COLD LOGIN TESTS PASSED" : bad + " FAILED");

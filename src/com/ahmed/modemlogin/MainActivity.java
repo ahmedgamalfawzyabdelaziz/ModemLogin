@@ -113,7 +113,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         density = getResources().getDisplayMetrics().density;
         AppLog.init(new File(getFilesDir(), "modem.log"));
         clearSharedLogs();
-        AppLog.i("app", "start version 3.2.2 (21) on Android " + Build.VERSION.RELEASE);
+        AppLog.i("app", "start version 3.2.3 (22) on Android " + Build.VERSION.RELEASE);
         prefs = new Prefs(this);
         store = new CredentialStore(this);
         buildUi();
@@ -1404,16 +1404,22 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "setv(us,u);setv(pw,p);"
                 + "var f=pw.form;"
                 + "function tf(){return q('input[id*=oken i]')||q('input[name*=oken i]');}"
+                + "function nm(e){if(!e)return 'none';return (e.id||e.name||e.tagName||'?');}"
+                + "function tinfo(){var t=tf();if(!t)return 'none';return (t.id||t.name||'?')"
+                + "+':len'+(t.value?t.value.length:0)+':inform'+(f&&f.contains&&f.contains(t)?'yes':'no');}"
                 // Names only, and whether each of the three is non-empty. No value ever leaves the page.
                 + "function names(){try{var o=[],e=f.elements||[];for(var i=0;i<e.length;i++){var n=e[i].name||e[i].id;"
                 + "if(n&&o.indexOf(n)<0)o.push(n);}return o.join(',');}catch(e){return '?';}}"
                 + "function state(){try{var t=tf();return 'u:'+(us&&us.value?'yes':'no')+' p:'+(pw&&pw.value?'yes':'no')"
                 + "+' t:'+(t&&t.value?'yes':'no');}catch(e){return '?';}}"
                 + "function post(f2){try{f2.method='post';}catch(e){}"
-                + "try{f2.submit();window.__ml_posted=true;window.__ml_state='posted';}"
+                + "try{f2.submit();window.__ml_posted=true;window.__ml_state='posted:plen='+(pw&&pw.value?pw.value.length:0);}"
                 + "catch(e){try{if(f2.requestSubmit){f2.requestSubmit();window.__ml_posted=true;window.__ml_state='posted';}"
                 + "else{window.__ml_state='submit-failed:'+((e&&e.name)||'?');}}"
                 + "catch(e2){window.__ml_state='submit-failed:'+((e2&&e2.name)||'?');}}}"
+                + "function tok(b){b=(b||'').trim();var m=b.match(/(?:login)?token\\s*=\\s*[\"']([^\"']{1,512})[\"']/i);"
+                + "if(m)return m[1];var i=b.indexOf(String.fromCharCode(34)),j=b.lastIndexOf(String.fromCharCode(34));"
+                + "return i>=0&&j>i?b.substring(i+1,j):b;}"
                 + "function login(f2){var done=false;"
                 + "function fin(tok){if(done)return;done=true;var t=tf();"
                 + "if(t&&tok){try{t.value=tok;window.__ml_state='token-ok';}catch(e){window.__ml_state='token-set-failed';}}"
@@ -1421,9 +1427,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "post(f2);}"
                 + "try{var x=new XMLHttpRequest();"
                 + "x.open('GET','/function_module/login_module/login_page/logintoken_lua.lua',true);"
-                + "x.onreadystatechange=function(){if(x.readyState===4){var b=(x.responseText||'').trim();"
-                + "var Q=String.fromCharCode(34),i=b.indexOf(Q),j=b.lastIndexOf(Q);"
-                + "fin(i>=0&&j>i?b.substring(i+1,j):b);}};"
+                + "x.onreadystatechange=function(){if(x.readyState===4){fin(tok(x.responseText||''));}};"
                 + "x.send();"
                 // A cold cache puts the token request behind twenty static files on the one serial
                 // connection, and a token-less POST is refused by this firmware anyway. Wait for the
@@ -1433,7 +1437,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "if(!auto||!f){window.__ml_state=auto?'noform':'filled';return auto?'noform':'filled';}"
                 // One line, no credentials and no query: what the form is, and the field names it carries.
                 + "var info='method='+(f.method||'get')+' action='+(f.getAttribute('action')||'none')"
-                + "+' token field '+(tf()?'yes':'no')+' fields='+names()+' filled='+state();"
+                + "+' token field '+(tf()?'yes':'no')+' fields='+names()+' filled='+state()"
+                + "+' chose='+nm(us)+'/'+nm(pw)+' plen='+(pw&&pw.value?pw.value.length:0)"
+                + "+' token='+tinfo();"
                 + "var el=null;"
                 + "var sel=['input[type=submit]','button[type=submit]','#loginBtn',"
                 + "'input[name*=ogin i]','button[name*=ogin i]','input[type=button]','button','a[onclick]'];"

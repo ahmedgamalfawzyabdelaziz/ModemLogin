@@ -511,6 +511,8 @@ public class LegacyTlsProxy {
                 // The page posted its own form and the modem handed the login page back: exactly what
                 // his 3.2.1 log shows. One server-side retry, with the token fetched in this session.
                 AppLog.w("login", "the POST carried the credentials and came back as the login page; retrying with the token");
+                AppLog.i("login", "the page's own login POST body: " + fieldSummary(body)
+                        + " (name and length, never the value)");
                 try {
                     Resp r2 = loginByPost("/?" + new String(body, StandardCharsets.ISO_8859_1));
                     if (!looksLikeLoginPage(r2)) {
@@ -789,6 +791,33 @@ public class LegacyTlsProxy {
     private static final String LOGIN_TOKEN_PATH =
             "/function_module/login_module/login_page/logintoken_lua.lua";
 
+    /** Field names and value lengths of a form body. Never the values. */
+    private static String fieldSummary(byte[] body) {
+        if (body == null || body.length == 0) return "none";
+        StringBuilder out = new StringBuilder();
+        for (String part : new String(body, StandardCharsets.ISO_8859_1).split("&")) {
+            if (part.length() == 0) continue;
+            int eq = part.indexOf('=');
+            String name = eq > 0 ? part.substring(0, eq) : part;
+            int len = eq > 0 ? part.length() - eq - 1 : 0;
+            if (out.length() > 0) out.append(' ');
+            out.append(name).append('(').append(len).append(')');
+        }
+        return out.length() == 0 ? "none" : out.toString();
+    }
+
+    /** The readable text of a page body: tags, scripts and styles removed, whitespace collapsed, capped. */
+    private static String visibleText(byte[] body) {
+        if (body == null || body.length == 0) return "(empty)";
+        String t = new String(body, StandardCharsets.ISO_8859_1);
+        t = t.replaceAll("(?is)<script.*?</script>", " ").replaceAll("(?is)<style.*?</style>", " ");
+        t = t.replaceAll("(?s)<!--.*?-->", " ").replaceAll("<[^>]*>", " ");
+        t = t.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">");
+        t = t.replaceAll("\\s+", " ").trim();
+        if (t.length() > 160) t = t.substring(0, 160);
+        return t.length() == 0 ? "(no visible text)" : t;
+    }
+
     /** True when a POST body carries both credential fields. */
     private static boolean isLoginForm(byte[] body) {
         if (body == null || body.length == 0) return false;
@@ -816,13 +845,7 @@ public class LegacyTlsProxy {
         String token = null;
         try {
             Page t = readPage(LOGIN_TOKEN_PATH);
-            if (t.ok() && t.body != null) {
-                String raw = t.body.trim();
-                int a = raw.indexOf('"');
-                int b = raw.lastIndexOf('"');
-                token = a >= 0 && b > a ? raw.substring(a + 1, b) : raw;
-                if (token.length() > 512) token = token.substring(0, 512);
-            }
+            if (t.ok() && t.body != null) token = tokenValue(t.body);
         } catch (Exception ignored) {
             token = null; // no token: still worth trying the POST, some builds do not ask for one
         }
@@ -844,10 +867,11 @@ public class LegacyTlsProxy {
         if (loginTokenSent) fields.append(',').append(tokenField == null ? "?" : tokenField);
         AppLog.i("login", "login POST fields: " + fields + " (names only), token field "
                 + (loginTokenSent ? "filled" : "missing") + ", cookies carried: " + keys(sessionCookies));
+        AppLog.i("login", "login POST body: " + fieldSummary(body) + " (name and length, never the value)");
         Resp r = fetchFollowing("POST", "/", h, body, false);
         if (looksLikeLoginPage(r))
             AppLog.w("login", "the modem answered the login POST with the login page again (" + r.body.length
-                    + "B); body starts: " + snippet(r.body));
+                    + "B); page text: " + visibleText(r.body));
         return r;
     }
 
@@ -879,6 +903,22 @@ public class LegacyTlsProxy {
             if (name != null) tokenField = name;
         }
         return tokenField;
+    }
+
+    /**
+     * The token value out of what the endpoint served. The named assignment first, because the first
+     * and last quote in the body are not the token when the response carries any markup at all.
+     */
+    private static String tokenValue(String body) {
+        if (body == null) return null;
+        Matcher m = Pattern.compile("(?i)(?:login)?token\\s*=\\s*[\"']([^\"']{1,512})[\"']").matcher(body);
+        String v = m.find() ? m.group(1) : null;
+        if (v == null) {
+            int a = body.indexOf('"'), b = body.lastIndexOf('"');
+            v = a >= 0 && b > a ? body.substring(a + 1, b) : body.trim();
+        }
+        v = v.trim();
+        return v.length() == 0 || v.length() > 512 ? null : v;
     }
 
     /** The name of the token input in a login page, or null when the page names none. */
@@ -1429,6 +1469,13 @@ public class LegacyTlsProxy {
         return FIT + s;
     }
 
+    /** True when a body is an HTML document rather than a fragment or a small script. */
+    private static boolean looksLikeDocument(String s) {
+        String t = s.toLowerCase(Locale.ROOT);
+        return t.indexOf("<html") >= 0 || t.indexOf("<head") >= 0 || t.indexOf("<body") >= 0
+                || t.indexOf("<!doctype") >= 0;
+    }
+
     private void rewriteAndSend(Resp r, OutputStream out, String loopOrigin) throws IOException {
         String ct = String.valueOf(r.header("Content-Type")).toLowerCase(Locale.ROOT);
         boolean text = ct.contains("text/html") || ct.contains("javascript");
@@ -1436,7 +1483,10 @@ public class LegacyTlsProxy {
         if (text && body.length > 0) {
             String s = new String(body, StandardCharsets.ISO_8859_1); // byte-preserving
             s = absUrl.matcher(s).replaceAll(Matcher.quoteReplacement(loopOrigin));
-            if (ct.contains("text/html")) s = fit(s);
+            // Only a real document gets the meta. The token file is text/html on this firmware and has
+            // no <head>; injecting there put a <meta> in front of the token and the page's own script
+            // then read the meta's quotes instead of the token.
+            if (ct.contains("text/html") && looksLikeDocument(s)) s = fit(s);
             body = s.getBytes(StandardCharsets.ISO_8859_1);
         }
         StringBuilder sb = new StringBuilder();

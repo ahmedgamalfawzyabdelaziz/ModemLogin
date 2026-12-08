@@ -7,16 +7,32 @@ public class LegacyServer {
     /** The login page this firmware serves, with its token field and its own token script. */
     static boolean FIRST_REFUSED;
 
+    /** The message this firmware shows on a refused login. Visible text, so the app's log can carry it. */
+    static final String LOGIN_MSG = "LOGIN FAILED: wrong user name or password";
+
+    /** The login page this firmware serves: decoy password in the form, the token input outside it. */
     static String loginPage() {
         StringBuilder b=new StringBuilder("<html><head><link rel=\"stylesheet\" href=\"/css/a.css\">");
         for(int i=1;i<=6;i++) b.append("<script src=\"/js/a").append(i).append(".js\"></script>");
         for(int i=1;i<=13;i++) b.append("<img src=\"/img/a").append(i).append(".gif\">");
-        b.append("</head><body><form id=\"loginForm\" method=\"get\" action=\"/\">"
-            + "<input name=\"Frm_Username\" id=\"Frm_Username\"><input type=\"password\" name=\"Frm_Password\" id=\"Frm_Password\">"
-            + "<input type=\"hidden\" name=\"Frm_LoginToken\" id=\"Frm_LoginToken\" value=\"\">"
-            + "<input type=\"submit\" value=\"Login\"></form>"
-            + "<script src=\"/function_module/login_module/login_page/logintoken_lua.lua\"></script></body></html>");
+        b.append("</head><body><div id=\"msg\">").append(LOGIN_MSG).append("</div>")
+            .append("<form id=\"loginForm\" method=\"get\" action=\"/\">")
+            .append("<input name=\"Frm_Username\" id=\"Frm_Username\">")
+            .append("<input type=\"password\" name=\"Frm_Password\" id=\"Frm_Password\">")
+            .append("<input type=\"password\" name=\"FakePasPassword\" id=\"FakePasPassword\">")
+            .append("<input type=\"submit\" value=\"Login\"></form>")
+            .append("<input type=\"hidden\" name=\"Frm_Logintoken\" id=\"Frm_Logintoken\" value=\"\">")
+            .append("<script src=\"/function_module/login_module/login_page/logintoken_lua.lua\"></script></body></html>");
         return b.toString();
+    }
+
+    /** One field of a form body, or null. */
+    static String field(String body, String name) {
+        for (String part : body.split("&")) {
+            int eq = part.indexOf('=');
+            if (eq > 0 && part.substring(0, eq).equals(name)) return part.substring(eq + 1);
+        }
+        return null;
     }
 
   public static void main(String[] a) throws Exception {
@@ -48,17 +64,26 @@ public class LegacyServer {
     OutputStream o=s.getOutputStream(); String hd; byte[] body=new byte[0];
     if(inm!=null){ System.out.println("server answered 304 for "+path+" (it saw if-none-match)"); o.write("HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
     if(l.startsWith("POST ")&&path.equals("/")){
-        // This firmware binds the token to the session that asked for it: a POST without the cookie the
-        // token response set is handed the login page again, exactly like the user's log shows.
-        boolean tok = reqBody.contains("TOK-abc123"), ses = cookie.indexOf("TOKSESS=")>=0;
-        if(Boolean.getBoolean("refuse.first.post") && !FIRST_REFUSED){ FIRST_REFUSED=true; tok=false;
+        // What this firmware demands of a login, and why it refuses: the same rules his page implies.
+        String u=field(reqBody,"Frm_Username"), p=field(reqBody,"Frm_Password");
+        String t=field(reqBody,"Frm_Logintoken"), decoy=field(reqBody,"FakePasPassword");
+        boolean ses=cookie.indexOf("TOKSESS=")>=0;
+        if(Boolean.getBoolean("refuse.first.post") && !FIRST_REFUSED){ FIRST_REFUSED=true; t=null;
           System.out.println("server refusing the first POST on purpose"); }
-        if(tok && ses){ body=("<html><body>WELCOME DASHBOARD</body></html>").getBytes();
+        String why=null;
+        if(u==null||u.length()==0) why="no user name";
+        else if(p==null||p.length()==0) why="no password";
+        else if(decoy!=null&&decoy.length()>0) why="decoy password filled";
+        else if(t==null||!t.equals("TOK-abc123")) why="no token";
+        else if(!ses) why="no session cookie";
+        if(why==null){ body=("<html><body>WELCOME DASHBOARD</body></html>").getBytes();
           hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n\r\n";
-          System.out.println("server accepted POST / login: user="+reqBody.contains("Frm_Username=")+" password="+reqBody.contains("Frm_Password=")+" token=true cookie=true"); }
+          System.out.println("server accepted POST / login: userlen="+u.length()+" passlen="+p.length()+" token=true cookie=true"); }
         else { body=loginPage().getBytes();
           hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n";
-          System.out.println("server refused POST / login: user="+reqBody.contains("Frm_Username=")+" password="+reqBody.contains("Frm_Password=")+" token="+tok+" cookie="+ses+" (answered the login page)"); } }
+          System.out.println("server refused POST / login: reason="+why+" userlen="+(u==null?0:u.length())
+              +" passlen="+(p==null?0:p.length())+" decoylen="+(decoy==null?0:decoy.length())
+              +" token="+(t!=null)+" cookie="+ses+" (answered the login page)"); } }
     else if(path.indexOf("logintoken_lua.lua")>=0) { long dl=Long.getLong("token.delay.ms",0L);
         if(dl>0){ try{ Thread.sleep(dl); }catch(Exception ig){} System.out.println("server delayed the token by "+dl+" ms"); }
         body=("var loginToken=\"TOK-abc123\";").getBytes();
