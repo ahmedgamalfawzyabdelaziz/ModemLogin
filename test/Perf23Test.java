@@ -88,7 +88,7 @@ public class Perf23Test {
         });
         int port = p.start();
         p.prewarm();
-        p.prefetchDashboard("test");
+        p.prefetchDashboard("test", "/");
         Thread.sleep(500);
         accepts = 0; requests = 0;
         p.beginPage();

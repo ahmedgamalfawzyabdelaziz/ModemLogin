@@ -116,6 +116,48 @@ public final class DiskCache {
         return e;
     }
 
+    /** Every stored entry. Used only by the page-file export, which keeps a handful of small ones. */
+    public java.util.List<Entry> all() {
+        java.util.List<Entry> out = new java.util.ArrayList<Entry>();
+        if (!enabled()) return out;
+        File[] fs = dir.listFiles();
+        if (fs == null) return out;
+        for (File f : fs) {
+            if (!f.getName().endsWith(".c")) continue;
+            Entry e = readFile(f);
+            if (e != null) out.add(e);
+        }
+        return out;
+    }
+
+    private Entry readFile(File f) {
+        Entry e = new Entry();
+        try {
+            DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(f)));
+            try {
+                e.key = in.readUTF();
+                e.statusLine = in.readUTF();
+                e.status = in.readInt();
+                e.storedAt = in.readLong();
+                int n = in.readInt();
+                for (int i = 0; i < n; i++) {
+                    String name = in.readUTF();
+                    String value = in.readUTF();
+                    e.headers.add(new String[] { name, value });
+                }
+                int len = in.readInt();
+                if (len < 0 || len > MAX_ITEM) throw new IllegalStateException("bad length " + len);
+                e.body = new byte[len];
+                in.readFully(e.body);
+            } finally {
+                in.close();
+            }
+        } catch (Exception bad) {
+            return null;
+        }
+        return e;
+    }
+
     /** Stores one response. Silently does nothing when it is too big or the disk refuses. */
     public void put(String key, String statusLine, int status, List<String[]> headers, byte[] body) {
         if (!enabled() || body == null || body.length > MAX_ITEM) return;

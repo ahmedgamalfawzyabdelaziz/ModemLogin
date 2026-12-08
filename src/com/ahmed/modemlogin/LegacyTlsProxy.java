@@ -484,8 +484,14 @@ public class LegacyTlsProxy {
             }
             AppLog.i("http", method + " " + pathOf(rl[1]) + " " + r.status + " "
                     + (System.currentTimeMillis() - t0) + "ms " + r.body.length + "B");
-            if (method.equals("POST") && (r.status == 200 || r.status == 302 || r.status == 303))
-                prefetchDashboard("after the login post");
+            if (method.equals("POST") && (r.status == 200 || r.status == 302 || r.status == 303)) {
+                // Only the page the modem itself named. Guessing a path was the bug: it asked for
+                // /getpage.lua, which this firmware does not serve, and the modem answered by
+                // closing the connection, twice, on every cold start.
+                String loc = r.header("Location");
+                prefetchDashboard("after the login post",
+                        loc != null && loc.startsWith("/") && !loc.startsWith("//") ? loc : null);
+            }
             recordSlow(method + " " + pathOf(rl[1]), System.currentTimeMillis() - t0);
             if (cacheKey != null && r.status == 200) {
                 cachePut(cacheKey, r);
@@ -568,11 +574,29 @@ public class LegacyTlsProxy {
                       Map<String, String> jar, boolean pooled) throws ProxyException {
         boolean idempotent = method.equals("GET") || method.equals("HEAD");
         ProxyException first = null;
+        Map<String, String> tryJar = jar;
+        List<String[]> tryHeaders = headers;
         for (int attempt = 0; attempt < 2; attempt++) {
             try {
-                return onceAttempt(tls, port, method, path, headers, body, jar, pooled && attempt == 0);
+                Resp ok = onceAttempt(tls, port, method, path, tryHeaders, body, tryJar, pooled && attempt == 0);
+                if (tryJar != jar && jar != null && tryJar != null) jar.putAll(tryJar);
+                return ok;
             } catch (ProxyException e) {
                 if (attempt == 0 && idempotent) {
+                    if ((tryJar != null && !tryJar.isEmpty()) || hasCookieHeader(tryHeaders)) {
+                        // A stale cookie is the one thing the app can change without touching the
+                        // modem: the same request without cookies is the next thing worth trying.
+                        AppLog.w("pool", "request failed with cookies, one retry without them: " + reasonOf(e));
+                        tryJar = new LinkedHashMap<String, String>();
+                        tryHeaders = withoutCookies(tryHeaders);
+                        first = e;
+                        try {
+                            Thread.sleep(RETRY_SETTLE_MS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                        continue;
+                    }
                     AppLog.w("pool", "request failed, one retry on a new connection: " + reasonOf(e));
                     first = e;
                     // The modem drops the first connection after a start, and retrying instantly
@@ -720,6 +744,24 @@ public class LegacyTlsProxy {
             returnConn(up, reusable);
             poolPermits.release();
         }
+    }
+
+    private static boolean hasCookieHeader(List<String[]> hs) {
+        if (hs == null) return false;
+        for (String[] h : hs) {
+            if (h[0] != null && h[0].equalsIgnoreCase("cookie")) return true;
+        }
+        return false;
+    }
+
+    /** The same headers without any Cookie, for the one retry that follows a closed connection. */
+    private static List<String[]> withoutCookies(List<String[]> hs) {
+        List<String[]> out = new ArrayList<String[]>();
+        if (hs == null) return out;
+        for (String[] h : hs) {
+            if (h[0] == null || !h[0].equalsIgnoreCase("cookie")) out.add(h);
+        }
+        return out;
     }
 
     private Conn borrowConn() {
@@ -1002,8 +1044,12 @@ public class LegacyTlsProxy {
      * The modem takes tens of seconds to generate that page; this does not make it faster, it makes
      * sure nobody is looking at a spinner while it happens.
      */
-    public void prefetchDashboard(final String why) {
+    public void prefetchDashboard(final String why, final String path) {
         if (prefetchOff) return;
+        if (path == null) {
+            AppLog.i("prefetch", "skipped (" + why + "): the modem did not name a page to fetch");
+            return;
+        }
         if (poolPermits.availablePermits() < POOL_SIZE) {
             // Something is already talking to the modem. With one connection, queueing behind it
             // would only delay the page the user is waiting for.
@@ -1012,9 +1058,8 @@ public class LegacyTlsProxy {
         }
         Thread t = new Thread(new Runnable() {
             public void run() {
-                // The first attempt used to race the page load and lose: the modem closed it, the
-                // prefetch gave up for the whole session, and every later page paid for it. Let the
-                // page settle first, and if it still fails, retry exactly once before giving up.
+                // One settle, one retry. The path now comes from the modem's own redirect, so a
+                // failure here means the modem refused the page, not that we asked for the wrong one.
                 Page p = null;
                 for (int attempt = 0; attempt < 2; attempt++) {
                     try {
@@ -1023,19 +1068,19 @@ public class LegacyTlsProxy {
                         Thread.currentThread().interrupt();
                         return;
                     }
-                    p = readPage("/getpage.lua");
+                    p = readPage(path);
                     if (p.ok()) break;
-                    AppLog.w("prefetch", "getpage.lua not prefetched (" + p.why + ")"
+                    AppLog.w("prefetch", path + " not prefetched (" + p.why + ")"
                             + (attempt == 0 ? ", one retry after the page settles" : ""));
                 }
                 if (p == null || !p.ok()) {
                     prefetchOff = true;
-                    AppLog.w("prefetch", "getpage.lua not prefetched twice"
+                    AppLog.w("prefetch", path + " not prefetched twice"
                             + "; prefetch switched off for this session, the cache carries it");
                     return;
                 }
                 if (p.body.toLowerCase(Locale.ROOT).indexOf("name=\"password\"") >= 0) {
-                    AppLog.i("prefetch", "getpage.lua answered the login page, not cached");
+                    AppLog.i("prefetch", path + " answered the login page, not cached");
                     return;
                 }
                 Cached c = new Cached();
@@ -1045,13 +1090,80 @@ public class LegacyTlsProxy {
                 c.headers.add(new String[] { "Content-Type", "text/html; charset=utf-8" });
                 c.body = p.body.getBytes(StandardCharsets.ISO_8859_1);
                 c.expires = System.currentTimeMillis() + PAGE_TTL_MS;
-                synchronized (pageCache) { pageCache.put("/getpage.lua", c); }
-                diskPut("p:/getpage.lua", pageResp(c));
-                AppLog.i("prefetch", "getpage.lua ready (" + c.body.length + "B) " + why);
+                synchronized (pageCache) { pageCache.put(path, c); }
+                diskPut("p:" + path, pageResp(c));
+                AppLog.i("prefetch", path + " ready (" + c.body.length + "B) " + why);
             }
         });
         t.setDaemon(true);
         t.start();
+    }
+
+    /**
+     * Writes the static files the login page needs, straight out of the disk cache, as one text
+     * pack: the headers each file was served with and its bytes in hex, and nothing else. HTML,
+     * .lua and .gch are never included, so no response that carries a session token can end up in
+     * the file. This is the input the next build ships inside the APK.
+     */
+    public String exportStaticPages(java.io.File out) throws IOException {
+        DiskCache d = disk;
+        if (d == null) return null;
+        java.util.List<DiskCache.Entry> keep = new ArrayList<DiskCache.Entry>();
+        for (DiskCache.Entry e : d.all()) {
+            if (e.key == null || !e.key.startsWith("a:") || e.body == null) continue;
+            if (!isStaticAsset(e.key.substring(2))) continue;
+            keep.add(e);
+        }
+        java.util.Collections.sort(keep, new java.util.Comparator<DiskCache.Entry>() {
+            public int compare(DiskCache.Entry a, DiskCache.Entry b) { return a.key.compareTo(b.key); }
+        });
+        if (keep.isEmpty()) return null;
+        java.io.PrintWriter w = new java.io.PrintWriter(new java.io.OutputStreamWriter(
+                new java.io.FileOutputStream(out), "UTF-8"));
+        try {
+            w.println("#MPK1 page files");
+            w.println("#built " + new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", java.util.Locale.US)
+                    .format(new java.util.Date()));
+            w.println("#count " + keep.size());
+            for (DiskCache.Entry e : keep) {
+                w.println("==== path " + e.key.substring(2));
+                w.println("status " + (e.statusLine == null || e.statusLine.length() == 0
+                        ? "HTTP/1.1 200 OK" : e.statusLine));
+                for (String[] h : e.headers) {
+                    if (h[0] == null || h[0].length() == 0) continue;
+                    if (h[0].equalsIgnoreCase("set-cookie")) continue;
+                    if (h[0].equalsIgnoreCase("content-encoding")) continue; // bodies are stored decoded
+                    w.println("header " + h[0] + ": " + (h[1] == null ? "" : h[1]));
+                }
+                w.println("body");
+                w.println(hex(e.body));
+            }
+            w.println("#end");
+        } finally {
+            w.close();
+        }
+        return keep.size() + " files, " + out.length() + " bytes";
+    }
+
+    /** Hex, not base64: java.util.Base64 needs API 26 and this app runs from 24. */
+    private static String hex(byte[] b) {
+        char[] digits = "0123456789abcdef".toCharArray();
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (byte x : b) {
+            sb.append(digits[(x >> 4) & 0xf]).append(digits[x & 0xf]);
+        }
+        return sb.toString();
+    }
+
+    /** The same extensions the asset cache trusts, so the export and the cache agree on "static". */
+    private static boolean isStaticAsset(String path) {
+        String low = path.toLowerCase(Locale.ROOT);
+        int q = low.indexOf('?');
+        if (q >= 0) low = low.substring(0, q);
+        for (String ext : CACHE_EXT) {
+            if (low.endsWith(ext)) return true;
+        }
+        return false;
     }
 
     private static Resp pageResp(Cached c) {

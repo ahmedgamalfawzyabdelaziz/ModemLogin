@@ -16,6 +16,9 @@ public class LegacyServer {
     while((h=r.readLine())!=null&&!h.isEmpty()){ String lc=h.toLowerCase(); if(lc.startsWith("cookie:")) cookie=h.substring(7).trim(); if(lc.startsWith("content-length:")) len=Integer.parseInt(h.substring(15).trim()); if(lc.startsWith("accept-encoding:")) ae=h.substring(16).trim(); }
     char[] bb=new char[len]; int off=0; while(off<len){int k=r.read(bb,off,len-off); if(k<0)break; off+=k;} String reqBody=new String(bb,0,off);
     String path=l.split(" ")[1]; String me="https://127.0.0.1:"+PORT;
+    // The real modem closes the connection, with no response at all, for a request it refuses.
+    // A stale session cookie is one thing it refuses; the app has to recover from that.
+    if(cookie.indexOf("stale=1")>=0){ System.out.println("server closed on stale cookie: "+path); s.close(); return; }
     System.out.println("server saw ["+s.getSession().getProtocol()+" "+s.getSession().getCipherSuite()+"] "+l+" cookie="+cookie+" ae="+ae);
     OutputStream o=s.getOutputStream(); String hd; byte[] body=new byte[0];
     if(path.equals("/r1")) hd="HTTP/1.1 302 Found\r\nLocation: r2\r\nSet-Cookie: A=1; Path=/; Secure\r\nContent-Length: 0\r\n\r\n";
@@ -32,5 +35,13 @@ public class LegacyServer {
         o.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n").getBytes());
         int half=z.length/2; o.write((Integer.toHexString(half)+"\r\n").getBytes()); o.write(z,0,half); o.write("\r\n".getBytes());
         o.write((Integer.toHexString(z.length-half)+"\r\n").getBytes()); o.write(z,half,z.length-half); o.write("\r\n0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
+    else if(path.equals("/")) { StringBuilder b=new StringBuilder("<html><head><link rel=\"stylesheet\" href=\"/css/a.css\">");
+        for(int i=1;i<=6;i++) b.append("<script src=\"/js/a").append(i).append(".js\"></script>");
+        for(int i=1;i<=13;i++) b.append("<img src=\"/img/a").append(i).append(".gif\">");
+        b.append("</head><body><input type=password name=\"password\"><input name=\"Frm_Username\"></body></html>");
+        body=b.toString().getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    else if(path.endsWith(".css")) { body=("body{color:#111;font:12px sans-serif}").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    else if(path.endsWith(".js")) { body=("var modem=1;function f(){return \""+path+"\";}").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: application/x-javascript\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    else if(path.endsWith(".gif")) { body=new byte[]{71,73,70,56,57,97,1,0,1,0}; hd="HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else { body=("<html><body>MODEM LOGIN PAGE OK "+path+" cookie="+cookie+"</body></html>").getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     o.write(hd.getBytes(StandardCharsets.ISO_8859_1)); o.write(body); o.flush(); s.close(); }catch(Exception e){System.out.println("server err "+e.getMessage());} } }

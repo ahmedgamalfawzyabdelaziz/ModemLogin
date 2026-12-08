@@ -58,10 +58,10 @@ public class SerialTest {
                 "one request " + one + " ms, three one by one " + tSeq + " ms, three at once "
                         + tPar + " ms");
 
-        p.prefetchDashboard("first");
+        p.prefetchDashboard("first", "/");
         Thread.sleep(1200);
         int[] pf1 = p.perfCounters();
-        p.prefetchDashboard("second");
+        p.prefetchDashboard("second", "/");
         Thread.sleep(1200);
         int[] pf2 = p.perfCounters();
         System.out.println("prefetch: requests " + pf1[1] + " -> " + pf2[1]

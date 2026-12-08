@@ -110,7 +110,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         density = getResources().getDisplayMetrics().density;
         AppLog.init(new File(getFilesDir(), "modem.log"));
         clearSharedLogs();
-        AppLog.i("app", "start version 3.1 (18) on Android " + Build.VERSION.RELEASE);
+        AppLog.i("app", "start version 3.2 (19) on Android " + Build.VERSION.RELEASE);
         prefs = new Prefs(this);
         store = new CredentialStore(this);
         buildUi();
@@ -446,6 +446,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         panel.addView(auditCard);
 
         panel.addView(divider());
+
+        panel.addView(row(R.string.act_page_files, new View.OnClickListener() {
+            public void onClick(View v) { sharePageFiles(); }
+        }));
 
         panel.addView(row(R.string.act_diagnostics, new View.OnClickListener() {
             public void onClick(View v) { showDiagnostics(); }
@@ -987,6 +991,61 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         }
     }
 
+    /**
+     * Writes the static files the modem served for the login page into one text pack and hands it
+     * to the share sheet. Static files only: no HTML, no .lua, no .gch, so nothing that carries a
+     * session token leaves the phone.
+     */
+    private void sharePageFiles() {
+        final LegacyTlsProxy p = proxy;
+        if (p == null) {
+            Toast.makeText(this, R.string.page_files_empty, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, R.string.page_files_working, Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            public void run() {
+                java.io.File dir = new java.io.File(getCacheDir(), LogFileProvider.DIR);
+                dir.mkdirs();
+                String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                        .format(new java.util.Date());
+                final String name = "modem-pages-" + stamp + ".txt";
+                java.io.File out = new java.io.File(dir, name);
+                String summary = null;
+                try {
+                    summary = p.exportStaticPages(out);
+                } catch (Throwable t) {
+                    AppLog.e("pages", "export failed", t);
+                }
+                if (summary == null) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            Toast.makeText(MainActivity.this, R.string.page_files_empty, Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                    return;
+                }
+                AppLog.i("pages", "page files: " + summary + " as " + name);
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        try {
+                            Uri u = LogFileProvider.uriFor(name);
+                            Intent i = new Intent(Intent.ACTION_SEND);
+                            i.setType("text/plain");
+                            i.putExtra(Intent.EXTRA_STREAM, u);
+                            i.putExtra(Intent.EXTRA_SUBJECT, name);
+                            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            startActivity(Intent.createChooser(i, getString(R.string.share_page_files)));
+                        } catch (Throwable t) {
+                            AppLog.e("pages", "share failed", t);
+                            Toast.makeText(MainActivity.this, R.string.share_failed, Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
     /** A shared log left over from an earlier run is dead weight in the cache. */
     private void clearSharedLogs() {
         java.io.File dir = new java.io.File(getCacheDir(), LogFileProvider.DIR);
@@ -1138,7 +1197,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                         proxy = p;
                     }
                     proxy.prewarm();
-                    proxy.prefetchDashboard("app start");
+                    // No prefetch before login: there is no session yet and the page the modem
+                    // would serve is the login page the user is already looking at.
                     String spec = proxy.currentSpec();
                     if (spec != null) prefs.setSelection(spec);
                     proxy.beginPage();

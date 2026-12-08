@@ -13,6 +13,10 @@
     <string name="act_save">حفظ</string>
     <string name="act_forget">نسيان</string>
     <string name="auto_login">دخول تلقائي</string>
+    <string name="act_page_files">شارك ملفات الصفحة</string>
+    <string name="share_page_files">ملفات صفحة المودم</string>
+    <string name="page_files_working">بجمع ملفات الصفحة…</string>
+    <string name="page_files_empty">مفيش ملفات محفوظة لسه. افتح صفحة المودم مرة وبعدين جرّب تاني.</string>
     <string name="act_diagnostics">تشخيص</string>
     <string name="act_reconnect">إعادة الاتصال</string>
     <string name="act_plain">اتصال غير مشفر</string>
