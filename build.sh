@@ -23,7 +23,7 @@ JAVA
 
 $BT/aapt2 compile --dir res -o build/res
 $BT/aapt2 link -I $AJ --manifest AndroidManifest.xml --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 28 --version-name 3.7 --java build/gen -o build/unsigned.apk build/res/*.flat
+  --version-code 29 --version-name 3.8 --java build/gen -o build/unsigned.apk build/res/*.flat
 # The page pack: the modem's own static files, exported from the app and shipped inside the APK.
 # No file means no pack, and the app starts with an empty cache exactly as before.
 PACK=${PACK:-pagepack.mpk}

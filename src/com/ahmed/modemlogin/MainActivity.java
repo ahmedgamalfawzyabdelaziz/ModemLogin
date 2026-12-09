@@ -1541,7 +1541,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 AppLog.i("login", "auto login attempt " + autoTries + " of " + AUTO_LOGIN_MAX + " on " + shownPath);
             }
         }
-        String script = "(function(u,p,auto){"
+        final String script = "(function(u,p,auto){"
                 + "function q(s){try{return document.querySelector(s);}catch(e){return null;}}"
                 + "function setv(e,v){if(!e)return;var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');"
                 + "if(d&&d.set)d.set.call(e,v);else e.value=v;"
@@ -1635,7 +1635,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         final boolean cappedNow = autoCapped;
         final int tries = autoTries;
         final boolean clickedFirst = clickMode && autoTries == 1 && policy.skippingRun();
-        web.evaluateJavascript(script, new ValueCallback<String>() {
+        ValueCallback<String> after = new ValueCallback<String>() {
             public void onReceiveValue(String v) {
                 String shown = v == null ? "?" : v.replace("\"", "");
                 boolean form = !shown.contains("nofield");
@@ -1670,7 +1670,25 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                     public void run() { checkSkipOutcome(); }
                 }, SKIP_CHECK_MS);
             }
-        });
+        };
+        // The click starts the page's own token fetch, and a token read with no session cookie is the
+        // one this firmware refuses. On the click path, get the session in hand first: one request,
+        // and the page's own first submit is then the one that goes through.
+        final boolean prime = clickMode && proxy != null && !proxy.hasSessionCookie();
+        if (prime) {
+            new Thread(new Runnable() {
+                public void run() {
+                    boolean got = proxy.primeSession();
+                    AppLog.i("login", "priming before the click: "
+                            + (got ? "a session is in hand, the page's own submit goes first" : "no session yet"));
+                    web.post(new Runnable() {
+                        public void run() { web.evaluateJavascript(script, after); }
+                    });
+                }
+            }).start();
+        } else {
+            web.evaluateJavascript(script, after);
+        }
         if (wasAuto) {
             // The page reports where its own login flow stopped. Without this a token fetch that never
             // becomes a POST leaves no trace at all, which is exactly what happened on 3.2.1.

@@ -13,6 +13,15 @@ public class LegacyServer {
   /** His firmware: the page behind the login carries a password field, and the session is keyed on a
    *  cookie, so a request with the cookie gets the dashboard and one without gets the login page. */
   static boolean HOSTILE = Boolean.getBoolean("hostile.dashboard");
+  /** His firmware as the 3.7 log reads it: a token read with no session cookie is refused on POST,
+   *  however right the credentials are, and the modem hands its session out on a request that is not
+   *  a plain page read. PrimeTest runs the mock with -Dtoken.session=true. */
+  static boolean TOKSESSION = Boolean.getBoolean("token.session");
+  /** The other reading of the same log: the modem hands its session out only on a POST, never on the
+   *  token read. PrimeTest runs both, so the priming has to work whichever one his firmware is. */
+  static boolean SESSONLYPOST = Boolean.getBoolean("token.session.post");
+  static volatile boolean lastTokenSessionless;
+  static volatile int sessCounter;
   static volatile String lastRootCookie = "";
   static volatile int rootCount;
   static java.util.List<String> HEADERS = new java.util.ArrayList<String>();
@@ -108,6 +117,7 @@ public class LegacyServer {
         if(u==null||u.length()==0) why="no user name";
         else if(p==null||p.length()==0) why="no password";
         else if(decoy!=null&&decoy.length()>0) why="decoy password filled";
+        else if(TOKSESSION && lastTokenSessionless) why="token read with no session";
         else if(t==null||!t.equals(TOKEN)) why="no token";
         else if(!ses) why="no session cookie";
         if(why==null){ body=((SESS||HOSTILE) ? dashboardPage() : "<html><body>WELCOME DASHBOARD</body></html>").getBytes();
@@ -116,14 +126,27 @@ public class LegacyServer {
              +((SESS||HOSTILE)?"Set-Cookie: SESSION=on; Path=/\r\n":"")+"\r\n";
           System.out.println("server accepted POST / login: userlen="+u.length()+" passlen="+p.length()+" tokenlen="+t.length()+" cookie=true"); }
         else { body=loginPage().getBytes();
-          hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n";
+          // A refusal is where his modem hands the session out: the next token read carries it, which
+          // is exactly the sequence the 3.7 log shows.
+          hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n"
+             +(TOKSESSION?"Set-Cookie: SESSID=s"+(++sessCounter)+"; Path=/\r\n":"")+"\r\n";
           System.out.println("server refused POST / login: reason="+why+" userlen="+(u==null?0:u.length())
               +" passlen="+(p==null?0:p.length())+" decoylen="+(decoy==null?0:decoy.length())
               +" token="+(t!=null)+" cookie="+ses+" (answered the login page)"); } }
     else if(path.indexOf("logintoken_lua.lua")>=0) { long dl=Long.getLong("token.delay.ms",0L);
         if(dl>0){ try{ Thread.sleep(dl); }catch(Exception ig){} System.out.println("server delayed the token by "+dl+" ms"); }
-        body=("<ajax_response_xml_root>"+TOKEN+"</ajax_response_xml_root>").getBytes();
-        hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: TOKSESS=tk1; Path=/\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+        boolean ses = cookie.indexOf("TOKSESS=")>=0 || cookie.indexOf("SESSID=")>=0;
+        if(TOKSESSION){
+          lastTokenSessionless = !ses;
+          if(ses){ body=("<ajax_response_xml_root>"+TOKEN+"</ajax_response_xml_root>").getBytes();
+            hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: TOKSESS=tk1; Path=/\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+          else { body="<ajax_response_xml_root>00000000</ajax_response_xml_root>".getBytes();
+            hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+              +(SESSONLYPOST?"":"Set-Cookie: SESSID=s"+(++sessCounter)+"; Path=/\r\n")
+              +"Content-Length: "+body.length+"\r\n\r\n"; }
+          System.out.println("server token: session="+ses+" sessionless="+lastTokenSessionless); }
+        else { body=("<ajax_response_xml_root>"+TOKEN+"</ajax_response_xml_root>").getBytes();
+          hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: TOKSESS=tk1; Path=/\r\nContent-Length: "+body.length+"\r\n\r\n"; } }
     else if(path.equals("/r1")) hd="HTTP/1.1 302 Found\r\nLocation: r2\r\nSet-Cookie: A=1; Path=/; Secure\r\nContent-Length: 0\r\n\r\n";
     else if(path.equals("/r2")) hd="HTTP/1.1 301 Moved\r\nLocation: "+me+"/final\r\nSet-Cookie: B=2; Path=/; Domain=127.0.0.1\r\nContent-Length: 0\r\n\r\n";
     else if(path.equals("/httpredir")) hd="HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:"+PORT+"/final\r\nContent-Length: 0\r\n\r\n";

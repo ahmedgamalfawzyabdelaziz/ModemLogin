@@ -303,6 +303,58 @@ public class LegacyTlsProxy {
         }
     }
 
+    /** True when this process already holds a cookie the modem set: the session it will answer to. */
+    public boolean hasSessionCookie() {
+        return !sessionCookies.isEmpty();
+    }
+
+    /** The names of the cookies in hand, never the values. */
+    public String sessionCookieNames() {
+        return keys(sessionCookies);
+    }
+
+    /**
+     * Gets the modem's session cookie in hand before the page's own login runs.
+     *
+     * His 3.7 log says why: every login POST whose token had been read with no session cookie came
+     * back as the login page, and every POST whose token had been read with one went through. The
+     * page's own script reads its token a second or two after the click, so the cheap fix is to have
+     * a session by then, and this costs one request when it is needed and nothing when it is not.
+     *
+     * A token read first, because it is the request that changes nothing; if the modem hands nothing
+     * out there, one POST with no credentials and no token, which is the shape this firmware may
+     * insist on. Never a credential in either: nothing here is a guess at the password.
+     */
+    public boolean primeSession() {
+        if (!sessionCookies.isEmpty()) return true;
+        long t0 = System.currentTimeMillis();
+        try {
+            readPage(LOGIN_TOKEN_PATH);
+        } catch (Exception ignored) {
+            // no token read: the bare POST below is the only other thing worth trying
+        }
+        if (!sessionCookies.isEmpty()) {
+            AppLog.i("login", "session primed by a token read (" + (System.currentTimeMillis() - t0)
+                    + "ms), in hand: " + keys(sessionCookies));
+            return true;
+        }
+        try {
+            List<String[]> h = new ArrayList<String[]>();
+            h.add(new String[] { "User-Agent", userAgent });
+            h.add(new String[] { "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" });
+            h.add(new String[] { "Accept-Language", "ar,en-US;q=0.8,en;q=0.7" });
+            h.add(new String[] { "Referer", "https://" + host + "/" });
+            h.add(new String[] { "Content-Type", "application/x-www-form-urlencoded" });
+            fetchFollowing("POST", "/", h, new byte[0], false, true);
+        } catch (Exception ignored) {
+            // a refused POST is the answer we came for, not an error worth reporting
+        }
+        boolean got = !sessionCookies.isEmpty();
+        AppLog.i("login", "session priming " + (got ? "got " + keys(sessionCookies) : "got no cookie")
+                + " after a token read and a bare POST (" + (System.currentTimeMillis() - t0) + "ms)");
+        return got;
+    }
+
     public int start() throws IOException {
         server = new ServerSocket(0, 50, InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }));
         running = true;
@@ -643,14 +695,24 @@ public class LegacyTlsProxy {
             if (!seen.add(key) || hop > MAX_HOPS) throw new ProxyException(ERR_LOOP, null);
             Resp r = once(tls, port, method, path, headers, body, jar, pooled);
             boolean redirect = r.status >= 300 && r.status < 400 && r.status != 304 && r.header("Location") != null;
+            StringBuilder setNames = new StringBuilder();
             for (String[] h : r.headers) {
                 if (h[0].equalsIgnoreCase("set-cookie")) {
                     cookiesOut.add(h[1]);
                     String nv = h[1].split(";", 2)[0];
                     int eq = nv.indexOf('=');
-                    if (eq > 0) jar.put(nv.substring(0, eq).trim(), nv.substring(eq + 1).trim());
+                    if (eq > 0) {
+                        String name = nv.substring(0, eq).trim();
+                        jar.put(name, nv.substring(eq + 1).trim());
+                        if (setNames.length() > 0) setNames.append(',');
+                        setNames.append(name);
+                    }
                 }
             }
+            // Names only, never values. This one line is how the next log says which request in the
+            // start hands the modem's session out, which is the question the 3.7 log could not answer.
+            if (setNames.length() > 0)
+                AppLog.i("jar", "modem set " + setNames + " on " + method + " " + path);
             if (!redirect) {
                 // A sessionless read learns nothing: its cookies are not the session's.
                 if (withSession) sessionCookies.putAll(jar);
