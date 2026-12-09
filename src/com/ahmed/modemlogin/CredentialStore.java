@@ -21,6 +21,8 @@ final class CredentialStore {
     private static final String ALIAS = "modem_login_key";
     private static final String FILE = "cred.bin";
     private final File file;
+    /** Why the last load() gave nothing, in words fit for the log. Never a value. */
+    private String lastFailure = "not read yet";
 
     CredentialStore(Context ctx) {
         file = new File(ctx.getFilesDir(), FILE);
@@ -63,10 +65,13 @@ final class CredentialStore {
         } finally { o.close(); }
     }
 
+    /** Why the last load() gave nothing: nothing saved, or the saved one could not be read. */
+    String lastFailure() { return lastFailure; }
+
     /** Returns {user, pass} or null if nothing is saved or it cannot be decrypted. */
     String[] load() {
         try {
-            if (!file.exists()) return null;
+            if (!file.exists()) { lastFailure = "no saved user name and password"; return null; }
             byte[] all = new byte[(int) file.length()];
             FileInputStream in = new FileInputStream(file);
             try {
@@ -80,10 +85,16 @@ final class CredentialStore {
             c.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, iv));
             byte[] plain = c.doFinal(all, 1 + ivLen, all.length - 1 - ivLen);
             int ul = ((plain[0] & 0xff) << 24) | ((plain[1] & 0xff) << 16) | ((plain[2] & 0xff) << 8) | (plain[3] & 0xff);
-            return new String[] {
+            String[] out = new String[] {
                 new String(plain, 4, ul, StandardCharsets.UTF_8),
                 new String(plain, 4 + ul, plain.length - 4 - ul, StandardCharsets.UTF_8) };
+            lastFailure = null;
+            return out;
         } catch (Exception e) {
+            // The keystore can refuse once on the first read after a start. Silence here is what made a
+            // whole start fill nothing and click nothing, so the reason is kept and named in the log.
+            lastFailure = "the saved user name and password could not be read ("
+                    + e.getClass().getSimpleName() + ")";
             return null;
         }
     }

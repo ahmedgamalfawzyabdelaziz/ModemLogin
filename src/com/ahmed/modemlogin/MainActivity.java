@@ -80,9 +80,12 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private EditText passField;
     private Switch autoSwitch;
     private static final int AUTO_LOGIN_MAX = 2;
-    /** How long a start that skipped the app's own login waits before it counts as not getting in. */
-    private static final int SKIP_CHECK_MS = 20000;
+    /** How long a start whose first click has not landed waits before it says so in the log. */
+    private static final int SKIP_CHECK_MS = 4500;
     private int autoTries;
+    /** One second chance for the credential read per page, so a keystore that was not ready cannot
+     *  leave a start with nothing filled in and nothing clicked. */
+    private boolean credRetried;
     private String autoTriedUrl;
     private boolean autoCapped;
     private LoginPolicy policy;
@@ -164,6 +167,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             @Override
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
                 pageShown = false;
+                credRetried = false;
             }
 
             @Override
@@ -1515,9 +1519,24 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
      */
     private void autofill() {
         final String[] c = store.load();
-        if (c == null) return;
+        if (c == null) {
+            // This used to return without a word, and his 20:35 start shows what that costs: the first page
+            // of a cold start came up, the credentials could not be read, so nothing was filled in and
+            // nothing was clicked, and the log said only that the page was shown. One line names it, and one
+            // retry 600 ms later gives the keystore its second chance on the same page.
+            AppLog.w("login", "nothing filled in: " + store.lastFailure());
+            if (!credRetried && web != null) {
+                credRetried = true;
+                autoTriedUrl = null; // the retry is this same start, not a second attempt at it
+                web.postDelayed(new Runnable() { public void run() { if (web != null) autofill(); } }, 600);
+            }
+            return;
+        }
         String url = web.getUrl();
-        if (url == null || !url.startsWith(LOCAL)) return;
+        if (url == null || !url.startsWith(LOCAL)) {
+            AppLog.i("login", "nothing filled in: the page is not the loopback page yet");
+            return;
+        }
         boolean auto = prefs.autoLogin();
         // Fixed once per start, so a refusal counted now cannot change this start's own path.
         policy.beginRun();
@@ -1587,20 +1606,33 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "if(!auto||!f){window.__ml_state=auto?'noform':'filled';return auto?'noform':'filled';}"
                 + "if(auto==='click'){var sel2=['input[type=submit]','button[type=submit]','#loginBtn',"
                 + "'input[name*=ogin i]','button[name*=ogin i]','input[type=button]','button','a[onclick]'];"
-                // His own tap lands first time, and it does it after the page's own token fetch. Attempt two
-                // therefore waits for that fetch and clicks the page's own control, and posts nothing itself.
-                // The click is what starts the page's own token fetch, so there is nothing to wait for:
-                // click as soon as the form is there, and click once more if the page is still sitting
-                // on the form four seconds later. After a real submit the page navigates and this
-                // timer dies with it, so the second click only ever happens when the first did nothing.
-                + "function clk(n){try{if(!document.body||!document.body.contains(pw))return;var el2=null;"
-                + "for(var k=0;k<sel2.length&&!el2;k++){try{var c2=document.querySelectorAll(sel2[k]);"
+                // The click has to land after the page is ready for it: on this firmware the control's own
+                // handler is what fetches the token and posts, and a click before that handler is bound does
+                // nothing at all. So poll for a handler on the form or the control, and for an inline onclick,
+                // and click as soon as one is there, with a two second cap so a page that binds some other way
+                // is never left unclicked. Then, if the page's own flow shows no sign of having started, click
+                // once more about a second and a half later. A started flow shows itself by filling the token
+                // field, so that case is left alone rather than posted twice.
+                + "function ctl(){var el2=null;for(var k=0;k<sel2.length&&!el2;k++){try{var c2=document.querySelectorAll(sel2[k]);"
                 + "for(var m=0;m<c2.length;m++){var q2=c2[m];var ty2=(q2.type||'').toLowerCase();"
-                + "if(ty2==='hidden'||q2.disabled)continue;el2=q2;break;}}catch(e){}}"
+                + "if(ty2==='hidden'||q2.disabled)continue;el2=q2;break;}}catch(e){}}return el2;}"
+                + "function bound(){try{var e2=ctl();var oc=e2&&(e2.onclick||(e2.getAttribute&&e2.getAttribute('onclick')));"
+                + "if(oc)return true;var jq=window.jQuery;if(!jq||!jq._data)return false;"
+                + "var a1=jq._data(f,'events'),a2=e2?jq._data(e2,'events'):null;"
+                + "return !!((a1&&a1.submit&&a1.submit.length)||(a2&&a2.click&&a2.click.length));}catch(e){return false;}}"
+                + "function clk(){try{if(!document.body||!document.body.contains(pw))return;var el2=ctl();"
                 + "if(el2){el2.click();window.__ml_state='clicked';}else{f.submit();window.__ml_state='clicked-submit';}}"
                 + "catch(e){window.__ml_state='click-failed';}}"
-                + "setTimeout(function(){clk(1);},300);"
-                + "setTimeout(function(){clk(2);},4000);"
+                + "var where0=location.href,waited=0,after=0,clicked1=false;"
+                + "function tick(){try{"
+                + "if(!document.body||!document.body.contains(pw))return;"
+                + "if(location.href!==where0)return;"
+                + "if(!clicked1){if(bound()||waited>=2000){clk();clicked1=true;setTimeout(tick,100);return;}"
+                + "waited+=100;setTimeout(tick,100);return;}"
+                + "if(after>=1600){var tv=tf();if(tv&&tv.value&&tv.value.length)return;clk();"
+                + "window.__ml_state='clicked-again';return;}"
+                + "after+=100;setTimeout(tick,100);}catch(e){window.__ml_state='click-failed';}}"
+                + "setTimeout(tick,100);"
                 + "return 'click mode, nothing posted by the app';}"
                 // One line, no credentials and no query: what the form is, and the field names it carries.
                 + "var info='method='+(f.method||'get')+' action='+(f.getAttribute('action')||'none')"
@@ -1671,7 +1703,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         web.evaluateJavascript("window.__ml_state||'gone'", new ValueCallback<String>() {
             public void onReceiveValue(String v) {
                 String st = v == null ? "?" : v.replace("\"", "");
-                if (st.startsWith("posted") || st.startsWith("clicked")) return; // it moved on by itself
+                // "clicked" and "posted" mean the page took it and moved on by itself, which needs no line.
+                // Anything else, including a second click because the first did nothing, is worth saying.
+                if (st.startsWith("posted") || st.equals("clicked") || st.equals("clicked-submit")) return;
                 AppLog.i("login", "auto login state after " + afterSeconds + "s: " + st);
             }
         });
