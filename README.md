@@ -109,8 +109,7 @@ every release, so the APK upgrades in place and the log names the build honestly
 The tests are plain `main()` classes against a local mock router, run on the JVM, with no JUnit.
 `test/LegacyServer.java` is the mock: it imitates this firmware, including the login rules that
 made the app what it is (a token that only the page's own control obtains, a session handed out by
-the login page, a refusal until that session is carried). `test/run-suite.sh` starts the mock and
-one suite against it. `test/js/run.sh` runs the injected page script under Node, where its click
+the login page, a refusal until that session is carried). `test/js/run.sh` runs the injected page script under Node, where its click
 timing and its never-post-by-itself rule can be checked without a phone.
 
 The suites cover the proxy, the raw TLS client, the serial connection, the disk cache, the page
