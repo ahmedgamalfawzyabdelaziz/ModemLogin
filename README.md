@@ -1,73 +1,91 @@
 # Modem Login (ZTE ZXHN H168N V3.1)
 
-An Android app that opens the modem's own admin page, `https://192.168.1.1`, inside the app and
-keeps it usable. The router is an old ZTE ZXHN H168N V3.1: it only speaks TLS 1.0 with RSA key
-exchange and no modern cipher suites, which Android 10+ (and Android 16 in particular) refuses to
-negotiate. A WebView on its own cannot load the page, so the app does the TLS itself.
+A personal Android app that opens the admin page of one specific router, the ZTE ZXHN H168N V3.1,
+inside the app itself. The router is at `192.168.1.1` and serves its page over HTTPS with TLS 1.0,
+which current Android versions refuse to negotiate, so no ordinary browser or WebView on the phone
+can open it at all. This app can, and it keeps the page usable: it fills the login form, signs in,
+and shows the router's own pages with nothing of its own on top.
 
-- One screen, Arabic, right to left, built for a 400-440 dp wide phone.
+It is built for one person and one router. It is not a general router client and it will not work
+with a different model.
+
+## Why it exists
+
+Three facts about this firmware explain the whole design.
+
+1. The router only speaks TLS 1.0 with RSA key exchange, and only three old cipher suites. Android
+   16 removed TLS 1.0 from its own TLS stack, so the platform cannot connect to it, ever.
+2. Every plain HTTP request to the router is redirected to HTTPS, so there is no easy way around the
+   TLS problem.
+3. Libraries that still support TLS 1.0, such as BouncyCastle, send a modern ClientHello, and this
+   firmware answers it with a fatal alert. The handshake only succeeds when the hello is a plain
+   TLS 1.0 hello with no extensions and a short cipher list.
+
+So the app speaks TLS itself. `RawTlsConnector` builds that hello byte by byte, finishes the
+handshake in its own code (RSA key exchange, AES-CBC with HMAC-SHA1), and talks HTTP/1.0 to the
+router over it. A small reverse proxy on `127.0.0.1` sits in front of that connection, and the
+WebView loads the proxy over plain HTTP, which the app allows for loopback addresses only.
+
+## How the login works
+
+The router's login page does not accept a form post from just anywhere. In testing, a POST built by
+the app was refused even with a correct user name, password, token and session cookie, while the
+page's own submit went through. So the app does what a person does: it fills the two fields and
+clicks the page's own login control, and the page's script fetches its token and posts the form
+itself. The app waits until the page's script is ready to receive that click, and if nothing
+happens it clicks once more.
+
+The user name and password are stored encrypted on the phone, in a file in the app's private
+storage, under a key that lives in the Android Keystore. They are never kept in preferences and
+never appear in the log.
+
+## What is in the app
+
+- One screen: the router's page, nothing else. The interface around it is Arabic and right to left.
+- All controls sit behind one small corner menu, which holds: the saved login, connection details,
+  a speed test, a network check, a read-only settings check, the cache controls, and the app's log.
+- A page pack is embedded in the APK: the login page's 40 static files (its CSS, scripts and
+  images, about 190 KB), so the login page draws immediately and can even render with the router
+  switched off.
+- A disk cache for static files, so repeat visits do not touch the router.
+- A speed test that runs only when tapped, a network check (router, DNS, internet), and a settings
+  check that reads the router's own pages and suggests improvements. The settings check never
+  changes anything on the router.
+- A redacted log the user can share, and a version line in it, `start version 4.0 (31)`, so the
+  build on the phone can always be identified.
 - One permission: `android.permission.INTERNET`. No storage, no location, no accounts.
-- No hardcoded credentials. A username and password typed on the modem's own login page can be
-  remembered, encrypted with AES/GCM under a key in the Android Keystore.
-- The app never writes to the modem. It reads pages and posts the login form the page itself posts.
 
-## How it works
-
-1. `LegacyTlsProxy` starts a reverse proxy on `127.0.0.1` (loopback only) and picks the port.
-2. The WebView loads `http://127.0.0.1:<port>/`. Cleartext HTTP is allowed for loopback only
-   (`network_security_config.xml`), everything else stays blocked.
-3. The proxy talks to the modem over a TLS stack of its own:
-   - `RawTlsConnector`: a hand-written TLS 1.0 client (RSA key exchange, AES-CBC + HMAC-SHA1).
-     This is the path that works on the modem, because nothing in the platform stack will.
-   - `BcTlsConnector`: BouncyCastle, tried first when it can.
-   - `PlatformTlsConnector`: the stock stack, kept for diagnostics only; it cannot work on this
-     firmware on modern Android.
-   `TlsProbe` tries them in order and remembers which one the modem accepted.
-4. The modem answers HTTP/1.0, closes after every response and holds one conversation at a time.
-   So the proxy uses a single serial upstream connection, no warm-up, and a disk cache
-   (`DiskCache`) that serves repeat pages without touching the modem.
-5. HTML responses are rewritten: absolute URLs are pointed back at the proxy, and a small viewport
-   meta plus `max-width` rules are injected so the modem's fixed 980 px layout fits the phone
-   width instead of shrinking to 4 dp text. The page keeps the modem's own colours; nothing is
-   recoloured.
-6. `SettingsAudit` walks the modem's own pages once per session to collect the live values, and
-   `StatusStrip` shows connection state. `AppLog` keeps a redacted log that the user can share.
-
-## Layout
+## How it fits together
 
 ```
-AndroidManifest.xml     one activity + a FileProvider for the log; INTERNET only
-src/com/ahmed/modemlogin/
-  MainActivity.java     the single activity: WebView, splash, settings sheet, RTL chrome
-  LegacyTlsProxy.java   loopback reverse proxy, serial upstream, rewrite + fit injection
-  RawTlsConnector.java  hand-written TLS 1.0 client (the one that works on the modem)
-  BcTlsConnector.java   BouncyCastle path
-  PlatformTlsConnector.java, TlsProbe.java, TlsSession.java, TlsConnector.java
-  DiskCache.java        page cache on disk
-  SettingsAudit.java    reads the modem's status pages
-  CredentialStore.java  AES/GCM over the Android Keystore
-  AppLog.java           redacted log + share
-  Prefs.java, Bidi.java, GearView.java, StatusStrip.java, LogFileProvider.java
-res/                    layouts, strings (Arabic), icons, network security config
-build.sh                the whole build: aapt2, javac, d8, zipalign, apksigner
-api_check.py            verifies every platform API the dex uses exists at minSdk
-test/                   JVM harness: mock modem + the suites listed below
+MainActivity            the single activity: WebView, connecting screen, the menu, the log view
+LegacyTlsProxy          loopback reverse proxy: rewrites URLs, injects a viewport fix, caches
+  RawTlsConnector       hand-written TLS 1.0 client, the one that works on this router
+  BcTlsConnector        BouncyCastle path, tried first when it can work
+  PlatformTlsConnector  the stock stack, kept for diagnostics only, cannot work on Android 16
+DiskCache               static files on disk, served without touching the router
+PagePack                the 40 static files inside the APK
+CredentialStore         user name and password, AES/GCM under an Android Keystore key
+SettingsAudit           reads the router's status pages, suggests, never writes
+AppLog                  redacted log, shareable from the menu
 ```
 
-There is no Gradle project on purpose. The build is a shell script and five SDK tools, which keeps
-the APK small and the build reproducible without AndroidX or Kotlin.
+The router answers HTTP/1.0, closes the connection after every response and holds one conversation
+at a time, so the proxy keeps a single serial upstream connection and no warm-up.
 
-## Build
+## How to build it
 
 Requirements:
 
 - JDK 17
-- Android SDK: build-tools 34.0.0 and platform 34 (`$SDK`, default `$HOME/sdk/android`)
-- BouncyCastle `bcprov-jdk18on`, `bctls-jdk18on`, `bcutil-jdk18on` 1.78.1 in `$LIB`
+- Android SDK with build-tools 34.0.0 and platform 34 (`$SDK`, default `$HOME/sdk/android`)
+- BouncyCastle 1.78.1: `bcprov-jdk18on`, `bctls-jdk18on`, `bcutil-jdk18on`, in `$LIB`
   (default `$HOME/sdk/lib`). They are dexed into the app.
-- python3 (for `api_check.py`)
+- python3, for `api_check.py`
 
-Signing credentials come from the environment, never from the tree:
+There is no Gradle project. `build.sh` runs the five SDK tools directly: `aapt2`, `javac`, `d8`,
+`zipalign` and `apksigner`. That keeps the APK small and the build reproducible without AndroidX
+or Kotlin.
 
 ```
 export MODEM_STOREPASS='...'      # keystore password
@@ -75,37 +93,88 @@ export MODEM_KEYPASS="$MODEM_STOREPASS"
 ./build.sh                        # writes ModemLogin.apk
 ```
 
-`build.sh` creates `keystore.jks` on first run if it is missing, then signs with it. Keep the same
-keystore between releases or Android will refuse the update. The keystore and `signing.env` are
-git-ignored and are not part of this repository.
+`build.sh` creates `keystore.jks` on first run if it is missing and signs with it. Keep the same
+keystore between releases, or Android will refuse to update the app in place. The keystore,
+`signing.env` and any password are git-ignored and are not part of this repository, and they never
+will be.
+
+The version line lives in `build.sh` (`--version-code` and `--version-name`). Bump the code for
+every release, so the APK upgrades in place and the log names the build honestly.
+
+`api_check.py` verifies that every platform API the dex reaches exists at the app's minimum SDK
+(24), which is what catches accidental use of a newer API.
 
 ## Tests
 
-The suites are plain `main()` classes against a local mock modem; there is no JUnit.
+The tests are plain `main()` classes against a local mock router, run on the JVM, with no JUnit.
+`test/LegacyServer.java` is the mock: it imitates this firmware, including the login rules that
+made the app what it is (a token that only the page's own control obtains, a session handed out by
+the login page, a refusal until that session is carried). `test/run-suite.sh` starts the mock and
+one suite against it. `test/js/run.sh` runs the injected page script under Node, where its click
+timing and its never-post-by-itself rule can be checked without a phone.
 
-```
-cd test
-export JAVA_HOME=...; LIB=$HOME/sdk/lib
-CP="$LIB/bcprov.jar:$LIB/bctls.jar:$LIB/bcutil.jar"
-./make-cert.sh                                     # throwaway cert for the mock, if srv.p12 is missing
-mkdir -p out && javac -encoding UTF-8 -cp "$CP" -d out \
-  ../src/com/ahmed/modemlogin/*.java ../build/gen/BcVersion.java *.java
-java -Djava.security.properties=sec.props -cp "out:$CP" LegacyServer 8443 TLSv1 TLS_RSA_WITH_AES_256_CBC_SHA &
-java -cp "out:$CP" com.ahmed.modemlogin.SerialTest 8443        # serial connection, no warm-up
-java -cp "out:$CP" com.ahmed.modemlogin.SerialAuditTest 8443   # audit on the serial connection
-java -cp "out:$CP" ProxyTest 8443 app                          # proxy behaviour end to end
-java -cp "out:$CP" com.ahmed.modemlogin.LogTest                # log redaction
-java -cp "out:$CP" com.ahmed.modemlogin.AuditReasonTest        # status classification
-java -cp "out:$CP" com.ahmed.modemlogin.ResumeProbe 127.0.0.1 8443   # session resumption probe
-```
+The suites cover the proxy, the raw TLS client, the serial connection, the disk cache, the page
+pack, the cold login path, the skip logic, the settings audit and the log redaction.
 
-`test/ResumeServer.java` is a small TLS server that does keep sessions; point `ResumeProbe` at it
-to see the other outcome. `sec.props` re-enables the legacy algorithms the JDK disables, for the
-mock only.
+## Privacy
 
-## Not in this repository
+No analytics, no crash reporting, no accounts, no servers of any kind. The only network traffic is
+the app's requests to the router on the local network, through the loopback proxy. The saved login
+is encrypted on the phone and stays there. The log is redacted before it is written: no passwords,
+no cookie values.
 
-- build outputs (`build/`, `*.apk`)
-- the signing keystore (`keystore.jks`), `signing.env`, and any password
-- the mock server's self-signed key material (`test/srv.p12`, regenerate with `test/make-cert.sh`)
-- git history of the original working copy
+## Known behaviour
+
+- The first launch after an install or an update can be slow, sometimes twenty seconds or more.
+  Two things cause it: the cache starts empty, so the router's page is fetched over its slow TLS,
+  and on that one start the saved login can read back empty for the first few seconds. Every later
+  launch is about six seconds from tap to the router's dashboard. If a first launch feels stuck,
+  closing and reopening the app is enough.
+- The router's TLS and its self-signed certificate are accepted without the checks a browser would
+  make. That is a deliberate workaround for one device on a home network. Nothing here should be
+  copied as a security model.
+- The app reads the router and posts the router's own login form. It does not change router
+  settings, and the settings check only suggests.
+
+## Version history
+
+| Version | What changed |
+| --- | --- |
+| 1.0 | First complete app: one screen, the router's page in a WebView, a connecting screen and a diagnostics screen. Only the platform TLS stack, which cannot connect on Android 16. |
+| 1.1 | His own modem photo on the connecting screen; BouncyCastle bundled for a second TLS path. |
+| 1.2 | Child-first class loader, so BouncyCastle loads on Android 16; per-protocol probe. |
+| 1.3 | Per-suite probe. The router accepts TLS 1.0 with a hand-built hello of 32 suites and no extensions. |
+| 1.4 | Short cipher lists through BouncyCastle, still refused by the router. |
+| 1.5 | Hand-written TLS 1.0 client. The router's page opens on a phone for the first time. |
+| 2.0 | Redesign: launcher icon from the modem photo, label "Zte login", one menu with the speed test, network check and a read-only settings check. |
+| 2.1 | Speed: upstream connection reuse and a pool, a static file cache, performance numbers in diagnostics. |
+| 2.2 | In-app redacted log, with a share action. |
+| 2.3 | Fixes from a device log: audit reasons, prefetch failure, the platform line in diagnostics. |
+| 2.4 | The extra features requested: night styling, a home-screen widget, the disk cache, and sharing the log. |
+| 2.5 | Widget fix and the platform line. |
+| 2.6 | The widget renders; night mode moved from injected CSS to the platform's own dark handling. |
+| 2.7 | App chrome dark, the router's page still light. |
+| 2.8 | Night mode rule fixes: images and box borders. |
+| 2.9 | More night mode fixes from screenshots. |
+| 3.0 | Night mode finished, images included. |
+| 3.1 | Night mode removed entirely, by request. Source published to GitHub. |
+| 3.2 | Page pack: the login page's 40 static files inside the APK, plus an export action for them. |
+| 3.2.1 | The app clicks the page's own login control; its own token and POST path kept as a fallback. |
+| 3.2.2 | No POST without a token: wait up to eight seconds for the token and say why if it never comes. |
+| 3.2.3 | Token and click corrections from a device log. |
+| 3.2.4 | Automatic login lands: the token POST first, then the page's own control. |
+| 3.3 | Page pack seeding, an honest version line, and a "the login landed" log line. Cold open from about 35 s to about 2 s. |
+| 3.4 | The pack seeds on a fresh install, and a dead dashboard entry is dropped so the app never opens on a stale page. |
+| 3.5 | Click timing: the click is what starts the page's own token fetch, so it no longer waits for it. |
+| 3.6 | The app learns that the click alone works on this firmware and skips its own POST, with a fallback. |
+| 3.7 | Only the login page is cached, never a page from behind the login; one serial upstream connection. |
+| 3.8 | Session priming before the click. |
+| 3.9 | Priming deleted, the click is the first attempt on every start, and the login page keeps its own cookies so the click's first submit carries the session. |
+| 4.0 | The saved login read says why it came back empty and asks again; the click waits for the page's script to be ready; one more click if nothing happens; the silent post-click check cut from 20 s to 4.5 s. |
+
+## What is not in this repository
+
+- Build outputs (`build/`, `*.apk`).
+- The signing keystore, `signing.env`, and any password.
+- The mock server's self-signed key material (`test/srv.p12`, regenerate with `test/make-cert.sh`).
+- The page pack export as supplied; the copy inside the APK is built from it.
