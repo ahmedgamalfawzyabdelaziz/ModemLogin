@@ -255,8 +255,14 @@ public class LegacyTlsProxy {
         final String body;
         final String why;
         final boolean ok;
+        /** The cookies this response set, name to value. The login page is what hands the session out. */
+        final Map<String, String> cookies;
         Page(int status, String body, String why, boolean ok) {
+            this(status, body, why, ok, null);
+        }
+        Page(int status, String body, String why, boolean ok, Map<String, String> cookies) {
             this.status = status; this.body = body; this.why = why; this.ok = ok;
+            this.cookies = cookies;
         }
         boolean ok() { return ok; }
     }
@@ -291,68 +297,23 @@ public class LegacyTlsProxy {
             // the modem may already have dropped, and it must not take one from the page either.
             Resp r = fetchFollowing("GET", path, h, new byte[0], false, withSession);
             String body = r.body.length > 0 ? new String(r.body, StandardCharsets.ISO_8859_1) : null;
-            if (r.status != 200) return new Page(r.status, body, "HTTP " + r.status, false);
-            if (body == null) return new Page(r.status, null, "empty body", false);
+            Map<String, String> set = new LinkedHashMap<String, String>();
+            for (String[] hh : r.headers) {
+                if (!hh[0].equalsIgnoreCase("set-cookie")) continue;
+                String nv = hh[1].split(";", 2)[0];
+                int eq = nv.indexOf('=');
+                if (eq > 0) set.put(nv.substring(0, eq).trim(), nv.substring(eq + 1).trim());
+            }
+            if (r.status != 200) return new Page(r.status, body, "HTTP " + r.status, false, set);
+            if (body == null) return new Page(r.status, null, "empty body", false, set);
             String ct = r.header("Content-Type");
             if (ct != null && ct.toLowerCase(Locale.ROOT).indexOf("html") < 0)
-                return new Page(r.status, body, "not html (" + ct + ")", false);
-            return new Page(r.status, body, null, true);
+                return new Page(r.status, body, "not html (" + ct + ")", false, set);
+            return new Page(r.status, body, null, true, set);
         } catch (Exception e) {
             String m = e.getMessage();
             return new Page(0, null, e.getClass().getSimpleName() + (m == null ? "" : ": " + m), false);
         }
-    }
-
-    /** True when this process already holds a cookie the modem set: the session it will answer to. */
-    public boolean hasSessionCookie() {
-        return !sessionCookies.isEmpty();
-    }
-
-    /** The names of the cookies in hand, never the values. */
-    public String sessionCookieNames() {
-        return keys(sessionCookies);
-    }
-
-    /**
-     * Gets the modem's session cookie in hand before the page's own login runs.
-     *
-     * His 3.7 log says why: every login POST whose token had been read with no session cookie came
-     * back as the login page, and every POST whose token had been read with one went through. The
-     * page's own script reads its token a second or two after the click, so the cheap fix is to have
-     * a session by then, and this costs one request when it is needed and nothing when it is not.
-     *
-     * A token read first, because it is the request that changes nothing; if the modem hands nothing
-     * out there, one POST with no credentials and no token, which is the shape this firmware may
-     * insist on. Never a credential in either: nothing here is a guess at the password.
-     */
-    public boolean primeSession() {
-        if (!sessionCookies.isEmpty()) return true;
-        long t0 = System.currentTimeMillis();
-        try {
-            readPage(LOGIN_TOKEN_PATH);
-        } catch (Exception ignored) {
-            // no token read: the bare POST below is the only other thing worth trying
-        }
-        if (!sessionCookies.isEmpty()) {
-            AppLog.i("login", "session primed by a token read (" + (System.currentTimeMillis() - t0)
-                    + "ms), in hand: " + keys(sessionCookies));
-            return true;
-        }
-        try {
-            List<String[]> h = new ArrayList<String[]>();
-            h.add(new String[] { "User-Agent", userAgent });
-            h.add(new String[] { "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" });
-            h.add(new String[] { "Accept-Language", "ar,en-US;q=0.8,en;q=0.7" });
-            h.add(new String[] { "Referer", "https://" + host + "/" });
-            h.add(new String[] { "Content-Type", "application/x-www-form-urlencoded" });
-            fetchFollowing("POST", "/", h, new byte[0], false, true);
-        } catch (Exception ignored) {
-            // a refused POST is the answer we came for, not an error worth reporting
-        }
-        boolean got = !sessionCookies.isEmpty();
-        AppLog.i("login", "session priming " + (got ? "got " + keys(sessionCookies) : "got no cookie")
-                + " after a token read and a bare POST (" + (System.currentTimeMillis() - t0) + "ms)");
-        return got;
     }
 
     public int start() throws IOException {
@@ -1298,10 +1259,15 @@ public class LegacyTlsProxy {
      */
     private void refreshPageNow(String path) {
         try {
-            // Without the session cookies on purpose. With them the modem answers with the page behind
-            // the login, and this firmware's page behind the login carries a password field, so every
-            // check downstream would take it for the login page and keep it. A sessionless read can
-            // only ever be the login page: that is what a browser that has never logged in gets.
+            // The REQUEST carries no cookies on purpose: with them the modem answers with the page
+            // behind the login, and this firmware's page behind the login carries a password field, so
+            // every check downstream would take it for the login page and keep it. A sessionless read
+            // can only ever be the login page: that is what a browser that has never logged in gets.
+            //
+            // The RESPONSE's cookies are the opposite and are kept. His 3.9 log shows the login page
+            // handing out _TESTCOOKIESUPPORT and SID, and the page's own submit is refused until the
+            // request carries them. Keeping them here is what makes the click's first submit the one
+            // that goes through, and it costs nothing: this read was already happening.
             Page p = readPage(path, false);
             if (!p.ok()) {
                 AppLog.w("cache", "page refresh failed " + path + ": " + p.why);
@@ -1312,6 +1278,11 @@ public class LegacyTlsProxy {
                 forgetPage(path);
                 AppLog.i("cache", "page refreshed " + path + " " + b.length + "B, not the login page: dropped");
                 return;
+            }
+            if (p.cookies != null && !p.cookies.isEmpty()) {
+                sessionCookies.putAll(p.cookies);
+                AppLog.i("jar", "the login page handed this session " + keys(p.cookies)
+                        + ": the click's first submit carries it");
             }
             DiskCache d = disk;
             if (d != null) {

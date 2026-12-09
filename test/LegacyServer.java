@@ -13,12 +13,13 @@ public class LegacyServer {
   /** His firmware: the page behind the login carries a password field, and the session is keyed on a
    *  cookie, so a request with the cookie gets the dashboard and one without gets the login page. */
   static boolean HOSTILE = Boolean.getBoolean("hostile.dashboard");
-  /** His firmware as the 3.7 log reads it: a token read with no session cookie is refused on POST,
-   *  however right the credentials are, and the modem hands its session out on a request that is not
-   *  a plain page read. PrimeTest runs the mock with -Dtoken.session=true. */
+  /** His firmware as the 3.8 and 3.9 logs read it: the login page hands out _TESTCOOKIESUPPORT and
+   *  SID, and a login POST whose token was read with no session cookie is refused however right the
+   *  credentials are. ClickFirstTest runs the mock with -Dtoken.session=true. */
   static boolean TOKSESSION = Boolean.getBoolean("token.session");
-  /** The other reading of the same log: the modem hands its session out only on a POST, never on the
-   *  token read. PrimeTest runs both, so the priming has to work whichever one his firmware is. */
+  /** The hard case, and the one a fresh install or a page from the pack without a session hits: the
+   *  login page hands out nothing and only a POST does. ClickFirstTest runs it too, because a click
+   *  refused once and then landing is the shape that has to keep working. */
   static boolean SESSONLYPOST = Boolean.getBoolean("token.session.post");
   static volatile boolean lastTokenSessionless;
   static volatile int sessCounter;
@@ -56,6 +57,12 @@ public class LegacyServer {
             .append("<input type=\"hidden\" name=\"Frm_Logintoken\" id=\"Frm_Logintoken\" value=\"\">")
             .append("<script src=\"/function_module/login_module/login_page/logintoken_lua.lua\"></script></body></html>");
         return b.toString();
+    }
+
+    /** True when the request carries a session cookie of this mock's: SID (the login page) or
+     *  SESSID (what a refusal hands out), the same pair his firmware uses. */
+    static boolean hasSession(String cookie) {
+        return cookie.indexOf("SID=") >= 0 || cookie.indexOf("TOKSESS=") >= 0;
     }
 
     /** One field of a form body, or null. */
@@ -110,7 +117,7 @@ public class LegacyServer {
         // What this firmware demands of a login, and why it refuses: the same rules his page implies.
         String u=field(reqBody,"Frm_Username"), p=field(reqBody,"Frm_Password");
         String t=field(reqBody,"Frm_Logintoken"), decoy=field(reqBody,"FakePasPassword");
-        boolean ses=cookie.indexOf("TOKSESS=")>=0;
+        boolean ses=hasSession(cookie);
         if(Boolean.getBoolean("refuse.first.post") && !FIRST_REFUSED){ FIRST_REFUSED=true; t=null;
           System.out.println("server refusing the first POST on purpose"); }
         String why=null;
@@ -135,7 +142,7 @@ public class LegacyServer {
               +" token="+(t!=null)+" cookie="+ses+" (answered the login page)"); } }
     else if(path.indexOf("logintoken_lua.lua")>=0) { long dl=Long.getLong("token.delay.ms",0L);
         if(dl>0){ try{ Thread.sleep(dl); }catch(Exception ig){} System.out.println("server delayed the token by "+dl+" ms"); }
-        boolean ses = cookie.indexOf("TOKSESS=")>=0 || cookie.indexOf("SESSID=")>=0;
+        boolean ses = hasSession(cookie);
         if(TOKSESSION){
           lastTokenSessionless = !ses;
           if(ses){ body=("<ajax_response_xml_root>"+TOKEN+"</ajax_response_xml_root>").getBytes();
@@ -164,7 +171,12 @@ public class LegacyServer {
     else if(path.equals("/")) { lastRootCookie=cookie; rootCount++;
         boolean live = HOSTILE ? cookie.indexOf("SESSION=on")>=0 : (SESS && LOGGED);
         body=(live ? dashboardPage() : loginPage()).getBytes();
-        hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+        // His firmware's login page is what hands the session out: "modem set _TESTCOOKIESUPPORT,SID
+        // on GET /" in his 3.8 log, before any POST. Under -Dtoken.session the mock does the same.
+        String setc = (!live && TOKSESSION && !SESSONLYPOST)
+            ? "Set-Cookie: _TESTCOOKIESUPPORT=1; Path=/\r\nSet-Cookie: SID=s"+(++sessCounter)+"; Path=/\r\n" : "";
+        hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n"
+           +setc+"\r\n"; }
     else if(path.equals("/last-cookie")) { body=(rootCount+" "+(lastRootCookie.isEmpty()?"-":lastRootCookie)).getBytes();
         hd="HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".css")) { body=("body{color:#111;font:12px sans-serif}"+(V2?"/*v2*/":"")).getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: "+body.length+"\r\n\r\n"; }

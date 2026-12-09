@@ -1529,16 +1529,13 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 auto = false;
                 autoCapped = true; // reported below, where the page itself says whether the form is gone
             } else {
-                clickMode = policy.clickMode(autoTries, AUTO_LOGIN_MAX);
-                if (autoTries == 1) {
-                    if (clickMode) {
-                        AppLog.i("login", "this start skips the app's own login: the modem refused it "
-                                + policy.refusals() + " times in a row, so it goes straight to the click");
-                    } else {
-                        policy.posted();
-                    }
-                }
-                AppLog.i("login", "auto login attempt " + autoTries + " of " + AUTO_LOGIN_MAX + " on " + shownPath);
+                // The click is the login path on every start. His 3.8 log settles it: the app's own POST
+                // comes back as the login page even with a fresh token and the session cookie in hand
+                // (19:33:51 and 19:34:20), while the page's own submit goes through. There is nothing
+                // worth trying first, and nothing left to skip.
+                clickMode = true;
+                AppLog.i("login", "auto login attempt " + autoTries + " of " + AUTO_LOGIN_MAX + " on "
+                        + shownPath + ": the click, nothing posted by the app");
             }
         }
         final String script = "(function(u,p,auto){"
@@ -1634,7 +1631,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         final boolean wasAuto = auto;
         final boolean cappedNow = autoCapped;
         final int tries = autoTries;
-        final boolean clickedFirst = clickMode && autoTries == 1 && policy.skippingRun();
+        final boolean clickedFirst = clickMode && autoTries == 1;
         ValueCallback<String> after = new ValueCallback<String>() {
             public void onReceiveValue(String v) {
                 String shown = v == null ? "?" : v.replace("\"", "");
@@ -1648,22 +1645,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                         // The modem answered this session with a page that has no form: the login landed.
                         AppLog.i("login", "the login form is gone after " + tries + " attempt(s): the login landed");
                         policy.landed();
-                        int was = policy.accepted();
-                        if (was > 0) {
-                            prefs.setPostRefusals(0);
-                            AppLog.i("login", "the app's own login went through, so the streak is over: " + was + " back to 0");
-                        }
                     }
                 } else if (cappedNow) {
                     AppLog.i("login", "auto login stopped after " + AUTO_LOGIN_MAX + " attempts on " + shownPath
                             + "; the form is still there, leaving it to him");
-                } else if (form && tries >= 2 && policy.postedThisRun()) {
-                    // The app's own login posted and the modem handed the form back: that is a refusal.
-                    int n = policy.refused();
-                    prefs.setPostRefusals(n);
-                    if (n == LoginPolicy.SKIP_AT)
-                        AppLog.i("login", "the modem has refused the app's own login " + n
-                                + " times in a row: from the next start it goes straight to the click");
                 }
                 AppLog.i("login", "login form: " + shown);
                 if (clickedFirst && form) web.postDelayed(new Runnable() {
@@ -1671,24 +1656,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 }, SKIP_CHECK_MS);
             }
         };
-        // The click starts the page's own token fetch, and a token read with no session cookie is the
-        // one this firmware refuses. On the click path, get the session in hand first: one request,
-        // and the page's own first submit is then the one that goes through.
-        final boolean prime = clickMode && proxy != null && !proxy.hasSessionCookie();
-        if (prime) {
-            new Thread(new Runnable() {
-                public void run() {
-                    boolean got = proxy.primeSession();
-                    AppLog.i("login", "priming before the click: "
-                            + (got ? "a session is in hand, the page's own submit goes first" : "no session yet"));
-                    web.post(new Runnable() {
-                        public void run() { web.evaluateJavascript(script, after); }
-                    });
-                }
-            }).start();
-        } else {
-            web.evaluateJavascript(script, after);
-        }
+        web.evaluateJavascript(script, after);
         if (wasAuto) {
             // The page reports where its own login flow stopped. Without this a token fetch that never
             // becomes a POST leaves no trace at all, which is exactly what happened on 3.2.1.
@@ -1716,14 +1684,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
      */
     private void checkSkipOutcome() {
         LoginPolicy pol = policy;
-        if (pol == null || !pol.skippingRun()) return;
-        if (pol.landedThisRun()) return; // the modem served this session a page with no login form
+        if (pol == null || pol.landedThisRun()) return; // the modem served this session a page with no login form
         LegacyTlsProxy p = proxy;
-        if (p != null && p.loggedIn()) return; // the app's own login landed
-        if (pol.skipFailed()) {
-            prefs.setPostRefusals(0);
-            AppLog.i("login", "the click did not get in this time: the app's own login is back for the next start");
-        }
+        if (p != null && p.loggedIn()) return;
+        AppLog.w("login", "the first click did not get in on this start: the page is still the login form");
     }
 
     // ------------------------------------------------------------------ diagnostics
@@ -1782,7 +1746,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
     @Override
     protected void onDestroy() {
-        checkSkipOutcome(); // a start that skipped the app's own login and never got in hands it back
+        checkSkipOutcome(); // the first click of a start that never got in says so in the log
         if (proxy != null) proxy.stop();
         if (web != null) web.destroy();
         super.onDestroy();
