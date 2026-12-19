@@ -177,6 +177,11 @@ public class LegacyServer {
             ? "Set-Cookie: _TESTCOOKIESUPPORT=1; Path=/\r\nSet-Cookie: SID=s"+(++sessCounter)+"; Path=/\r\n" : "";
         hd="HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+body.length+"\r\n"
            +setc+"\r\n"; }
+    // The modem's own log download: the bytes as an attachment, which a WebView drops silently.
+    else if(path.equals("/log_download.lua")) { body=("LOG LINE 1 Informational\nLOG LINE 2 Informational\n").getBytes();
+        hd="HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"system_log.txt\"\r\nContent-Length: "+body.length+"\r\n\r\n"; }
+    // The same thing with no disposition, only an opaque type.
+    else if(path.equals("/backup.bin")) { body=new byte[]{1,2,3,4,5}; hd="HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.equals("/last-cookie")) { body=(rootCount+" "+(lastRootCookie.isEmpty()?"-":lastRootCookie)).getBytes();
         hd="HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "+body.length+"\r\n\r\n"; }
     else if(path.endsWith(".css")) { body=("body{color:#111;font:12px sans-serif}"+(V2?"/*v2*/":"")).getBytes(); hd="HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: "+body.length+"\r\n\r\n"; }

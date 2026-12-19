@@ -107,4 +107,6 @@
     <string name="share_failed">مش عارف أشارك السجل</string>
     <string name="act_close">إغلاق</string>
     <string name="copied">تم النسخ</string>
+    <string name="download_saved">اتحفظ في التنزيلات: %1$s</string>
+    <string name="download_failed">مش قادر أحفظ الملف، جرّب تاني</string>
 </resources>

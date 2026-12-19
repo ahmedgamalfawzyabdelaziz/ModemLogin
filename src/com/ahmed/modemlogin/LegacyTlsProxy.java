@@ -12,6 +12,7 @@ import java.net.NoRouteToHostException;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.net.URLDecoder;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -51,6 +52,49 @@ public class LegacyTlsProxy {
 
     public interface Listener {
         void onProxyError(int kind);
+    }
+
+    /**
+     * A response the modem means as a file rather than a page: its log download, a backup, anything it
+     * marks as an attachment or sends as an opaque byte stream. A WebView with no download listener drops
+     * these silently, which is exactly what happened to his Log Management download, so the proxy hands
+     * the bytes to the app instead of relying on the WebView.
+     */
+    public interface FileListener {
+        void onFile(String name, String mime, byte[] body);
+    }
+
+    private volatile FileListener fileListener;
+
+    public void setFileListener(FileListener l) { fileListener = l; }
+
+    /** True when the modem marks this response as a file, by disposition or by an opaque content type. */
+    static boolean isFileResponse(Resp r) {
+        String cd = r.header("Content-Disposition");
+        if (cd != null && cd.toLowerCase(Locale.ROOT).contains("attachment")) return true;
+        String ct = String.valueOf(r.header("Content-Type")).toLowerCase(Locale.ROOT);
+        return ct.contains("application/octet-stream") || ct.contains("application/download")
+                || ct.contains("application/x-download");
+    }
+
+    /** The name the modem gave the file, or one made from the path. Never a path, never empty. */
+    static String fileNameOf(Resp r, String path) {
+        String cd = r.header("Content-Disposition");
+        if (cd != null) {
+            Matcher m = Pattern.compile("filename\\*?\\s*=\\s*\"?([^\";\\r\\n]+)\"?", Pattern.CASE_INSENSITIVE).matcher(cd);
+            if (m.find()) {
+                String n = m.group(1).trim();
+                int q = n.lastIndexOf("''"); // RFC 5987: UTF-8''name.txt
+                if (q >= 0) n = n.substring(q + 2);
+                try { n = URLDecoder.decode(n, "UTF-8"); } catch (Exception ignored) { }
+                n = n.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+                if (n.length() > 0) return n;
+            }
+        }
+        String base = path == null ? "" : path.substring(path.lastIndexOf('/') + 1);
+        if (base.length() == 0) base = "modem-file";
+        if (base.indexOf('.') < 0) base = base + ".txt";
+        return base;
     }
 
     private static final class ProxyException extends Exception {
@@ -620,6 +664,19 @@ public class LegacyTlsProxy {
                     } else {
                         forgetPage(pp); // the page behind the login is never cached
                     }
+                }
+            }
+            // His Log Management download is one of these: the modem answers with the log as an
+            // attachment, the WebView has no download listener, and the tap did nothing at all. Hand the
+            // bytes to the app here, where both a GET and a POST land, and relay the response as before.
+            if (isFileResponse(r) && r.body != null && r.body.length > 0) {
+                String name = fileNameOf(r, pathOf(rl[1]));
+                AppLog.i("download", "the modem sent a file: " + name + " " + r.body.length + "B, "
+                        + String.valueOf(r.header("Content-Type")));
+                FileListener fl = fileListener;
+                if (fl != null) {
+                    try { fl.onFile(name, String.valueOf(r.header("Content-Type")), r.body); }
+                    catch (Throwable t) { AppLog.e("download", "handing the file to the app failed", t); }
                 }
             }
             rewriteAndSend(r, cout, loopOrigin);

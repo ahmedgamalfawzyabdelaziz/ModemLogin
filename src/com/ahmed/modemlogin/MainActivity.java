@@ -3,13 +3,16 @@ package com.ahmed.modemlogin;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
+import android.content.ContentValues;
 import android.content.ClipboardManager;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.net.Uri;
+import android.provider.MediaStore;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -18,6 +21,7 @@ import android.view.WindowInsets;
 import android.view.animation.DecelerateInterpolator;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
+import android.webkit.DownloadListener;
 import android.webkit.WebSettings;
 import android.webkit.ValueCallback;
 import android.webkit.WebView;
@@ -33,7 +37,9 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
@@ -173,6 +179,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             @Override
             public void onPageFinished(WebView v, String url) {
                 if (url == null || !url.startsWith(LOCAL)) return;
+                // A button that opens its target with window.open would be ignored by a WebView that has
+                // no window handler. Send it to the same page instead, so the request reaches the proxy.
+                web.evaluateJavascript("(function(){if(window.__mlOpen)return;window.__mlOpen=1;"
+                        + "window.open=function(u){try{if(u)location.href=u;}catch(e){}return null;};})()", null);
                 showPage();
             }
 
@@ -189,6 +199,17 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         });
         root.addView(web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // The modem's own downloads: the proxy hands the bytes over when it sees a file response. This
+        // listener is the fallback for a download the proxy did not recognise, and it names it in the log.
+        web.setDownloadListener(new DownloadListener() {
+            public void onDownloadStart(String url, String userAgent, String contentDisposition,
+                                        String mimetype, long contentLength) {
+                AppLog.i("download", "the page started a download: " + url + " (" + contentLength + "B, "
+                        + mimetype + ")");
+                fetchDownload(url, mimetype, contentDisposition);
+            }
+        });
 
         // the connect screen: the router draws its own signal while the page is being reached
         FrameLayout sp = new FrameLayout(this);
@@ -695,6 +716,92 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         t.setTextSize(15);
         t.setTextColor(col(R.color.text));
         return t;
+    }
+
+    // ------------------------------------------------------------------ downloads
+
+    /** The last file saved, so a download the proxy already saved is not saved twice. */
+    private String lastSavedName;
+    private long lastSavedAt;
+
+    /** Writes a file the modem sent into the phone's Downloads. No storage permission is needed for
+     *  that on Android 10 and later; below that it goes to the app's own Downloads folder. */
+    private void saveDownload(final String name, final String mime, final byte[] body) {
+        final String safe = name == null || name.length() == 0 ? "modem-file.txt" : name;
+        final String type = mime == null || mime.indexOf('/') < 0 ? "text/plain" : mime;
+        String where = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, safe);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, type);
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (u == null) throw new java.io.IOException("the Downloads entry was refused");
+                OutputStream o = getContentResolver().openOutputStream(u);
+                if (o == null) throw new java.io.IOException("no stream for the Downloads entry");
+                try { o.write(body); } finally { o.close(); }
+                where = Environment.DIRECTORY_DOWNLOADS + "/" + safe;
+            } else {
+                File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                if (dir == null) dir = new File(getFilesDir(), "downloads");
+                if (!dir.exists() && !dir.mkdirs()) throw new java.io.IOException("no folder");
+                File f = new File(dir, safe);
+                FileOutputStream o = new FileOutputStream(f);
+                try { o.write(body); } finally { o.close(); }
+                where = f.getAbsolutePath();
+            }
+        } catch (Exception e) {
+            AppLog.e("download", "the file could not be saved", e);
+        }
+        if (where != null) {
+            lastSavedName = safe;
+            lastSavedAt = System.currentTimeMillis();
+            AppLog.i("download", "saved " + safe + " (" + body.length + "B) to " + where);
+        }
+        final boolean ok = where != null;
+        runOnUiThread(new Runnable() {
+            public void run() {
+                Toast.makeText(MainActivity.this, ok ? getString(R.string.download_saved, safe)
+                        : getString(R.string.download_failed), Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    /** Fallback for a download the proxy did not hand over: fetch it through the loopback proxy and
+     *  save it the same way. Skipped when the proxy saved this same name a moment ago. */
+    private void fetchDownload(final String url, final String mime, final String disposition) {
+        if (lastSavedName != null && System.currentTimeMillis() - lastSavedAt < 5000) {
+            AppLog.i("download", "already saved by the proxy: " + lastSavedName);
+            return;
+        }
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                    c.setConnectTimeout(8000);
+                    c.setReadTimeout(20000);
+                    int code = c.getResponseCode();
+                    if (code != 200) { AppLog.w("download", "the download answered " + code); return; }
+                    ByteArrayOutputStream b = new ByteArrayOutputStream();
+                    InputStream in = c.getInputStream();
+                    try {
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            b.write(buf, 0, n);
+                            if (b.size() > 8 * 1024 * 1024) { AppLog.w("download", "the file is too large"); return; }
+                        }
+                    } finally { in.close(); }
+                    String name = disposition != null && disposition.toLowerCase(java.util.Locale.ROOT).contains("filename")
+                            ? disposition.replaceAll("(?i).*filename\\*?\\s*=\\s*\"?", "").replaceAll("\".*", "").trim()
+                            : url.substring(url.lastIndexOf('/') + 1);
+                    saveDownload(name, mime, b.toByteArray());
+                } catch (Exception e) {
+                    AppLog.e("download", "the download failed", e);
+                }
+            }
+        }).start();
     }
 
     // ------------------------------------------------------------------ speed test
@@ -1330,6 +1437,11 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                         // The whole point of this build: what one run paid for, the next run keeps.
                         p.setDiskCache(new DiskCache(new java.io.File(getCacheDir(), "http")));
                         seedPackIfNeeded(p);
+                        p.setFileListener(new LegacyTlsProxy.FileListener() {
+                            public void onFile(final String name, final String mime, final byte[] body) {
+                                saveDownload(name, mime, body);
+                            }
+                        });
                         port = p.start();
                         proxy = p;
                     }
