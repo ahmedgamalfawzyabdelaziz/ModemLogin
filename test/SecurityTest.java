@@ -192,6 +192,15 @@ public class SecurityTest {
         check(shell.contains("data.message != null") && shell.contains("قديمة — مش قراءة حالية")
                         && shell.contains("scroll.scrollTo(0, scrollY)"),
                 "account shows message, stale quota labelled, scroll preserved");
+        check(main.contains("45000L") && main.contains("canAutoRefreshRouter()")
+                        && main.contains("foreground && !routerOpen")
+                        && main.contains("autoRefreshHandler.removeCallbacks(autoRefreshTick)")
+                        && main.contains("autoRefreshRunning && discoveryBusy")
+                        && shell.contains("تحديث الآن")
+                        && shell.contains("كل 45 ثانية")
+                        && main.contains("آخر تحديث ناجح")
+                        && main.contains("آخر قراءة صحيحة لسه معروضة"),
+                "router auto-refresh is foreground-only, cancellable and keeps last good data");
         check(main.contains("discoveryBusy || auditBusy || diagBusy")
                         && main.contains("في فحص شغال دلوقتي"),
                 "discovery/audit/diagnostics/reconnect are mutually exclusive");
@@ -296,6 +305,21 @@ public class SecurityTest {
                         && proxy.contains("cancelDiscovery")
                         && !proxy.contains("sessionTokenValue +"),
                 "session_error one changed retry per run, hard deadline, real cancel");
+        check(shell.contains("pairHeader()")
+                        && shell.contains("تنزيل ↓") && shell.contains("رفع ↑")
+                        && shell.contains("pairRow(\"سرعة المزامنة\"")
+                        && shell.contains("pairRow(\"أقصى سرعة\"")
+                        && shell.contains("pairRow(\"هامش الضوضاء\"")
+                        && shell.contains("pairRow(\"التوهين\"")
+                        && shell.contains("pairRow(\"قدرة الإرسال\"")
+                        && shell.contains("pairRow(\"أخطاء CRC\"")
+                        && shell.contains("pairRow(\"أخطاء FEC\"")
+                        && !shell.contains("سرعة مزامنة التنزيل")
+                        && !shell.contains("أخطاء CRC تنزيل")
+                        && shell.contains("1.3f") && shell.contains("setSingleLine(false)")
+                        && shell.contains("TEXT_DIRECTION_LTR")
+                        && shell.contains("no horizontal scrolling"),
+                "DSL down/up pairs share one weighted RTL row without clipping");
         check(shell.contains("احفظ بيانات WE وخليك عامل كونكت")
                         && main.contains("احفظ WE وخليك كونكت")
                         && main.contains("خطوة اختيارية ومش هتتعمل من غيرك"),

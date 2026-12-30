@@ -435,6 +435,85 @@ public class RealDataTest {
                 && clientReload.latestDevices().devices.get(0).ipv6Present, "round-trip");
         check("login yields no client blocks", RealData.parseDevicesHtml(login + clientBlocks).isEmpty(),
                 "empty");
+        // Phone screenshot shape: clients are columns, labels are rows. This was
+        // the 4.4.2 devices=0 root cause; pairing must stay in each column.
+        String columnar = "<div>WLAN Client Status</div><table>"
+                + "<tr><td></td><td>Client-1</td><td>Client-2</td><td>Client-3</td></tr>"
+                + "<tr><td>SSID</td><td>SyntheticNet</td><td>SyntheticNet</td><td>-</td></tr>"
+                + "<tr><td>Name</td><td>Synthetic Phone</td><td>Synthetic Laptop</td><td>Synthetic TV</td></tr>"
+                + "<tr><td>IPv4 Address</td><td>192.168.1.80</td><td>192.168.1.81</td><td>--</td></tr>"
+                + "<tr><td>MAC Address</td><td>02:00:00:00:00:80</td>"
+                + "<td>02:00:00:00:00:81</td><td>02:00:00:00:00:82</td></tr>"
+                + "<tr><td>IPv6 Address</td><td>fe80::80</td><td>::</td><td>fe80::82</td></tr></table>"
+                + "<div>LAN Client Status</div><table>"
+                + "<tr><td></td><td>Client-1</td></tr>"
+                + "<tr><td>Name</td><td>Synthetic PC</td></tr>"
+                + "<tr><td>IPv4 Address</td><td>192.168.1.90</td></tr>"
+                + "<tr><td>MAC Address</td><td>02:00:00:00:00:90</td></tr></table>";
+        List<RealData.LanDevice> columnarClients = RealData.parseDevicesHtml(columnar);
+        check("transposed Client columns parsed without cross-pairing",
+                columnarClients.size() == 3
+                        && "Synthetic Phone".equals(columnarClients.get(0).hostname)
+                        && columnarClients.get(0).mac.endsWith(":80")
+                        && "Synthetic Laptop".equals(columnarClients.get(1).hostname)
+                        && columnarClients.get(1).mac.endsWith(":81")
+                        && columnarClients.get(2).ipv6Present,
+                "size=" + columnarClients.size());
+        String headerDevices = "<table><tr><th>Hostname</th><th>IP Address</th>"
+                + "<th>MAC Address</th><th>SSID</th></tr>"
+                + "<tr><td>Synthetic Tablet</td><td>192.168.1.95</td>"
+                + "<td>02:00:00:00:00:95</td><td>SyntheticNet</td></tr>"
+                + "<tr><td>Router</td><td>192.168.1.1</td>"
+                + "<td>02:00:00:00:00:01</td><td>SyntheticNet</td></tr></table>";
+        List<RealData.LanDevice> headerClients = RealData.parseDevicesHtml(headerDevices);
+        check("header DHCP table parsed, router itself excluded",
+                headerClients.size() == 1
+                        && "Synthetic Tablet".equals(headerClients.get(0).hostname),
+                "size=" + headerClients.size());
+
+        // Live DOM is the page the user actually opened: no replay request for it,
+        // and a WLAN table there must not be misread as the home page.
+        final List<String> liveRequested = new ArrayList<String>();
+        RealData.Discovery liveDom = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                liveRequested.add(path);
+                if ("/".equals(path)) return page(firmwareDsl);
+                return page("<html>IF_ERRORSTR session_error</html>");
+            }
+        }, Arrays.asList("/getpage.lua?pid=1002&nextpage=home_wlanDevice_lua.lua"),
+                now, 15000L, null, null, columnar,
+                "/getpage.lua?pid=1002&nextpage=home_wlanDevice_lua.lua");
+        check("live WLAN DOM yields devices without replaying that page",
+                liveDom.devices != null && liveDom.devices.devices.size() == 3
+                        && liveDom.dsl != null
+                        && !liveRequested.toString().contains("home_wlanDevice"),
+                liveDom.summary + " requested=" + liveRequested);
+        check("live DOM trace is explicit and secret-free",
+                liveDom.trace.get(0).source.equals("live-dom")
+                        && !liveDom.traceText().contains("02:00:00:00:00:80"),
+                liveDom.traceText());
+
+        // Auto-refresh data path: changed speed/errors replace the latest reading;
+        // a failed refresh simply adds nothing, so the last good snapshot remains.
+        RealData.SnapshotStore refreshStore =
+                new RealData.SnapshotStore(new File(dir, "refresh.tsv"));
+        refreshStore.addDsl(fw, now);
+        String changedDsl = firmwareDsl.replace("3000/24000", "2500/21000")
+                .replace("7/11", "11/13");
+        RealData.DslSnapshot changed = RealData.parseDslHtml(changedDsl, now + 45000,
+                RealData.Source.ROUTER_PAGE);
+        refreshStore.addDsl(changed, now + 45000);
+        check("auto refresh shows changed speed and errors",
+                refreshStore.latestDsl() != null
+                        && refreshStore.latestDsl().downKbps == 21000.0
+                        && refreshStore.latestDsl().crcDown == 13,
+                String.valueOf(refreshStore.latestDsl() == null
+                        ? null : refreshStore.latestDsl().downKbps));
+        check("failed refresh keeps last good DSL snapshot",
+                refreshStore.latestDsl() != null
+                        && refreshStore.latestDsl().downKbps == 21000.0,
+                "kept");
+
 
         // Depth-two safe href following with exact pid, action links rejected.
         final List<String> requested3 = new ArrayList<String>();

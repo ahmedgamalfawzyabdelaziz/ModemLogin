@@ -150,6 +150,18 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private static final java.util.concurrent.atomic.AtomicBoolean discoveryCancel =
             new java.util.concurrent.atomic.AtomicBoolean();
     private boolean routerOpen;
+    private boolean foreground;
+    private boolean autoRefreshRunning;
+    private static long lastRouterRefreshAt;
+    private final android.os.Handler autoRefreshHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable autoRefreshTick = new Runnable() {
+        public void run() {
+            if (!foreground) return;
+            if (canAutoRefreshRouter()) discoverRouterData(true);
+            scheduleAutoRefresh();
+        }
+    };
     private View weRoot;
     private WebView weWeb;
     private TextView weStatus;
@@ -2290,8 +2302,27 @@ private void confirmClearCache() {
      * login, never posts, and never changes a router setting. Without that session it says so
      * instead of guessing.
      */
-    private void discoverRouterData() {
+    private void discoverRouterData() { discoverRouterData(false); }
+
+    private boolean canAutoRefreshRouter() {
+        LegacyTlsProxy p = proxy;
+        return foreground && !routerOpen && !weOpen && !sheetOpen
+                && (diagOverlay == null || diagOverlay.getVisibility() != View.VISIBLE)
+                && (logOverlay == null || logOverlay.getVisibility() != View.VISIBLE)
+                && p != null && p.loggedIn() && !discoveryBusy && !auditBusy && !diagBusy
+                && !routerState.isStarting() && !routerState.isLoading()
+                && !routerState.isFailed();
+    }
+
+    private void scheduleAutoRefresh() {
+        autoRefreshHandler.removeCallbacks(autoRefreshTick);
+        if (foreground) autoRefreshHandler.postDelayed(autoRefreshTick, 45000L);
+    }
+
+    private void discoverRouterData(final boolean automatic) {
+        if (automatic && !canAutoRefreshRouter()) return;
         if (discoveryBusy) {
+            if (automatic) return;
             // The same button cancels: discovery stops between pages, session untouched.
             discoveryCancel.set(true);
             if (proxy != null) proxy.cancelDiscovery();
@@ -2323,6 +2354,7 @@ private void confirmClearCache() {
             return;
         }
         discoveryBusy = true;
+        autoRefreshRunning = automatic;
         discoveryCancel.set(false);
         p.beginDiscovery();
         captureRouterDom(p);
@@ -2335,7 +2367,7 @@ private void confirmClearCache() {
      * synced first, which is exactly what the raw HTML was missing.
      */
     private void captureRouterDom(final LegacyTlsProxy p) {
-        if (web == null) { startDiscovery(p, null); return; }
+        if (web == null) { startDiscovery(p, null, null); return; }
         final boolean[] done = { false };
         String script = "(function(){try{"
                 + "var live=document.querySelectorAll('input,select,textarea');"
@@ -2352,10 +2384,11 @@ private void confirmClearCache() {
                 + "else{cl[i].setAttribute('value',live[i].value);}}"
                 + "var x=c.querySelectorAll('script,iframe,object,embed,link');"
                 + "for(var k=0;k<x.length;k++)x[k].remove();"
-                + "return c.outerHTML.slice(0,400000);}catch(e){return '';}})()";
+                + "return (location.pathname||'/')+'\\n'+c.outerHTML.slice(0,400000);"
+                + "}catch(e){return '';}})()";
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
             public void run() {
-                if (!done[0]) { done[0] = true; startDiscovery(p, null); }
+                if (!done[0]) { done[0] = true; startDiscovery(p, null, null); }
             }
         }, 3000);
         try {
@@ -2364,27 +2397,39 @@ private void confirmClearCache() {
                     if (done[0]) return;
                     done[0] = true;
                     String dom = null;
+                    String domPath = null;
                     try {
                         Object parsed = new org.json.JSONTokener(value).nextValue();
-                        if (parsed instanceof String && ((String) parsed).length() > 0)
-                            dom = (String) parsed;
+                        if (parsed instanceof String && ((String) parsed).length() > 0) {
+                            String captured = (String) parsed;
+                            int split = captured.indexOf('\n');
+                            if (split > 0) {
+                                domPath = RealData.safeVisitedPath(
+                                        captured.substring(0, split));
+                                dom = captured.substring(split + 1);
+                            } else {
+                                dom = captured;
+                            }
+                        }
                     } catch (Exception ignored) { }
                     if (discoveryCancel.get()) {
                         discoveryBusy = false;
+                        autoRefreshRunning = false;
                         discoveryMessage = "اتلغى الاكتشاف.";
                         refreshShellData();
                         refreshRouterBar();
                         return;
                     }
-                    startDiscovery(p, dom);
+                    startDiscovery(p, dom, domPath);
                 }
             });
         } catch (Exception e) {
-            if (!done[0]) { done[0] = true; startDiscovery(p, null); }
+            if (!done[0]) { done[0] = true; startDiscovery(p, null, null); }
         }
     }
 
-    private void startDiscovery(final LegacyTlsProxy p, final String domHtml) {
+    private void startDiscovery(final LegacyTlsProxy p, final String domHtml,
+                                final String domPath) {
         final int generation = ++discoveryGeneration;
         final int deletesAtStart = deleteGeneration;
         discoveryMessage = "جارٍ قراءة صفحات الراوتر قراءة فقط…";
@@ -2395,13 +2440,7 @@ private void confirmClearCache() {
                 final long now = System.currentTimeMillis();
                 final RealData.Discovery result = RealData.discover(
                         new RealData.PageReader() {
-                            private boolean domUsed;
                             public LegacyTlsProxy.Page read(String path) {
-                                if (!domUsed && domHtml != null && domHtml.length() > 0
-                                        && "/".equals(path)) {
-                                    domUsed = true;
-                                    return new LegacyTlsProxy.Page(200, domHtml, null, true);
-                                }
                                 return p.readPageDiscovery(path);
                             }
                         }, p.visitedPages(), now, 15000L,
@@ -2423,7 +2462,7 @@ private void confirmClearCache() {
                         },
                         new RealData.CancelFlag() {
                             public boolean cancelled() { return discoveryCancel.get(); }
-                        });
+                        }, domHtml, domPath);
                 boolean saved = true;
                 if (deletesAtStart != deleteGeneration) {
                     saved = false;
@@ -2434,8 +2473,15 @@ private void confirmClearCache() {
                 }
                 boolean traceSaved = diagnosticsTrace == null
                         || diagnosticsTrace.save(result.traceText());
-                String finalMessage = saved ? result.message
-                        : result.message + " لكن حفظ اللقطة محليًا فشل.";
+                boolean readSomething = result.dsl != null || result.devices != null;
+                if (readSomething && saved) lastRouterRefreshAt = now;
+                String refreshState = readSomething && saved
+                        ? " آخر تحديث ناجح: " + TimeText.dateTime(lastRouterRefreshAt) + "."
+                        : " التحديث ما جابش قراءة جديدة؛ آخر قراءة صحيحة لسه معروضة"
+                                + (lastRouterRefreshAt > 0
+                                        ? " من " + TimeText.dateTime(lastRouterRefreshAt) + "." : ".");
+                String finalMessage = (saved ? result.message
+                        : result.message + " لكن حفظ اللقطة محليًا فشل.") + refreshState;
                 if (!traceSaved) finalMessage += " وحفظ سجل التشخيص محليًا فشل.";
                 final String message = finalMessage;
                 AppLog.i("discovery", "attempted=" + result.trace.size()
@@ -2450,7 +2496,9 @@ private void confirmClearCache() {
                     public void run() {
                         if (generation != discoveryGeneration) return;
                         discoveryBusy = false;
+                        autoRefreshRunning = false;
                         discoveryMessage = message;
+                        scheduleAutoRefresh();
                         target.refreshShellData();
                         target.refreshRouterBar();
                     }
@@ -3118,7 +3166,9 @@ private void confirmClearCache() {
     @Override
     protected void onResume() {
         super.onResume();
+        foreground = true;
         current = this;
+        scheduleAutoRefresh();
         refreshShellData();
         refreshRouterBar();
         // Returning from unknown-sources settings or the installer: refresh the card
@@ -3127,7 +3177,20 @@ private void confirmClearCache() {
     }
 
     @Override
+    protected void onPause() {
+        foreground = false;
+        autoRefreshHandler.removeCallbacks(autoRefreshTick);
+        if (autoRefreshRunning && discoveryBusy) {
+            discoveryCancel.set(true);
+            if (proxy != null) proxy.cancelDiscovery();
+        }
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        foreground = false;
+        autoRefreshHandler.removeCallbacks(autoRefreshTick);
         if (updateManager != null) updateManager.clearListener(updateListener);
         checkSkipOutcome(); // the first click of a start that never got in says so in the log
         if (current == this) current = null;

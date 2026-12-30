@@ -625,9 +625,9 @@ public final class ShellUi {
                         : String.valueOf(data.devices.devices.size())), matchWrap());
         connection.addView(valueRow("حالة الخط",
                 data.dsl == null ? "غير متاح" : textOrUnknown(data.dsl.linkStatus)), matchWrap());
-        connection.addView(valueRow("سرعة مزامنة التنزيل",
-                data.dsl == null ? "غير متاح" : rateText(data.dsl.downKbps)), matchWrap());
-        connection.addView(valueRow("سرعة مزامنة الرفع",
+        connection.addView(pairHeader(), matchWrap());
+        connection.addView(pairRow("سرعة المزامنة",
+                data.dsl == null ? "غير متاح" : rateText(data.dsl.downKbps),
                 data.dsl == null ? "غير متاح" : rateText(data.dsl.upKbps)), matchWrap());
         if (data.dsl != null) {
             connection.addView(valueRow("آخر قراءة راوتر", dateText(data.dsl.atMs)
@@ -642,7 +642,7 @@ public final class ShellUi {
             }
         });
         page.addView(router, spaced());
-        Button discover = ghostButton(data.busy ? "إلغاء الاكتشاف" : "اكتشاف بيانات الراوتر قراءة فقط");
+        Button discover = ghostButton(data.busy ? "إلغاء التحديث" : "تحديث الآن");
         discover.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (listener != null) listener.onDiscoverRouter();
@@ -673,25 +673,25 @@ public final class ShellUi {
         } else {
             dslCard.addView(statusRow("حالة الخط", textOrUnknown(dsl.linkStatus),
                     p.ok, p.okBg), matchWrap());
-            dslCard.addView(valueRow("نوع التعديل", textOrUnknown(dsl.modulationType)), matchWrap());
-            dslCard.addView(valueRow("البروفايل Profile", textOrUnknown(dsl.profile)), matchWrap());
-            dslCard.addView(valueRow("سرعة مزامنة التنزيل", rateText(dsl.downKbps)), matchWrap());
-            dslCard.addView(valueRow("سرعة مزامنة الرفع", rateText(dsl.upKbps)), matchWrap());
-            dslCard.addView(valueRow("أقصى تنزيل قابل للتحقيق",
-                    rateText(dsl.attainableDownKbps)), matchWrap());
-            dslCard.addView(valueRow("أقصى رفع قابل للتحقيق",
+            dslCard.addView(valueRow("النوع / البروفايل",
+                    textOrUnknown(dsl.modulationType) + " · " + textOrUnknown(dsl.profile)),
+                    matchWrap());
+            dslCard.addView(pairHeader(), matchWrap());
+            dslCard.addView(pairRow("سرعة المزامنة", rateText(dsl.downKbps),
+                    rateText(dsl.upKbps)), matchWrap());
+            dslCard.addView(pairRow("أقصى سرعة", rateText(dsl.attainableDownKbps),
                     rateText(dsl.attainableUpKbps)), matchWrap());
-            dslCard.addView(valueRow("هامش الضوضاء تنزيل", dbText(dsl.snrDownDb)), matchWrap());
-            dslCard.addView(valueRow("هامش الضوضاء رفع", dbText(dsl.snrUpDb)), matchWrap());
-            dslCard.addView(valueRow("توهين التنزيل", dbText(dsl.attenuationDownDb)), matchWrap());
-            dslCard.addView(valueRow("توهين الرفع", dbText(dsl.attenuationUpDb)), matchWrap());
-            dslCard.addView(valueRow("قدرة الإرسال تنزيل", dbmText(dsl.outputPowerDownDbm)), matchWrap());
-            dslCard.addView(valueRow("قدرة الإرسال رفع", dbmText(dsl.outputPowerUpDbm)), matchWrap());
+            dslCard.addView(pairRow("هامش الضوضاء", dbText(dsl.snrDownDb),
+                    dbText(dsl.snrUpDb)), matchWrap());
+            dslCard.addView(pairRow("التوهين", dbText(dsl.attenuationDownDb),
+                    dbText(dsl.attenuationUpDb)), matchWrap());
+            dslCard.addView(pairRow("قدرة الإرسال", dbmText(dsl.outputPowerDownDbm),
+                    dbmText(dsl.outputPowerUpDbm)), matchWrap());
+            dslCard.addView(pairRow("أخطاء CRC", longText(dsl.crcDown),
+                    longText(dsl.crcUp)), matchWrap());
+            dslCard.addView(pairRow("أخطاء FEC", longText(dsl.fecDown),
+                    longText(dsl.fecUp)), matchWrap());
             dslCard.addView(valueRow("مسار البيانات", textOrUnknown(dsl.dataPath)), matchWrap());
-            dslCard.addView(valueRow("أخطاء CRC تنزيل", longText(dsl.crcDown)), matchWrap());
-            dslCard.addView(valueRow("أخطاء CRC رفع", longText(dsl.crcUp)), matchWrap());
-            dslCard.addView(valueRow("أخطاء FEC تنزيل", longText(dsl.fecDown)), matchWrap());
-            dslCard.addView(valueRow("أخطاء FEC رفع", longText(dsl.fecUp)), matchWrap());
             dslCard.addView(valueRow("مدة الاتصال Showtime", textOrUnknown(dsl.showtime)), matchWrap());
             dslCard.addView(valueRow("وقت القراءة", dateText(dsl.atMs)
                     + (isStale(dsl.atMs) ? " (قديمة — شغّل الاكتشاف تاني)" : "")), matchWrap());
@@ -707,6 +707,8 @@ public final class ShellUi {
             devicesCard.addView(statusRow("قائمة الأجهزة", "غير متاح", p.info, p.infoBg),
                     matchWrap());
             devicesCard.addView(note("لسه مفيش جدول أجهزة معروف اتقرأ من الراوتر. "
+                    + "افتح صفحة الراوتر ثم Local Network ثم WLAN Client Status، "
+                    + "وبعد ما الجدول يظهر دوس «اكتشاف قراءة فقط» من الشريط العلوي. "
                     + "استهلاك كل جهاز مش هيتعرض إلا لو الراوتر بيقدمه فعلًا."),
                     matchWrap());
         } else {
@@ -730,13 +732,16 @@ public final class ShellUi {
         }
         page.addView(devicesCard, spaced());
 
-        Button discover = primaryButton(data.busy ? "إلغاء الاكتشاف" : "اكتشاف قراءة فقط");
+        Button discover = primaryButton(data.busy ? "إلغاء التحديث" : "تحديث الآن");
         discover.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (listener != null) listener.onDiscoverRouter();
             }
         });
         page.addView(discover, spaced());
+        page.addView(note("بعد تسجيل دخول الراوتر، البيانات بتتحدث تلقائيًا كل 45 ثانية "
+                + "طول ما التطبيق مفتوح في المقدمة، وبتقف في الخلفية. "
+                + "لو التحديث فشل، آخر قراءة صحيحة بتفضل معروضة."), spaced());
         Button router = ghostButton("صفحة الراوتر");
         router.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -1190,6 +1195,53 @@ public final class ShellUi {
         valueView.setGravity(Gravity.END);
         row.addView(valueView, wrapWrap());
         return row;
+    }
+
+    /** Compact DSL table header: label, download, upload on one RTL line. */
+    private View pairHeader() {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(32));
+        row.setPadding(0, dp(4), 0, dp(2));
+        row.addView(pairCell("البند", 13, p.textDim, true, false),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+        row.addView(pairCell("تنزيل ↓", 13, p.tealText, true, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(pairCell("رفع ↑", 13, p.tealText, true, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.setContentDescription("جدول DSL: البند، التنزيل، الرفع");
+        return row;
+    }
+
+    /**
+     * One compact row per DSL pair, like the router page: label at the RTL start, then the
+     * download and upload values side by side. Weighted cells keep the row inside narrow
+     * screens with no horizontal scrolling; values wrap instead of being ellipsised/clipped.
+     */
+    private View pairRow(String label, String down, String up) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(44));
+        row.setPadding(0, dp(5), 0, dp(5));
+        row.addView(pairCell(label, 14, p.textDim, false, false),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+        row.addView(pairCell(down, 13, p.text, true, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(pairCell(up, 13, p.text, true, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.setContentDescription(label + ": تنزيل " + down + "، رفع " + up);
+        return row;
+    }
+
+    private TextView pairCell(String value, int sp, int color, boolean bold, boolean center) {
+        TextView cell = text(center ? ltr(value) : value, sp, color, bold);
+        cell.setGravity(center ? Gravity.CENTER : Gravity.START);
+        if (center) cell.setTextDirection(View.TEXT_DIRECTION_LTR);
+        cell.setSingleLine(false);
+        cell.setPadding(dp(2), 0, dp(2), 0);
+        return cell;
     }
 
     private View statusRow(String label, String status, int fg, int bg) {

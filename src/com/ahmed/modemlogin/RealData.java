@@ -1465,6 +1465,10 @@ final class RealData {
     static List<LanDevice> parseDevicesHtml(String html) {
         List<LanDevice> out = new ArrayList<LanDevice>();
         if (html == null || isLoginDocument(html)) return out;
+        out.addAll(parseColumnarClientTables(html));
+        if (!out.isEmpty()) return out;
+        out.addAll(parseHeaderDeviceTables(html));
+        if (!out.isEmpty()) return out;
         Set<String> seen = new LinkedHashSet<String>();
         String text = visibleText(html);
         String[] lines = text.split("\n");
@@ -1564,6 +1568,147 @@ final class RealData {
             }
             out.add(new LanDevice(hostname, ipValue, macValue));
             if (out.size() >= 64) break;
+        }
+        return out;
+    }
+
+
+    private static List<List<String>> tableRows(String html) {
+        List<List<String>> rows = new ArrayList<List<String>>();
+        Matcher rowMatcher = ROW.matcher(html == null ? "" : html);
+        while (rowMatcher.find() && rows.size() < 256) {
+            List<String> cells = new ArrayList<String>();
+            Matcher cellMatcher = CELL.matcher(rowMatcher.group(1));
+            while (cellMatcher.find() && cells.size() < 32) {
+                String cell = visibleText(cellMatcher.group(1)).trim()
+                        .replaceAll("\\s+", " ");
+                // Embedded synthetic blocks appended by visibleText are not cell values.
+                int synthetic = cell.indexOf("WLAN Client Status Client-");
+                if (synthetic >= 0) cell = cell.substring(0, synthetic).trim();
+                cells.add(cell);
+            }
+            if (!cells.isEmpty()) rows.add(cells);
+        }
+        return rows;
+    }
+
+    private static String sectionBefore(String html, int at) {
+        String before = html.substring(0, Math.max(0, at)).toLowerCase(Locale.ROOT);
+        int wlan = before.lastIndexOf("wlan client status");
+        int lan = before.lastIndexOf("lan client status");
+        if (wlan < 0 && lan < 0) return null;
+        return wlan > lan ? "WLAN" : "LAN";
+    }
+
+    private static LanDevice deviceFromFields(String name, String ssid, String ip,
+                                              String mac, String section, boolean ipv6) {
+        String cleanName = cleanDeviceValue(name);
+        String cleanSsid = cleanDeviceValue(ssid);
+        if ("-".equals(cleanSsid)) cleanSsid = null;
+        Matcher ipMatcher = ip == null ? null : IPV4.matcher(ip);
+        String cleanIp = ipMatcher != null && ipMatcher.find() ? ipMatcher.group() : null;
+        if ("192.168.1.1".equals(cleanIp)) return null; // the router itself
+        Matcher macMatcher = mac == null ? null : MAC.matcher(mac);
+        String cleanMac = macMatcher != null && macMatcher.find()
+                ? macMatcher.group().toUpperCase(Locale.ROOT) : null;
+        boolean identity = (cleanMac != null
+                && (cleanIp != null || cleanName != null || cleanSsid != null))
+                || (cleanIp != null && (cleanName != null || cleanSsid != null));
+        return identity ? new LanDevice(cleanName, cleanIp, cleanMac, cleanSsid,
+                section, ipv6) : null;
+    }
+
+    /** ZTE transposed table: Client-1..N are columns; SSID/Name/IP/MAC are rows. */
+    private static List<LanDevice> parseColumnarClientTables(String html) {
+        List<LanDevice> out = new ArrayList<LanDevice>();
+        Set<String> seen = new LinkedHashSet<String>();
+        List<List<String>> rows = tableRows(html);
+        Pattern clientHead = Pattern.compile("(?i)^client[- ]?([0-9]+)$");
+        for (int r = 0; r < rows.size(); r++) {
+            List<String> head = rows.get(r);
+            if (head.size() < 2) continue;
+            int firstClient = -1, clientCount = 0;
+            for (int c = 0; c < head.size(); c++) {
+                if (clientHead.matcher(head.get(c).trim()).matches()) {
+                    if (firstClient < 0) firstClient = c;
+                    clientCount++;
+                }
+            }
+            if (firstClient < 0 || clientCount == 0) continue;
+            // A one-client transposed table is valid; require labelled rows below.
+            String[] names = new String[head.size()];
+            String[] ssids = new String[head.size()];
+            String[] ips = new String[head.size()];
+            String[] macs = new String[head.size()];
+            boolean[] ipv6 = new boolean[head.size()];
+            int labelledRows = 0;
+            for (int i = r + 1; i < rows.size() && i <= r + 12; i++) {
+                List<String> row = rows.get(i);
+                if (row.isEmpty()) continue;
+                String label = row.get(0).trim().toLowerCase(Locale.ROOT);
+                if (!isDeviceLabel(label)) {
+                    if (labelledRows > 0) break;
+                    continue;
+                }
+                labelledRows++;
+                for (int c = firstClient; c < head.size() && c < row.size(); c++) {
+                    if (!clientHead.matcher(head.get(c).trim()).matches()) continue;
+                    String value = row.get(c);
+                    if (label.equals("ssid")) ssids[c] = value;
+                    else if (label.equals("name")) names[c] = value;
+                    else if (label.startsWith("ipv4")) ips[c] = value;
+                    else if (label.startsWith("mac")) macs[c] = value;
+                    else if (label.startsWith("ipv6")) ipv6[c] = isIpv6Value(value);
+                }
+            }
+            if (labelledRows < 2) continue;
+            String section = sectionBefore(html, Math.max(0,
+                    html.toLowerCase(Locale.ROOT).indexOf("client-")));
+            for (int c = firstClient; c < head.size(); c++) {
+                LanDevice device = deviceFromFields(names[c], ssids[c], ips[c], macs[c],
+                        section, ipv6[c]);
+                if (device != null && seen.add(device.key())) out.add(device);
+            }
+            if (!out.isEmpty()) return out;
+        }
+        return out;
+    }
+
+    /** DHCP/ARP/WLAN table with field names as column headers. */
+    private static List<LanDevice> parseHeaderDeviceTables(String html) {
+        List<LanDevice> out = new ArrayList<LanDevice>();
+        Set<String> seen = new LinkedHashSet<String>();
+        List<List<String>> rows = tableRows(html);
+        for (int r = 0; r < rows.size(); r++) {
+            List<String> head = rows.get(r);
+            int nameCol = -1, ssidCol = -1, ipCol = -1, macCol = -1, ipv6Col = -1;
+            for (int c = 0; c < head.size(); c++) {
+                String label = head.get(c).trim().toLowerCase(Locale.ROOT);
+                if (label.equals("ssid")) ssidCol = c;
+                else if (label.equals("name") || label.contains("hostname")
+                        || label.contains("device name") || label.equals("device")) nameCol = c;
+                else if (label.startsWith("ipv4") || label.equals("ip")
+                        || label.contains("ip address")) ipCol = c;
+                else if (label.startsWith("ipv6")) ipv6Col = c;
+                else if (label.startsWith("mac")) macCol = c;
+            }
+            if (macCol < 0 && ipCol < 0) continue;
+            if (nameCol < 0 && ssidCol < 0 && (macCol < 0 || ipCol < 0)) continue;
+            String section = sectionBefore(html, Math.max(0,
+                    html.toLowerCase(Locale.ROOT).indexOf("client status")));
+            for (int i = r + 1; i < rows.size() && i <= r + 128; i++) {
+                List<String> row = rows.get(i);
+                java.util.function.IntFunction<String> at = c ->
+                        c >= 0 && c < row.size() ? row.get(c) : null;
+                LanDevice device = deviceFromFields(at.apply(nameCol), at.apply(ssidCol),
+                        at.apply(ipCol), at.apply(macCol), section,
+                        ipv6Col >= 0 && ipv6Col < row.size()
+                                && isIpv6Value(row.get(ipv6Col)));
+                if (device != null && device.mac != null && seen.add(device.key()))
+                    out.add(device);
+                if (out.size() >= 64) break;
+            }
+            if (!out.isEmpty()) return out;
         }
         return out;
     }
@@ -2362,12 +2507,18 @@ final class RealData {
         final int score;
         final String source;
         final String label;
+        final String body;
         QueueEntry(String path, int depth, int score, String source, String label) {
+            this(path, depth, score, source, label, null);
+        }
+        QueueEntry(String path, int depth, int score, String source, String label,
+                   String body) {
             this.path = path;
             this.depth = depth;
             this.score = score;
             this.source = source;
             this.label = label;
+            this.body = body;
         }
     }
 
@@ -2415,6 +2566,14 @@ final class RealData {
     static Discovery discover(final PageReader reader, List<String> visited, long nowMs,
                               long pageTimeoutMs, DiscoveryProgress progress,
                               CancelFlag cancel) {
+        return discover(reader, visited, nowMs, pageTimeoutMs, progress, cancel,
+                null, null);
+    }
+
+    static Discovery discover(final PageReader reader, List<String> visited, long nowMs,
+                              long pageTimeoutMs, DiscoveryProgress progress,
+                              CancelFlag cancel, String liveDomHtml,
+                              String liveDomPath) {
         Discovery result = new Discovery();
         result.startedAtMs = nowMs;
         if (reader == null) {
@@ -2429,6 +2588,13 @@ final class RealData {
         Set<String> queued = new LinkedHashSet<String>();
         // Home first: it refreshes ZTE SID/_sessionTOKEN rotation and carries the
         // DSL input values; visited pages replayed before it answered session_error.
+        if (liveDomHtml != null && liveDomHtml.length() > 0) {
+            String domPath = liveDomPath == null || liveDomPath.length() == 0
+                    ? "/current-router-page" : liveDomPath;
+            queue.add(new QueueEntry(domPath, 0, 2000, "live-dom",
+                    "current router page", liveDomHtml));
+            queued.add(domPath);
+        }
         enqueue(queue, queued, "/", 0, 1000, "home", "router home");
         if (visited != null) {
             result.visitedSeen = visited.size();
@@ -2505,11 +2671,12 @@ final class RealData {
                 trace.queryKeys = preservedQueryKeys(path);
                 result.trace.add(trace);
                 if (progress != null) progress.onPage(trace.friendly, done, queue.size() + 1);
-                LegacyTlsProxy.Page page = null;
+                LegacyTlsProxy.Page page = entry.body == null ? null
+                        : new LegacyTlsProxy.Page(200, entry.body, null, true);
                 long pageStarted = System.currentTimeMillis();
                 final java.util.concurrent.atomic.AtomicBoolean readStarted =
                         new java.util.concurrent.atomic.AtomicBoolean();
-                java.util.concurrent.Future<LegacyTlsProxy.Page> future =
+                java.util.concurrent.Future<LegacyTlsProxy.Page> future = page != null ? null :
                         exec.submit(new java.util.concurrent.Callable<LegacyTlsProxy.Page>() {
                             public LegacyTlsProxy.Page call() {
                                 readStarted.set(true);
@@ -2517,11 +2684,11 @@ final class RealData {
                             }
                         });
                 try {
-                    page = future.get(Math.max(1L, pageTimeoutMs),
+                    if (page == null) page = future.get(Math.max(1L, pageTimeoutMs),
                             java.util.concurrent.TimeUnit.MILLISECONDS);
                     trace.elapsedMs = System.currentTimeMillis() - pageStarted;
                 } catch (java.util.concurrent.TimeoutException e) {
-                    future.cancel(true);
+                    if (future != null) future.cancel(true);
                     trace.elapsedMs = System.currentTimeMillis() - pageStarted;
                     trace.outcome = readStarted.get() ? "timeout" : "timeout_waiting";
                     trace.reason = readStarted.get()
@@ -2635,6 +2802,8 @@ final class RealData {
         } else if (result.dsl != null) {
             result.message = "اتقرأت بيانات الخط الحقيقية، لكن قائمة الأجهزة لسه غير متاحة "
                     + "من صفحات الراوتر." + counts + slow
+                    + " افتح صفحة الراوتر ثم Local Network ثم WLAN Client Status، "
+                    + "وبعد ما جدول الأجهزة يظهر دوس «اكتشاف قراءة فقط» من الشريط العلوي."
                     + " صدّر التشخيص من صفحة التشخيص لو عايز نعرف الصفحات اللي اتجربت.";
         } else if (result.devices != null) {
             result.message = "اتقرأت قائمة الأجهزة الحقيقية، لكن بيانات الخط لسه غير متاحة "
