@@ -184,7 +184,7 @@ public class SecurityTest {
                         && shell.contains("scroll.scrollTo(0, scrollY)"),
                 "account shows message, stale quota labelled, scroll preserved");
         check(main.contains("discoveryBusy || auditBusy || diagBusy")
-                        && main.contains("الاكتشاف شغال دلوقتي"),
+                        && main.contains("في فحص شغال دلوقتي"),
                 "discovery/audit/diagnostics/reconnect are mutually exclusive");
 
         check(main.contains("finally { shareBusy = false; }")

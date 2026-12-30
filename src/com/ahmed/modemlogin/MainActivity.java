@@ -64,6 +64,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private static volatile int port;
     private static MainActivity current;
     private static final Object PROXY_LOCK = new Object();
+    private static boolean startBusy;
     private Prefs prefs;
     private CredentialStore store;
 
@@ -595,8 +596,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
 private void confirmClearCache() {
-        if (discoveryBusy) {
-            Toast.makeText(this, "الاكتشاف شغال دلوقتي؛ استنى لما يخلص قبل مسح الكاش.",
+        if (discoveryBusy || auditBusy || diagBusy) {
+            Toast.makeText(this, "في فحص شغال دلوقتي؛ استنى لما يخلص قبل مسح الكاش.",
                     Toast.LENGTH_LONG).show();
             return;
         }
@@ -610,7 +611,7 @@ private void confirmClearCache() {
     }
 
     private void clearCacheNow() {
-                if (discoveryBusy) return;
+                if (discoveryBusy || auditBusy || diagBusy) return;
                 LegacyTlsProxy p = proxy;
                 long freed = p == null ? 0 : p.clearCaches();
                 if (p != null) seedPackIfNeeded(p); // the pack lives in the APK, so it comes back
@@ -1534,8 +1535,8 @@ private void confirmClearCache() {
     }
 
     private void saveLogin() {
-        if (discoveryBusy) {
-            note.setText("الاكتشاف شغال دلوقتي؛ استنى لما يخلص قبل الحفظ.");
+        if (discoveryBusy || auditBusy || diagBusy) {
+            note.setText("في فحص شغال دلوقتي؛ استنى لما يخلص قبل الحفظ.");
             note.setVisibility(View.VISIBLE);
             return;
         }
@@ -1654,7 +1655,14 @@ private void confirmClearCache() {
     }
 
     private void startWork() {
-        if (routerState.isStarting() || routerState.isLoading()) return;
+        synchronized (PROXY_LOCK) {
+            if (startBusy) return;
+            startBusy = true;
+        }
+        if (routerState.isStarting() || routerState.isLoading()) {
+            synchronized (PROXY_LOCK) { startBusy = false; }
+            return;
+        }
         routerState.startBegan();
         routerOpen = true;
         if (shellRoot != null) shellRoot.setVisibility(View.GONE);
@@ -1672,9 +1680,9 @@ private void confirmClearCache() {
                         p.setDiskCache(new DiskCache(new java.io.File(getCacheDir(), "http")));
                         seedPackIfNeeded(p);
                         bindFileListener(p);
-                        if (isDestroyed()) return;
+                        if (isDestroyed()) { startBusy = false; return; }
                         port = p.start();
-                        if (isDestroyed()) { p.stop(); return; }
+                        if (isDestroyed()) { p.stop(); startBusy = false; return; }
                         proxy = p;
                         // The proxy requires this per-process secret; only this app's WebView gets it.
                         CookieManager.getInstance().setCookie(LOCAL + port + "/",
@@ -1702,6 +1710,7 @@ private void confirmClearCache() {
                     runOnUiThread(new Runnable() {
                         public void run() {
                             routerState.startFinished();
+                            synchronized (PROXY_LOCK) { startBusy = false; }
                             if (isFinishing() || isDestroyed()) return;
                             connect.setStage(html == null ? ConnectView.FAILED : ConnectView.CONNECTED);
                             updateStrip();
@@ -1721,6 +1730,7 @@ private void confirmClearCache() {
                     runOnUiThread(new Runnable() {
                         public void run() {
                             routerState.startFinished();
+                            synchronized (PROXY_LOCK) { startBusy = false; }
                             if (isFinishing() || isDestroyed()) return;
                             showError(R.string.err_generic);
                         }
@@ -2230,7 +2240,12 @@ private void confirmClearCache() {
         checkSkipOutcome(); // the first click of a start that never got in says so in the log
         if (current == this) current = null;
         // Recreation (theme/font) keeps the signed-in proxy session; a real finish stops it.
-        if (!isChangingConfigurations() && proxy != null) { proxy.stop(); proxy = null; }
+        if (!isChangingConfigurations()) {
+            synchronized (PROXY_LOCK) {
+                if (proxy != null) { proxy.stop(); proxy = null; }
+                startBusy = false;
+            }
+        }
         if (web != null) web.destroy();
         super.onDestroy();
     }
