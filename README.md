@@ -51,9 +51,9 @@ never appear in the log.
 - A speed test that runs only when tapped, a network check (router, DNS, internet), and a settings
   check that reads the router's own pages and suggests improvements. The settings check never
   changes anything on the router.
-- A redacted log the user can share, and a version line in it, `start version 4.0 (31)`, so the
-  build on the phone can always be identified.
-- One permission: `android.permission.INTERNET`. No storage, no location, no accounts.
+- A redacted, shareable log includes the build line `start version 4.1 (32)`, so you can identify the installed build.
+- Modem file responses are captured and saved locally. On Android 10 and later they go to Downloads; on earlier versions they go to the app-specific Downloads folder.
+- One permission: `android.permission.INTERNET`. No storage permission, location, or accounts.
 
 ## How it fits together
 
@@ -112,8 +112,7 @@ made the app what it is (a token that only the page's own control obtains, a ses
 the login page, a refusal until that session is carried). `test/js/run.sh` runs the injected page script under Node, where its click
 timing and its never-post-by-itself rule can be checked without a phone.
 
-The suites cover the proxy, the raw TLS client, the serial connection, the disk cache, the page
-pack, the cold login path, the skip logic, the settings audit and the log redaction.
+The suites cover the proxy, raw TLS client, serial connection, disk cache, page pack, cold login path, skip logic, settings audit, log redaction, and modem download handoff.
 
 ## Privacy
 
@@ -170,6 +169,7 @@ no cookie values.
 | 3.8 | Session priming before the click. |
 | 3.9 | Priming deleted, the click is the first attempt on every start, and the login page keeps its own cookies so the click's first submit carries the session. |
 | 4.0 | The saved login read says why it came back empty and asks again; the click waits for the page's script to be ready; one more click if nothing happens; the silent post-click check cut from 20 s to 4.5 s. |
+| 4.1 | Captures modem file responses and saves them instead of letting the WebView drop them. |
 
 ## What is not in this repository
 
