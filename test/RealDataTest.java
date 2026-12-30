@@ -301,6 +301,62 @@ public class RealDataTest {
         check("firmware DSL identity fields", "Up".equals(fw.linkStatus)
                 && "VDSL2".equals(fw.modulationType) && "17a".equals(fw.profile)
                 && fw.uptimeSec == 3723, fw.linkStatus + "/" + fw.profile);
+        // Phone regression 4.3.6: firmware values live in input value attributes and in
+        // script-filled empty cells, so flattened text saw labels back-to-back and shifted.
+        String inputDsl = "<table>"
+                + "<tr><td>Link Status</td><td><input readonly value='Up'></td></tr>"
+                + "<tr><td>Modulation Type</td><td><input readonly value='VDSL2'></td></tr>"
+                + "<tr><td>Actual Rate(Up/Down)</td><td><input readonly value='3100/25000 kbps'></td></tr>"
+                + "<tr><td>Profile</td><td><input readonly value='17a'></td></tr>"
+                + "<tr><td>Showtime Start</td><td><input readonly value='0 h 18 min 2 s'></td></tr>"
+                + "<tr><td>LinkEncap</td><td><input readonly value='G.993.2_Annex_K_PTM'></td></tr></table>";
+        RealData.DslSnapshot inDsl = RealData.parseDslHtml(inputDsl, now,
+                RealData.Source.ROUTER_PAGE);
+        check("input-value DSL not shifted", "Up".equals(inDsl.linkStatus)
+                && "VDSL2".equals(inDsl.modulationType) && inDsl.downKbps == 25000.0
+                && "17a".equals(inDsl.profile) && inDsl.uptimeSec == 1082,
+                inDsl.linkStatus + "/" + inDsl.modulationType + "/" + inDsl.downKbps);
+        String scriptDsl = "<table>"
+                + "<tr><td>Link Status</td><td id='Frm_LinkStatus'></td></tr>"
+                + "<tr><td>Modulation Type</td><td id='Frm_Modulation'></td></tr>"
+                + "<tr><td>Actual Rate(Up/Down)</td><td id='Frm_ActualRate'></td></tr>"
+                + "<tr><td>Data Path(Up/Down)</td><td id='Frm_DataPath'></td></tr>"
+                + "<tr><td>Interleave Depth(Up/Down)</td><td id='Frm_Depth'></td></tr></table>"
+                + "<script>Transfer_meaning('Frm_LinkStatus','Up');"
+                + "Transfer_meaning('Frm_Modulation','VDSL2');"
+                + "Transfer_meaning('Frm_ActualRate','3200/26000 kbps');"
+                + "Transfer_meaning('Frm_DataPath','Interleaved/Interleaved');"
+                + "Transfer_meaning('Frm_Depth','8/64');</script>";
+        RealData.DslSnapshot scDsl = RealData.parseDslHtml(scriptDsl, now,
+                RealData.Source.ROUTER_PAGE);
+        check("script-filled DSL not shifted", "Up".equals(scDsl.linkStatus)
+                && "VDSL2".equals(scDsl.modulationType) && scDsl.downKbps == 26000.0
+                && "Interleaved/Interleaved".equals(scDsl.dataPath)
+                && scDsl.interleaveDepthDown == 64,
+                scDsl.linkStatus + "/" + scDsl.dataPath);
+        String labelsOnly = "<table><tr><td>Link Status</td><td></td></tr>"
+                + "<tr><td>Modulation Type</td><td></td></tr>"
+                + "<tr><td>Actual Rate(Up/Down)</td><td></td></tr>"
+                + "<tr><td>Profile</td><td></td></tr>"
+                + "<tr><td>Showtime Start</td><td></td></tr>"
+                + "<tr><td>LinkEncap</td><td></td></tr></table>";
+        RealData.DslSnapshot labDsl = RealData.parseDslHtml(labelsOnly, now,
+                RealData.Source.ROUTER_PAGE);
+        check("known label never accepted as value", labDsl.linkStatus == null
+                && labDsl.modulationType == null && labDsl.profile == null
+                && labDsl.showtime == null && labDsl.downKbps == null,
+                labDsl.linkStatus + "/" + labDsl.modulationType);
+        String inputClients = "<div>WLAN Client Status</div><table>"
+                + "<tr><td>Client-1</td></tr>"
+                + "<tr><td>SSID</td><td><input readonly value='SyntheticNet'></td>"
+                + "<td>Name</td><td id='Frm_Name1'></td></tr>"
+                + "<tr><td>IPv4 Address</td><td><input readonly value='192.168.1.70'></td>"
+                + "<td>MAC Address</td><td><input readonly value='02:00:00:00:00:70'></td></tr></table>"
+                + "<script>Transfer_meaning('Frm_Name1','Synthetic Tablet');</script>";
+        List<RealData.LanDevice> inClients = RealData.parseDevicesHtml(inputClients);
+        check("input/script client values parsed", inClients.size() == 1
+                && "Synthetic Tablet".equals(inClients.get(0).hostname)
+                && inClients.get(0).mac.endsWith(":70"), "size=" + inClients.size());
         RealData.DslSnapshot missingPair = RealData.parseDslHtml(
                 "<table><tr><td>Actual Rate(Up/Down)</td><td>--</td></tr>"
                         + "<tr><td>Noise Margin(Up/Down)</td><td>9/8 dB</td></tr></table>",
@@ -370,8 +426,8 @@ public class RealDataTest {
                 if (path.contains("status_wlan_client")) return page(clientBlocks);
                 return new LegacyTlsProxy.Page(404, "missing", "HTTP 404", false);
             }
-        }, Arrays.asList("/getpage.gch?pid=4001&nextpage=status_dsl_link_t.gch",
-                "/logout.gch", "/getpage.gch?pid=1&nextpage=status_wlan_client_t.gch&token=secret"), now);
+        }, Arrays.asList("/logout.gch",
+                "/getpage.gch?pid=1&nextpage=status_wlan_client_t.gch&token=secret"), now);
         check("depth-two DSL and clients discovered", deep.dsl != null && deep.dsl.downKbps == 24000.0
                 && deep.devices != null && deep.devices.devices.size() == 2,
                 deep.message);
@@ -383,6 +439,71 @@ public class RealDataTest {
         check("safe status path rejects external and js",
                 RealData.safeStatusPath("https://example.invalid/status_dsl_t.gch", "DSL") == null
                 && RealData.safeStatusPath("javascript:status_dsl_t.gch", "DSL") == null, "rejected");
+
+        // Slow page: hard per-page deadline, discovery moves on instead of hanging.
+        long slowStart = System.currentTimeMillis();
+        RealData.Discovery slow = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                if (path.contains("status_dsl")) {
+                    try { Thread.sleep(5000); } catch (InterruptedException e) { }
+                    return page(firmwareDsl);
+                }
+                if ("/".equals(path)) return page(
+                        "<a href='/getpage.gch?pid=3001&nextpage=status_dsl_link_t.gch'>DSL</a>");
+                return new LegacyTlsProxy.Page(404, "missing", "HTTP 404", false);
+            }
+        }, null, now, 300L, null, null);
+        check("slow page times out and discovery returns",
+                slow.timedOutPages >= 1 && System.currentTimeMillis() - slowStart < 4000,
+                "timedOut=" + slow.timedOutPages);
+        // Cancel flag stops between pages.
+        final java.util.concurrent.atomic.AtomicBoolean cancelFlag =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        RealData.Discovery cancelled = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) { return page(firmwareDsl); }
+        }, null, now, 1000L, null, new RealData.CancelFlag() {
+            public boolean cancelled() { return cancelFlag.get(); }
+        });
+        check("cancel stops discovery", cancelled.cancelled && cancelled.readPages.isEmpty(),
+                cancelled.message);
+        // Depth three + onclick menu literals; action literals rejected.
+        final List<String> requested4 = new ArrayList<String>();
+        RealData.Discovery onclick = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                requested4.add(path);
+                if ("/".equals(path)) return page(
+                        "<div onclick=\"go('/getpage.gch?pid=2002&nextpage=status_local_t.gch')\">Local Network</div>"
+                        + "<div onclick=\"go('/getpage.gch?pid=9&nextpage=status_reboot_t.gch')\">Reboot</div>");
+                if (path.contains("status_local")) return page(
+                        "<div onclick=\"go('/getpage.gch?pid=3003&nextpage=status_wlan_t.gch')\">WLAN</div>");
+                if (path.contains("status_wlan_t")) return page(
+                        "<div onclick=\"go('/getpage.gch?pid=3002&nextpage=status_wlan_client_t.gch')\">Clients</div>");
+                if (path.contains("status_wlan_client")) return page(clientBlocks);
+                return new LegacyTlsProxy.Page(404, "missing", "HTTP 404", false);
+            }
+        }, null, now);
+        check("onclick depth-three clients discovered",
+                onclick.devices != null && onclick.devices.devices.size() == 2
+                        && !requested4.toString().contains("reboot"),
+                requested4.toString());
+        // Shifted snapshot from 4.3.6 is rejected, never shown as current.
+        RealData.SnapshotStore shiftedStore = new RealData.SnapshotStore(new File(dir, "shifted.tsv"));
+        boolean shiftedSaved = shiftedStore.addDsl(new RealData.DslSnapshot(now,
+                RealData.Source.ROUTER_PAGE, null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null, null, null, null, null, null,
+                null, null, null, null, "Modulation Type", "Actual Rate(Up/Down)", null,
+                "Showtime Start", "LinkEncap", null), now);
+        check("shifted DSL snapshot rejected", !shiftedSaved
+                && shiftedStore.latestDsl() == null, "rejected");
+        // Secret-named script/input values never enter visible text.
+        String secretPage = "<table><tr><td>Link Status</td><td id='Frm_LinkStatus'></td></tr></table>"
+                + "<input type='hidden' name='Frm_Logintoken' value='SECRETVALUE'>"
+                + "<script>Transfer_meaning('Frm_LinkStatus','Up');"
+                + "Transfer_meaning('Frm_WpaPsk','SECRETVALUE2');</script>";
+        check("secret values excluded from visible text",
+                !RealData.visibleText(secretPage).contains("SECRETVALUE")
+                        && "Up".equals(RealData.parseDslHtml(secretPage, now,
+                                RealData.Source.ROUTER_PAGE).linkStatus), "excluded");
 
         // Wavy progress geometry: 0/50/100, indeterminate sentinel, wave bounds.
         check("wavy 0/50/100 clamp", WavyProgressMath.clampFraction(0f) == 0f

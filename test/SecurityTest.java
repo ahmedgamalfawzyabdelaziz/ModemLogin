@@ -214,8 +214,9 @@ public class SecurityTest {
         check(main.contains("closeRouterPage();\n                discoverRouterData();")
                         && main.contains("p.loggedIn()")
                         && main.contains("routerState.isShown()")
-                        && main.contains("!discoveryBusy && !auditBusy && !diagBusy"),
-                "discovery shortcut closes to shell and waits for signed-in settled page");
+                        && main.contains("discoveryCancel.set(true)")
+                        && main.contains("إلغاء الاكتشاف"),
+                "discovery shortcut closes to shell, waits for signed-in settled page, cancels while busy");
         check(main.contains("topInset + (routerOpen ? dp(56) : 0)")
                         && main.contains("double-back must not exit the app")
                         && main.contains("taps must not leak to the router bar"),

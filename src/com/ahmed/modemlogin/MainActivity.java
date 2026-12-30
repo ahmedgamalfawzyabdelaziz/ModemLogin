@@ -139,6 +139,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private static int discoveryGeneration;
     private static int deleteGeneration;
     private static String discoveryMessage;
+    private static final java.util.concurrent.atomic.AtomicBoolean discoveryCancel =
+            new java.util.concurrent.atomic.AtomicBoolean();
     private boolean routerOpen;
     private boolean autofillPending;
     private boolean diagBusy;
@@ -527,10 +529,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             boolean ready = routerOpen && p != null && p.loggedIn()
                     && routerState.isShown() && !routerState.isStarting()
                     && !routerState.isLoading() && !routerState.isFailed()
-                    && !discoveryBusy && !auditBusy && !diagBusy;
+                    && !auditBusy && !diagBusy;
             routerDiscoverButton.setEnabled(ready);
             routerDiscoverButton.setAlpha(ready ? 1f : 0.45f);
-            routerDiscoverButton.setText(discoveryBusy ? "جارٍ الاكتشاف…" : "اكتشاف قراءة فقط");
+            routerDiscoverButton.setText(discoveryBusy ? "إلغاء الاكتشاف" : "اكتشاف قراءة فقط");
         }
     }
 
@@ -2235,7 +2237,15 @@ private void confirmClearCache() {
      * instead of guessing.
      */
     private void discoverRouterData() {
-        if (discoveryBusy || auditBusy || diagBusy) {
+        if (discoveryBusy) {
+            // The same button cancels: discovery stops between pages, session untouched.
+            discoveryCancel.set(true);
+            discoveryMessage = "جارٍ إلغاء الاكتشاف…";
+            refreshShellData();
+            refreshRouterBar();
+            return;
+        }
+        if (auditBusy || diagBusy) {
             discoveryMessage = "في فحص شغال دلوقتي؛ استنى لما يخلص وبعدين شغّل الاكتشاف.";
             refreshShellData();
             refreshRouterBar();
@@ -2252,6 +2262,7 @@ private void confirmClearCache() {
             return;
         }
         discoveryBusy = true;
+        discoveryCancel.set(false);
         final int generation = ++discoveryGeneration;
         final int deletesAtStart = deleteGeneration;
         discoveryMessage = "جارٍ قراءة صفحات الراوتر قراءة فقط…";
@@ -2265,7 +2276,26 @@ private void confirmClearCache() {
                             public LegacyTlsProxy.Page read(String path) {
                                 return p.readPageDiscovery(path);
                             }
-                        }, p.visitedPages(), now);
+                        }, p.visitedPages(), now, 15000L,
+                        new RealData.DiscoveryProgress() {
+                            public void onPage(final String name, final int done,
+                                               final int queued) {
+                                final MainActivity t = current != null ? current : MainActivity.this;
+                                t.runOnUiThread(new Runnable() {
+                                    public void run() {
+                                        if (generation != discoveryGeneration || !discoveryBusy)
+                                            return;
+                                        discoveryMessage = "بيقرأ " + name + "… ("
+                                                + (done + 1) + " من " + (done + queued)
+                                                + " صفحة كحد أقصى) — دوس إلغاء الاكتشاف لو عايز توقف.";
+                                        t.refreshShellData();
+                                    }
+                                });
+                            }
+                        },
+                        new RealData.CancelFlag() {
+                            public boolean cancelled() { return discoveryCancel.get(); }
+                        });
                 boolean saved = true;
                 if (deletesAtStart != deleteGeneration) {
                     saved = false;

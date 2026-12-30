@@ -12,23 +12,24 @@ import android.view.View;
  *
  * Determinate mode fills from the RTL start edge (right) with a sine wave whose
  * phase advances only while visible; indeterminate mode moves a wavy segment.
+ * There is deliberately NO track line under the wave: the background beneath it
+ * stays empty/transparent, and motion is time-based so it flows without jumps.
  * The percentage/status text always lives beside it in the UI, never inside it.
  * Animation stops when detached/hidden and when the system animator duration
  * scale is zero (reduced motion), leaving a static wave.
  */
 final class WavyProgressView extends View {
-    private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
     private float fraction = -1f; // -1 = indeterminate
     private float phase;
+    private long lastFrameMs;
     private boolean running;
 
     WavyProgressView(Context context, int trackColor, int fillColor) {
         super(context);
-        track.setStyle(Paint.Style.STROKE);
-        track.setStrokeCap(Paint.Cap.ROUND);
-        track.setColor(trackColor);
+        // trackColor is accepted for call-site compatibility but never drawn:
+        // no line under the wave, empty background beneath it.
         fill.setStyle(Paint.Style.STROKE);
         fill.setStrokeCap(Paint.Cap.ROUND);
         fill.setColor(fillColor);
@@ -94,10 +95,8 @@ final class WavyProgressView extends View {
         float amplitude = Math.max(1f, (height - stroke) / 2f);
         float wavelength = Math.max(28f, height * 2.4f);
         float midY = height / 2f;
-        track.setStrokeWidth(stroke);
         fill.setStrokeWidth(stroke);
-        // Track: quiet straight line behind the wave.
-        canvas.drawLine(stroke / 2f, midY, width - stroke / 2f, midY, track);
+        // No track line: nothing is drawn beneath the wave.
         float startX;
         float endX;
         if (fraction >= 0) {
@@ -112,15 +111,22 @@ final class WavyProgressView extends View {
         } else {
             float segment = width * 0.38f;
             float travel = width + segment;
-            float offset = ((phase * 90f) % travel);
+            float offset = (phase * 55f) % travel;
             endX = width - offset + segment / 2f;
             startX = endX - segment;
             drawWave(canvas, Math.max(stroke / 2f, startX),
                     Math.min(width - stroke / 2f, endX), midY, wavelength, amplitude);
         }
         if (running) {
-            phase += 0.12f;
-            postInvalidateDelayed(32);
+            long now = android.os.SystemClock.uptimeMillis();
+            if (lastFrameMs > 0) {
+                // Time-based phase: same speed at any frame rate, no jumps.
+                phase += (now - lastFrameMs) / 1000f * 3.6f;
+            }
+            lastFrameMs = now;
+            postInvalidateOnAnimation();
+        } else {
+            lastFrameMs = 0;
         }
     }
 

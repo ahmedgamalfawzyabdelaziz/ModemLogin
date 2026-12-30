@@ -597,9 +597,7 @@ public final class ShellUi {
             }
         });
         page.addView(router, spaced());
-        Button discover = ghostButton(data.busy ? "جارٍ الاكتشاف…" : "اكتشاف بيانات الراوتر قراءة فقط");
-        discover.setEnabled(!data.busy);
-        discover.setAlpha(data.busy ? 0.55f : 1f);
+        Button discover = ghostButton(data.busy ? "إلغاء الاكتشاف" : "اكتشاف بيانات الراوتر قراءة فقط");
         discover.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (listener != null) listener.onDiscoverRouter();
@@ -616,7 +614,8 @@ public final class ShellUi {
         LinearLayout page = pageBody(Page.LANDLINE,
                 "قيم DSL والأجهزة من صفحات الراوتر قراءة فقط — غير المقروء يظهر غير متاح.");
         if (data.message != null) page.addView(noteCard(data.message), spaced());
-        if (data.busy) page.addView(busyWave("جارٍ اكتشاف بيانات الراوتر قراءة فقط…"), spaced());
+        if (data.busy) page.addView(busyWave(data.message != null ? data.message
+                : "جارٍ اكتشاف بيانات الراوتر قراءة فقط…"), spaced());
 
         LinearLayout dslCard = card();
         dslCard.addView(cardTitle("الخط الأرضي وDSL"), matchWrap());
@@ -686,9 +685,7 @@ public final class ShellUi {
         }
         page.addView(devicesCard, spaced());
 
-        Button discover = primaryButton(data.busy ? "جارٍ الاكتشاف…" : "اكتشاف قراءة فقط");
-        discover.setEnabled(!data.busy);
-        discover.setAlpha(data.busy ? 0.55f : 1f);
+        Button discover = primaryButton(data.busy ? "إلغاء الاكتشاف" : "اكتشاف قراءة فقط");
         discover.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (listener != null) listener.onDiscoverRouter();

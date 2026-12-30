@@ -382,7 +382,7 @@ final class RealData {
         }
 
         synchronized boolean addDsl(DslSnapshot s, long nowMs) {
-            if (s == null || !s.hasAny() || s.source == null
+            if (s == null || !s.hasAny() || s.source == null || isShiftedDsl(s)
                     || s.source == Source.SYNTHETIC_FIXTURE || s.atMs <= 0
                     || s.atMs > nowMs + DAY_MS) return false;
             DslSnapshot latest = latestDsl();
@@ -606,7 +606,9 @@ final class RealData {
                         parseLong(f[20]), parseLong(f[21]), parseDouble(f[22]), parseDouble(f[23]),
                         parseLong(f[24]), parseLong(f[25]), unesc(f[26]), unesc(f[27]),
                         unesc(f[28]), unesc(f[29]), unesc(f[30]), unesc(f[31]));
-                if (s.hasAny() && s.source != Source.SYNTHETIC_FIXTURE) dsls.add(s);
+                // Pre-4.3.7 shifted snapshots (a label stored as a value) are dropped on
+                // load so they can never be shown as the current reading again.
+                if (s.hasAny() && !isShiftedDsl(s) && s.source != Source.SYNTHETIC_FIXTURE) dsls.add(s);
                 else corruptLines++;
             } else if ("V2".equals(f[0]) && f.length >= 4) {
                 List<LanDevice> devices = new ArrayList<LanDevice>();
@@ -647,6 +649,12 @@ final class RealData {
                 corruptLines++;
             }
         }
+    }
+
+    static boolean isShiftedDsl(DslSnapshot s) {
+        return s != null && (isKnownDslLabel(s.linkStatus) || isKnownDslLabel(s.modulationType)
+                || isKnownDslLabel(s.dataPath) || isKnownDslLabel(s.profile)
+                || isKnownDslLabel(s.showtime) || isKnownDslLabel(s.linkEncap));
     }
 
     // ------------------------------------------------------------------ parsers
@@ -767,6 +775,25 @@ final class RealData {
     private static Long pairUp(Long[] pair) { return pair == null ? null : pair[0]; }
     private static Long pairDown(Long[] pair) { return pair == null ? null : pair[1]; }
 
+    /** Every DSL label the firmware prints; one of these is never a value (phone shift bug). */
+    private static boolean isKnownDslLabel(String value) {
+        if (value == null) return false;
+        String v = value.trim().toLowerCase(Locale.ROOT).replaceAll("[:=]+$", "").trim();
+        String[] labels = {"link status", "modulation type", "actual rate(up/down)",
+                "actual rate (up/down)", "attainable rate(up/down)", "attainable rate (up/down)",
+                "noise margin(up/down)", "noise margin (up/down)", "line attenuation(up/down)",
+                "line attenuation (up/down)", "output power(up/down)", "output power (up/down)",
+                "data path(up/down)", "data path (up/down)", "data path",
+                "interleave depth(up/down)", "interleave depth (up/down)",
+                "interleave delay(up/down)", "interleave delay (up/down)",
+                "inp(up/down)", "inp (up/down)", "profile", "showtime start", "linkencap",
+                "crc errors(up/down)", "crc errors (up/down)", "fec errors(up/down)",
+                "fec errors (up/down)", "hec errors(up/down)", "hec errors (up/down)",
+                "dsl link information", "dsl connection status"};
+        for (String label : labels) if (v.equals(label)) return true;
+        return false;
+    }
+
     /** Value on the label's line or the next non-empty line (label cell, then value cell). */
     private static String labelledValue(String text, String... labels) {
         String[] lines = text.split("\n");
@@ -778,7 +805,9 @@ final class RealData {
                 if (low.equals(wanted)) {
                     for (int j = i + 1; j < lines.length; j++) {
                         String value = lines[j].trim();
-                        if (value.length() > 0) return value;
+                        if (value.length() == 0) continue;
+                        // Empty value cell: the next line is the next label, not a value.
+                        return isKnownDslLabel(value) ? null : value;
                     }
                     return null;
                 }
@@ -787,7 +816,7 @@ final class RealData {
                     if (next == ':' || next == '=' || next == ' ' || next == '\t') {
                         String value = line.substring(label.length()).replaceFirst("^[:=\\s]+", "")
                                 .trim();
-                        if (value.length() > 0) return value;
+                        if (value.length() > 0 && !isKnownDslLabel(value)) return value;
                     }
                 }
             }
@@ -1040,9 +1069,91 @@ final class RealData {
                 && (low.contains("frm_logintoken") || low.contains("logintoken_lua.lua"));
     }
 
+    /**
+     * Values the firmware fills by script into empty cells (Transfer_meaning and friends).
+     * Without these the flattened page is labels back-to-back and every value shifts a row —
+     * exactly what the user's phone showed in 4.3.6.
+     */
+    private static Map<String, String> scriptValues(String html) {
+        Map<String, String> out = new LinkedHashMap<String, String>();
+        String[] patterns = {
+            "(?is)Transfer_meaning\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*'((?:[^'\\\\]|\\\\.)*)'\\s*\\)",
+            "(?is)Transfer_meaning\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*\\)",
+            "(?is)getElementById\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)\\s*\\.\\s*(?:innerHTML|innerText|textContent|value)\\s*=\\s*'((?:[^'\\\\]|\\\\.)*)'",
+            "(?is)getElementById\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)\\s*\\.\\s*(?:innerHTML|innerText|textContent|value)\\s*=\\s*\"((?:[^\"\\\\]|\\\\.)*)\""};
+        for (String pattern : patterns) {
+            Matcher m = Pattern.compile(pattern).matcher(html);
+            while (m.find()) {
+                String value = m.group(2).replace("\\'", "'").replace("\\\"", "\"")
+                        .replace("\\/", "/").replace("\\n", " ").replace("\\\\", "\\").trim();
+                if (value.length() > 0 && value.length() <= 200
+                        && !isSecretName(m.group(1))) out.put(m.group(1), value);
+            }
+        }
+        return out;
+    }
+
+    private static boolean isSecretName(String name) {
+        if (name == null) return false;
+        String low = name.toLowerCase(Locale.ROOT);
+        return low.contains("token") || low.contains("password") || low.contains("passwd")
+                || low.contains("psk") || low.contains("secret") || low.contains("wpa_key")
+                || low.contains("wpakey") || low.contains("private");
+    }
+
+    private static String attrValue(String tag, String attr) {
+        Matcher m = Pattern.compile("(?is)\\b" + attr + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))")
+                .matcher(tag);
+        if (!m.find()) return null;
+        return m.group(1) != null ? m.group(1) : m.group(2) != null ? m.group(2) : m.group(3);
+    }
+
+    /** Put input/script values back into the markup so flattening keeps label/value pairing. */
+    private static String htmlWithValues(String html) {
+        Map<String, String> script = scriptValues(html);
+        String out = html;
+        Matcher inputs = Pattern.compile("(?is)<input\\b[^>]*>").matcher(out);
+        StringBuffer sb = new StringBuffer();
+        while (inputs.find()) {
+            String tag = inputs.group();
+            String type = attrValue(tag, "type");
+            String replacement = " ";
+            if (type == null || !(type.equalsIgnoreCase("hidden")
+                    || type.equalsIgnoreCase("password") || type.equalsIgnoreCase("button")
+                    || type.equalsIgnoreCase("submit") || type.equalsIgnoreCase("checkbox")
+                    || type.equalsIgnoreCase("radio") || type.equalsIgnoreCase("file"))) {
+                String value = attrValue(tag, "value");
+                String id = attrValue(tag, "id");
+                if (isSecretName(id) || isSecretName(attrValue(tag, "name"))) value = null;
+                if ((value == null || value.trim().length() == 0) && id != null)
+                    value = script.get(id);
+                if (value != null && value.trim().length() > 0)
+                    replacement = "\n" + value.trim() + "\n";
+            }
+            inputs.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        inputs.appendTail(sb);
+        out = sb.toString();
+        if (!script.isEmpty()) {
+            Matcher cells = Pattern.compile(
+                    "(?is)<(td|th|div|span|p)\\b[^>]*\\bid\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')[^>]*>\\s*</\\1>")
+                    .matcher(out);
+            sb = new StringBuffer();
+            while (cells.find()) {
+                String id = cells.group(2) != null ? cells.group(2) : cells.group(3);
+                String value = script.get(id);
+                cells.appendReplacement(sb, Matcher.quoteReplacement(
+                        value == null ? cells.group() : "\n" + value + "\n"));
+            }
+            cells.appendTail(sb);
+            out = sb.toString();
+        }
+        return out;
+    }
+
     static String visibleText(String html) {
         if (html == null) return "";
-        String text = html.replaceAll("(?is)<!--.*?-->", " ")
+        String text = htmlWithValues(html).replaceAll("(?is)<!--.*?-->", " ")
                 .replaceAll("(?is)<[^>]+style\\s*=\\s*[\"'][^\"']*display\\s*:\\s*none[^>]*>.*?</[^>]+>", " ")
                 .replaceAll("(?is)<script\\b.*?</script>", " ")
                 .replaceAll("(?is)<style\\b.*?</style>", " ")
@@ -1074,78 +1185,127 @@ final class RealData {
         LegacyTlsProxy.Page read(String path);
     }
 
+    interface DiscoveryProgress {
+        void onPage(String friendlyName, int done, int queued);
+    }
+
+    interface CancelFlag {
+        boolean cancelled();
+    }
+
     static final class Discovery {
         DslSnapshot dsl;
         DeviceSnapshot devices;
         final List<String> readPages = new ArrayList<String>();
         final List<String> unreadPages = new ArrayList<String>();
         boolean sessionDropped;
+        boolean cancelled;
+        int timedOutPages;
         String message;
     }
 
-    /**
-     * GET-only discovery over a strict allowlist. It follows only explicit hrefs whose visible
-     * label or page name is a status label (Internet, Local Network, DSL, WLAN/LAN client,
-     * status), to depth two, preserving a numeric pid but dropping every other query parameter.
-     * Action words in the label, page name, or query reject the link outright. Pages the user
-     * actually visited are re-read only when they pass that same strict status test. If the home
-     * page cannot be read or returns the login document, discovery stops and saves nothing.
-     */
     static Discovery discover(PageReader reader, List<String> visited, long nowMs) {
+        return discover(reader, visited, nowMs, 15000L, null, null);
+    }
+
+    /**
+     * GET-only discovery over a strict allowlist, prioritised so DSL/client pages come first:
+     * pages the user actually visited, then the home page's status links (href or onclick
+     * literals), to depth three and at most twelve pages, stopping as soon as both DSL and
+     * devices are read. Each page has a hard deadline and the whole run can be cancelled, so
+     * one slow firmware page cannot hang discovery; a timed-out read is abandoned without
+     * touching the signed-in session (discovery reads never write cookies back).
+     */
+    static Discovery discover(final PageReader reader, List<String> visited, long nowMs,
+                              long pageTimeoutMs, DiscoveryProgress progress,
+                              CancelFlag cancel) {
         Discovery result = new Discovery();
         if (reader == null) {
             result.message = "لسه ما اتصلتش بالراوتر. افتح صفحة الراوتر وسجّل الدخول الأول.";
             return result;
         }
-        List<String[]> queue = new ArrayList<String[]>(); // path, depth
+        List<String[]> queue = new ArrayList<String[]>(); // path, depth, score
         Set<String> queued = new LinkedHashSet<String>();
-        enqueue(queue, queued, "/", 0);
-        // Documented pages next, so a cap can never starve them.
-        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=status_wan_t.gch", 1);
-        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_dhcp_t.gch", 1);
-        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_wlan_statistics_t.gch", 1);
         if (visited != null) {
             for (String path : visited) {
                 String safe = safeStatusPath(path, "");
-                if (safe != null) enqueue(queue, queued, safe, 1);
+                if (safe != null) enqueue(queue, queued, safe, 1, 100 + statusScore(safe, ""));
             }
         }
+        enqueue(queue, queued, "/", 0, 90);
+        // Documented fallbacks last, so they can never starve the real status pages.
+        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=status_wan_t.gch", 1, 5);
+        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_dhcp_t.gch", 1, 4);
+        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_wlan_statistics_t.gch", 1, 3);
         Map<String, LanDevice> devices = new LinkedHashMap<String, LanDevice>();
         DslSnapshot bestDsl = null;
-        for (int i = 0; i < queue.size() && i < 16; i++) {
-            String path = queue.get(i)[0];
-            int depth = Integer.parseInt(queue.get(i)[1]);
-            LegacyTlsProxy.Page page;
-            try {
-                page = reader.read(path);
-            } catch (Exception e) {
-                result.unreadPages.add(shortName(path));
-                if ("/".equals(path)) break;
-                continue;
-            }
-            if (page == null || !page.ok() || page.body == null || hasSessionError(page.body)) {
-                result.unreadPages.add(shortName(path));
-                if ("/".equals(path)) break;
-                continue;
-            }
-            if (isLoginDocument(page.body)) {
-                result.sessionDropped = true;
-                result.unreadPages.add(shortName(path));
-                break;
-            }
-            result.readPages.add(shortName(path));
-            if (depth < 2) {
-                for (String linked : linkedStatusPages(page.body)) {
-                    if (queue.size() >= 16) break;
-                    enqueue(queue, queued, linked, depth + 1);
+        java.util.concurrent.ExecutorService exec =
+                java.util.concurrent.Executors.newSingleThreadExecutor(
+                        new java.util.concurrent.ThreadFactory() {
+                            public Thread newThread(Runnable r) {
+                                Thread t = new Thread(r, "discovery-read");
+                                t.setDaemon(true);
+                                return t;
+                            }
+                        });
+        int done = 0;
+        try {
+            while (!queue.isEmpty() && done < 12) {
+                if (cancel != null && cancel.cancelled()) { result.cancelled = true; break; }
+                Collections.sort(queue, new Comparator<String[]>() {
+                    public int compare(String[] a, String[] b) {
+                        return Integer.parseInt(b[2]) - Integer.parseInt(a[2]);
+                    }
+                });
+                String[] entry = queue.remove(0);
+                final String path = entry[0];
+                int depth = Integer.parseInt(entry[1]);
+                if (progress != null) progress.onPage(friendlyPageName(path), done, queue.size() + 1);
+                LegacyTlsProxy.Page page = null;
+                java.util.concurrent.Future<LegacyTlsProxy.Page> future =
+                        exec.submit(new java.util.concurrent.Callable<LegacyTlsProxy.Page>() {
+                            public LegacyTlsProxy.Page call() { return reader.read(path); }
+                        });
+                try {
+                    page = future.get(Math.max(1L, pageTimeoutMs),
+                            java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (java.util.concurrent.TimeoutException e) {
+                    future.cancel(true);
+                    result.timedOutPages++;
+                    result.unreadPages.add(shortName(path));
+                    done++;
+                    continue;
+                } catch (Exception e) {
+                    result.unreadPages.add(shortName(path));
+                    done++;
+                    continue;
+                }
+                done++;
+                if (page == null || !page.ok() || page.body == null || hasSessionError(page.body)) {
+                    result.unreadPages.add(shortName(path));
+                    continue;
+                }
+                if (isLoginDocument(page.body)) {
+                    result.sessionDropped = true;
+                    result.unreadPages.add(shortName(path));
+                    break;
+                }
+                result.readPages.add(shortName(path));
+                DslSnapshot parsed = parseDslHtml(page.body, nowMs, Source.ROUTER_PAGE);
+                if (parsed.hasAny() && (bestDsl == null
+                        || parsed.fieldCount() > bestDsl.fieldCount())) bestDsl = parsed;
+                for (LanDevice device : parseDevicesHtml(page.body))
+                    devices.put(device.key(), device);
+                if (bestDsl != null && bestDsl.downKbps != null && !devices.isEmpty()) break;
+                if (depth < 3) {
+                    for (String linked : linkedStatusPages(page.body)) {
+                        if (queue.size() + done >= 12) break;
+                        enqueue(queue, queued, linked, depth + 1, statusScore(linked, ""));
+                    }
                 }
             }
-            DslSnapshot parsed = parseDslHtml(page.body, nowMs, Source.ROUTER_PAGE);
-            // Most complete single page wins; fields are never merged across pages/times.
-            if (parsed.hasAny() && (bestDsl == null
-                    || parsed.fieldCount() > bestDsl.fieldCount())) bestDsl = parsed;
-            for (LanDevice device : parseDevicesHtml(page.body))
-                devices.put(device.key(), device);
+        } finally {
+            exec.shutdownNow();
         }
         if (result.sessionDropped) {
             result.dsl = null;
@@ -1157,22 +1317,39 @@ final class RealData {
         if (!devices.isEmpty())
             result.devices = new DeviceSnapshot(nowMs, Source.ROUTER_PAGE,
                     new ArrayList<LanDevice>(devices.values()));
-        if (result.dsl != null && result.devices != null) {
-            result.message = "اتقرأت بيانات الخط والأجهزة الحقيقية من صفحات الراوتر قراءة فقط.";
+        String slow = result.timedOutPages > 0
+                ? " وفي " + result.timedOutPages + " صفحة عدّت مهلتها واتخطّت." : "";
+        if (result.cancelled) {
+            result.message = "اتلغى الاكتشاف؛ اللي اتقرأ قبل الإلغاء بس هو اللي اتحفظ." + slow;
+        } else if (result.dsl != null && result.devices != null) {
+            result.message = "اتقرأت بيانات الخط والأجهزة الحقيقية من صفحات الراوتر قراءة فقط." + slow;
         } else if (result.dsl != null) {
-            result.message = "اتقرأت بيانات الخط الحقيقية، لكن قائمة الأجهزة لسه غير متاحة من صفحات الراوتر.";
+            result.message = "اتقرأت بيانات الخط الحقيقية، لكن قائمة الأجهزة لسه غير متاحة من صفحات الراوتر." + slow;
         } else if (result.devices != null) {
-            result.message = "اتقرأت قائمة الأجهزة الحقيقية، لكن بيانات الخط لسه غير متاحة من صفحات الراوتر.";
+            result.message = "اتقرأت قائمة الأجهزة الحقيقية، لكن بيانات الخط لسه غير متاحة من صفحات الراوتر." + slow;
         } else if (!result.readPages.isEmpty()) {
-            result.message = "اتقرأت صفحات الراوتر، لكن مفيش حقول DSL أو أجهزة معروفة فيها لسه؛ القيم غير متاحة ومش هنخمّنها.";
+            result.message = "اتقرأت صفحات الراوتر، لكن مفيش حقول DSL أو أجهزة معروفة فيها لسه؛ القيم غير متاحة ومش هنخمّنها." + slow;
         } else {
-            result.message = "ما اتقرأتش أي صفحة من الراوتر. تأكد إنك على واي فاي البيت ومسجّل الدخول.";
+            result.message = "ما اتقرأتش أي صفحة من الراوتر. تأكد إنك على واي فاي البيت ومسجّل الدخول." + slow;
         }
         return result;
     }
 
-    private static void enqueue(List<String[]> queue, Set<String> queued, String path, int depth) {
-        if (path != null && queued.add(path)) queue.add(new String[]{path, String.valueOf(depth)});
+    private static String friendlyPageName(String path) {
+        String low = path.toLowerCase(Locale.ROOT);
+        if (low.contains("dsl")) return "صفحة الخط DSL";
+        if (low.contains("client")) return "صفحة الأجهزة المتصلة";
+        if (low.contains("wlan")) return "صفحة الواي فاي";
+        if (low.contains("local") || low.contains("lan")) return "صفحة الشبكة المحلية";
+        if (low.contains("internet") || low.contains("wan")) return "صفحة الإنترنت";
+        if ("/".equals(path)) return "الصفحة الرئيسية للراوتر";
+        return "صفحة حالة الراوتر";
+    }
+
+    private static void enqueue(List<String[]> queue, Set<String> queued, String path, int depth,
+                                int score) {
+        if (path != null && queued.add(path))
+            queue.add(new String[]{path, String.valueOf(depth), String.valueOf(score)});
     }
 
     private static boolean hasSessionError(String body) {
@@ -1194,6 +1371,19 @@ final class RealData {
             String safe = safeStatusPath(href.trim().replace("&amp;", "&"), label);
             if (safe == null || !seen.add(safe)) continue;
             scored.add(new String[]{safe, String.valueOf(statusScore(safe, label))});
+        }
+        Matcher js = Pattern.compile(
+                "(?is)['\"]([^'\"]*(?:getpage\\.(?:gch|lua)|[A-Za-z0-9_\\-]+\\.(?:gch|lua))[^'\"]*)['\"]")
+                .matcher(html);
+        while (js.find()) {
+            String href = js.group(1).trim().replace("&amp;", "&");
+            String nameLow = href.toLowerCase(Locale.ROOT);
+            // Script literals get the strictest gate: status/client/dsl page names only.
+            if (!(nameLow.contains("status") || nameLow.contains("client")
+                    || nameLow.contains("dsl"))) continue;
+            String safe = safeStatusPath(href, "");
+            if (safe == null || !seen.add(safe)) continue;
+            scored.add(new String[]{safe, String.valueOf(statusScore(safe, ""))});
         }
         Collections.sort(scored, new Comparator<String[]>() {
             public int compare(String[] a, String[] b) {
@@ -1267,7 +1457,8 @@ final class RealData {
                 "save", "download", "export", "backup", "reset", "upgrade", "firmware",
                 "kick", "disconnect", "block", "enable", "disable", "toggle", "clear",
                 "release", "renew", "add_", "_add", "edit_", "_edit", "set_", "_set",
-                "config", "action="};
+                "config", "action=", "flush", "deauth", "factory", "restore", "wps",
+                "ping", "tracert", "diagnose_run"};
         for (String action : actions) if (low.contains(action)) return true;
         return false;
     }
