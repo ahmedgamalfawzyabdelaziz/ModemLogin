@@ -1,0 +1,171 @@
+name: Build ModemLogin (signed, no pagepack)
+
+# Phase 1 frozen pipeline: unit + mock-modem tests, then a signed APK.
+# There is deliberately NO pagepack secret: CI always builds the labelled
+# no-pagepack APK (build.sh puts the label in the file name, versionName and
+# build/build-info.txt). A with-pagepack build stays a local, manual build.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   MODEMLOGIN_KEYSTORE_BASE64    base64 of the release keystore file
+#   MODEMLOGIN_KEYSTORE_PASSWORD  keystore password
+#   MODEMLOGIN_KEY_ALIAS          signing key alias
+#   MODEMLOGIN_KEY_PASSWORD       key password
+# If any of them is missing the build fails explicitly; nothing here ever
+# generates a signing key.
+
+"on":
+  push:
+    branches: [phase1-foundation-ui]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: modemlogin-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BC_VERSION: "1.78.1"
+  BUILD_TOOLS_VERSION: "34.0.0"
+  PLATFORM: "android-34"
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK packages (build-tools 34.0.0, platform 34)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          [ -x "$SDKMANAGER" ] || { echo "::error::sdkmanager not found"; exit 1; }
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "build-tools;$BUILD_TOOLS_VERSION" "platforms;$PLATFORM"
+          echo "SDK=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+
+      # BouncyCastle is pinned to 1.78.1 and fetched from Maven Central, the
+      # official mirror named on bouncycastle.org. Integrity:
+      #   * All three jars are checked against the SHA-256 pins below,
+      #     verified 2026-12-30 against Maven Central's published .sha256
+      #     files for 1.78.1.
+      #   * The step also downloads Maven Central's own .sha256 checksum
+      #     file for every jar and verifies against it, failing if that
+      #     file is absent.
+      - name: Download BouncyCastle 1.78.1 from Maven Central (SHA-256 checked)
+        shell: bash
+        env:
+          BCPROV_SHA256: add5915e6acfc6ab5836e1fd8a5e21c6488536a8c1f21f386eeb3bf280b702d7
+          BCTLS_SHA256: 483bd1582d3957adfe100747f22c6da0ff9532d6464f9c454181f99bfa44e52b
+          BCUTIL_SHA256: d9fa56f97b0f761ce3bc8d9d74c5d7137a987bf5bd3abfe1003f9bafa45a1d2f
+        run: |
+          set -euo pipefail
+          LIB="$RUNNER_TEMP/bc-lib"
+          mkdir -p "$LIB"
+          BASE="https://repo.maven.apache.org/maven2/org/bouncycastle"
+          for artifact in bcprov-jdk18on bctls-jdk18on bcutil-jdk18on; do
+            jar="$artifact-$BC_VERSION.jar"
+            curl -fsSL --retry 3 -o "$LIB/$jar" "$BASE/$artifact/$BC_VERSION/$jar"
+            # Maven Central's published checksum; absent checksum = hard fail.
+            curl -fsSL --retry 3 -o "$LIB/$jar.sha256" \
+              "$BASE/$artifact/$BC_VERSION/$jar.sha256" \
+              || { echo "::error::no published .sha256 for $jar on Maven Central; refusing to build unverified"; exit 1; }
+            expected="$(tr -d '[:space:]' < "$LIB/$jar.sha256" | cut -c1-64)"
+            echo "$expected  $LIB/$jar" | sha256sum -c -
+          done
+          # Pinned SHA-256 values (see comment above).
+          echo "$BCPROV_SHA256  $LIB/bcprov-jdk18on-$BC_VERSION.jar" | sha256sum -c -
+          echo "$BCTLS_SHA256  $LIB/bctls-jdk18on-$BC_VERSION.jar" | sha256sum -c -
+          echo "$BCUTIL_SHA256  $LIB/bcutil-jdk18on-$BC_VERSION.jar" | sha256sum -c -
+          ls -l "$LIB"
+          echo "LIB=$LIB" >> "$GITHUB_ENV"
+
+      - name: Unit tests (no network)
+        shell: bash
+        run: bash test/run-tests.sh unit
+
+      - name: Mock-modem tests (loopback only)
+        shell: bash
+        run: bash test/run-tests.sh mock
+
+      - name: Decode signing keystore from secrets
+        shell: bash
+        env:
+          MODEMLOGIN_KEYSTORE_BASE64: ${{ secrets.MODEMLOGIN_KEYSTORE_BASE64 }}
+          MODEMLOGIN_KEYSTORE_PASSWORD: ${{ secrets.MODEMLOGIN_KEYSTORE_PASSWORD }}
+          MODEMLOGIN_KEY_ALIAS: ${{ secrets.MODEMLOGIN_KEY_ALIAS }}
+          MODEMLOGIN_KEY_PASSWORD: ${{ secrets.MODEMLOGIN_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "$MODEMLOGIN_KEYSTORE_BASE64" ]   || missing+=(MODEMLOGIN_KEYSTORE_BASE64)
+          [ -n "$MODEMLOGIN_KEYSTORE_PASSWORD" ] || missing+=(MODEMLOGIN_KEYSTORE_PASSWORD)
+          [ -n "$MODEMLOGIN_KEY_ALIAS" ]         || missing+=(MODEMLOGIN_KEY_ALIAS)
+          [ -n "$MODEMLOGIN_KEY_PASSWORD" ]      || missing+=(MODEMLOGIN_KEY_PASSWORD)
+          if [ "${#missing[@]}" -ne 0 ]; then
+            echo "::error::missing repository secrets: ${missing[*]} (no key is ever generated here)"
+            exit 1
+          fi
+          KEYSTORE_FILE="$RUNNER_TEMP/modemlogin-release.keystore"
+          printf '%s' "$MODEMLOGIN_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          [ -s "$KEYSTORE_FILE" ] || { echo "::error::decoded keystore is empty"; exit 1; }
+          echo "KEYSTORE_FILE=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+      - name: Build signed APK (no pagepack, labelled)
+        shell: bash
+        env:
+          KEY_ALIAS: ${{ secrets.MODEMLOGIN_KEY_ALIAS }}
+          MODEM_STOREPASS: ${{ secrets.MODEMLOGIN_KEYSTORE_PASSWORD }}
+          MODEM_KEYPASS: ${{ secrets.MODEMLOGIN_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # No PACK is set and no pagepack.mpk is in the repo, so build.sh
+          # labels this build no-pagepack in the APK name and versionName.
+          bash build.sh
+          cat build/build-info.txt
+          grep -q '^pagepack=no-pagepack$' build/build-info.txt \
+            || { echo "::error::CI build is not labelled no-pagepack"; exit 1; }
+
+      - name: Verify APK signature and print fingerprints
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(sed -n 's/^apk=//p' build/build-info.txt)"
+          [ -f "$APK" ] || { echo "::error::APK named in build-info.txt not found: $APK"; exit 1; }
+          "$SDK/build-tools/$BUILD_TOOLS_VERSION/apksigner" verify --verbose --print-certs "$APK"
+          echo "APK SHA-256:"
+          sha256sum "$APK"
+          sha256sum -c "$APK.sha256"
+          {
+            echo "### ModemLogin CI build"
+            echo
+            echo '```'
+            cat build/build-info.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Upload APK + SHA-256
+        uses: actions/upload-artifact@v4
+        with:
+          name: ModemLogin-no-pagepack-${{ github.sha }}
+          path: |
+            ${{ env.APK }}
+            ${{ env.APK }}.sha256
+            build/build-info.txt
+          if-no-files-found: error
+          retention-days: 30

@@ -2,8 +2,11 @@
 build/
 *.apk
 *.apk.idsig
+*.apk.sha256
 # never commit signing material
 keystore.jks
+*.jks
+*.keystore
 signing.env
 # test fixtures: local mock-server key material, regenerate with test/make-cert.sh
 test/srv.p12

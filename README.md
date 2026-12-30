@@ -4,7 +4,10 @@ A personal Android app that opens the admin page of one specific router, the ZTE
 inside the app itself. The router is at `192.168.1.1` and serves its page over HTTPS with TLS 1.0,
 which current Android versions refuse to negotiate, so no ordinary browser or WebView on the phone
 can open it at all. This app can, and it keeps the page usable: it fills the login form, signs in,
-and shows the router's own pages with nothing of its own on top.
+and shows the router's own pages. Since 4.2 the app opens on a five-page Arabic shell
+(Home, Landline, Diagnostics, Router Settings, Account) whose data is clearly labelled
+mock data for now; the original router page opens from a button on Home and Router
+Settings, and no router connection starts until that button is tapped.
 
 It is built for one person and one router. It is not a general router client and it will not work
 with a different model.
@@ -41,17 +44,21 @@ never appear in the log.
 
 ## What is in the app
 
-- One screen: the router's page, nothing else. The interface around it is Arabic and right to left.
+- Five Arabic RTL pages (Home, Landline, Diagnostics, Router Settings, Account), light and
+  dark following the system, teal/navy. Phase 1 data on those pages is synthetic and labelled
+  «بيانات تجريبية» (mock data) on every page; no WE account or DSL reading is wired up yet.
+- The original router page, unchanged in purpose, behind a «صفحة الراوتر» button on Home and
+  Router Settings. Back returns to the shell.
 - All controls sit behind one small corner menu, which holds: the saved login, connection details,
   a speed test, a network check, a read-only settings check, the cache controls, and the app's log.
-- A page pack is embedded in the APK: the login page's 40 static files (its CSS, scripts and
-  images, about 190 KB), so the login page draws immediately and can even render with the router
-  switched off.
+- A page pack can be embedded in the APK (the login page's static files), so the login page
+  draws immediately. Builds without one are labelled `no-pagepack` in the APK name and
+  versionName; the page then loads and caches from the router itself.
 - A disk cache for static files, so repeat visits do not touch the router.
 - A speed test that runs only when tapped, a network check (router, DNS, internet), and a settings
   check that reads the router's own pages and suggests improvements. The settings check never
   changes anything on the router.
-- A redacted, shareable log includes the build line `start version 4.1 (32)`, so you can identify the installed build.
+- A redacted, shareable log includes the build line `start version 4.2-no-pagepack (33)`, so you can identify the installed build.
 - Modem file responses are captured and saved locally. On Android 10 and later they go to Downloads; on earlier versions they go to the app-specific Downloads folder.
 - One permission: `android.permission.INTERNET`. No storage permission, location, or accounts.
 
@@ -88,18 +95,44 @@ There is no Gradle project. `build.sh` runs the five SDK tools directly: `aapt2`
 or Kotlin.
 
 ```
-export MODEM_STOREPASS='...'      # keystore password
-export MODEM_KEYPASS="$MODEM_STOREPASS"
-./build.sh                        # writes ModemLogin.apk
+export KEYSTORE_FILE=/path/to/keystore.jks   # existing release keystore
+export KEY_ALIAS='...'                       # signing key alias
+export MODEM_STOREPASS='...'                 # keystore password
+export MODEM_KEYPASS='...'                   # key password (no fallback)
+./build.sh                        # writes ModemLogin-<versionName>.apk + .sha256
 ```
 
-`build.sh` creates `keystore.jks` on first run if it is missing and signs with it. Keep the same
-keystore between releases, or Android will refuse to update the app in place. The keystore,
-`signing.env` and any password are git-ignored and are not part of this repository, and they never
-will be.
+### Signing
 
-The version line lives in `build.sh` (`--version-code` and `--version-name`). Bump the code for
-every release, so the APK upgrades in place and the log names the build honestly.
+`build.sh` **never generates a keystore or a key**. If `KEYSTORE_FILE` does not exist, or
+`KEY_ALIAS`, `MODEM_STOREPASS` or `MODEM_KEYPASS` is unset, or the alias does not open with the
+given store password, the build fails up front, before touching `build/`, and says exactly what is
+missing. Keep the same keystore between releases, or Android will refuse to update the app in
+place. The keystore, `signing.env` and any password are git-ignored and are not part of this
+repository, and they never will be.
+
+In GitHub Actions (`.github/workflows/build.yml`, on pushes to `phase1-foundation-ui` and manual
+dispatch) the same four inputs come from the repository secrets `MODEMLOGIN_KEYSTORE_BASE64`,
+`MODEMLOGIN_KEYSTORE_PASSWORD`, `MODEMLOGIN_KEY_ALIAS` and `MODEMLOGIN_KEY_PASSWORD`. There is no
+pagepack secret: CI always builds the labelled no-pagepack APK (see below), runs the unit and
+mock-modem suites first, verifies the signature with `apksigner`, prints the certificate SHA-256
+and the APK SHA-256, and uploads the APK with its `.sha256` file as an artifact.
+
+### Page pack labelling
+
+If `pagepack.mpk` (or `$PACK`) is present it is embedded and the build is labelled
+`with-pagepack`; if it is absent the build is labelled `no-pagepack`. The label appears in the APK
+file name, in `versionName` (for example `4.2-no-pagepack`), in `build/build-info.txt`, and on
+stdout, so a pack-less build can never be mistaken for a full one. `versionCode` is not changed by
+the label, so upgrades keep working either way. Setting `PACK` explicitly to a missing file is a
+hard failure rather than a silent no-pagepack build.
+
+Other knobs, all optional: `SDK` (else `$ANDROID_SDK_ROOT`/`$ANDROID_HOME`/`$HOME/sdk/android`),
+`LIB`, `BUILD_TOOLS_VERSION` (default `34.0.0`), `BT`, `PLATFORM` (default `android-34`),
+`ANDROID_JAR`, `API_VERSIONS_XML`, `VERSION_CODE`, `VERSION_NAME`, `OUTPUT_APK`, `JAVA_HOME`.
+BouncyCastle is pinned to 1.78.1: every jar in `$LIB` must report that version or the build fails.
+The version defaults live at the top of `build.sh`. Bump the code for every release, so the APK
+upgrades in place and the log names the build honestly.
 
 `api_check.py` verifies that every platform API the dex reaches exists at the app's minimum SDK
 (24), which is what catches accidental use of a newer API.
@@ -113,6 +146,19 @@ the login page, a refusal until that session is carried). `test/js/run.sh` runs 
 timing and its never-post-by-itself rule can be checked without a phone.
 
 The suites cover the proxy, raw TLS client, serial connection, disk cache, page pack, cold login path, skip logic, settings audit, log redaction, and modem download handoff.
+
+```
+LIB=/path/to/bc-jars test/run-tests.sh        # unit suites, no network
+LIB=/path/to/bc-jars test/run-tests.sh mock   # mock-modem suites, loopback only
+LIB=/path/to/bc-jars test/run-tests.sh all    # both
+LIB=/path/to/bc-jars test/run-tests.sh PackTest SerialTest   # named suites
+```
+
+`test/run-tests.sh` is the portable runner: it compiles the Android-free sources and the selected
+suites into a throwaway temp dir (nothing is written into the repository), generates the mock's
+self-signed cert there, starts `LegacyServer` per mock suite with the `-D` flags that suite
+documents, and exits non-zero if compilation or any suite fails — including a suite that prints
+`FAIL` but exits 0. It needs the same BouncyCastle 1.78.1 jars in `$LIB` as the build.
 
 ## Privacy
 
@@ -170,6 +216,7 @@ no cookie values.
 | 3.9 | Priming deleted, the click is the first attempt on every start, and the login page keeps its own cookies so the click's first submit carries the session. |
 | 4.0 | The saved login read says why it came back empty and asks again; the click waits for the page's script to be ready; one more click if nothing happens; the silent post-click check cut from 20 s to 4.5 s. |
 | 4.1 | Captures modem file responses and saves them instead of letting the WebView drop them. |
+| 4.2 | Phase 1 foundation: five-page Arabic RTL shell with labelled mock data (light/dark, teal/navy), original router page behind a button; loopback proxy now requires a per-process session secret, autofill/click limited to the confirmed login form, session cookies never cached, connection pool keyed by TLS identity; frozen build (never generates a signing key, no-pagepack labelled) with CI workflow and a portable test runner. New signing key: installing 4.2 over 4.1 requires uninstalling first, which clears the saved login. |
 
 ## What is not in this repository
 
