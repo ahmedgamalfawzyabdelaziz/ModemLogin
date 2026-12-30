@@ -199,6 +199,30 @@ public class SecurityTest {
                         && main.contains("lastExportAt"),
                 "diag restore, proxy race and export double-tap are guarded");
 
+        // User trap (4.3.3): router page opened but there was no visible way out to run
+        // read-only discovery. The bar must always offer a labelled exit above the page,
+        // splash and error card, and its discovery shortcut must close to the shell (where
+        // feedback is visible) only when a signed-in, settled page makes discovery safe.
+        check(main.contains("رجوع للوحة") && main.contains("buildRouterBar()")
+                        && main.contains("routerBar.setVisibility(routerOpen ? View.VISIBLE : View.GONE)")
+                        && main.contains("back.setMinHeight(dp(48))")
+                        && main.contains("setContentDescription(\"رجوع للوحة التطبيق من صفحة الراوتر\")"),
+                "router page always shows a labelled 48dp exit to the shell");
+        check(main.indexOf("buildRouterBar();") > main.indexOf("root.addView(shellRoot")
+                        && main.indexOf("buildRouterBar();") < main.indexOf("buildSheet();"),
+                "router bar layers above page/splash/error and below sheet/overlays");
+        check(main.contains("closeRouterPage();\n                discoverRouterData();")
+                        && main.contains("p.loggedIn()")
+                        && main.contains("routerState.isShown()")
+                        && main.contains("!discoveryBusy && !auditBusy && !diagBusy"),
+                "discovery shortcut closes to shell and waits for signed-in settled page");
+        check(main.contains("topInset + (routerOpen ? dp(56) : 0)")
+                        && main.contains("double-back must not exit the app")
+                        && main.contains("taps must not leak to the router bar"),
+                "bar does not cover page header; double-back and overlay taps are guarded");
+        check(main.contains("recreation during a start must not leave a blank page"),
+                "recreation during router start still shows loading with a visible exit");
+
         System.out.println(bad == 0 ? "ALL SECURITY TESTS PASSED" : bad + " FAILED");
         if (bad != 0) System.exit(1);
     }

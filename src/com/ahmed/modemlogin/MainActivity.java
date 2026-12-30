@@ -120,6 +120,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
     private ShellUi shell;
     private View shellRoot;
+    private View routerBar;
+    private TextView routerDiscoverButton;
+    private int topInset;
+    private long lastRouterCloseAt;
     // Process-wide: recreation must not create a second store/discovery racing the first.
     private static RealData.SnapshotStore snapshots;
     private static boolean discoveryBusy;
@@ -220,6 +224,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
                 routerState.pageStarted();
                 credRetried = false;
+                refreshRouterBar();
             }
 
             @Override
@@ -368,15 +373,17 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         root.addView(shellRoot, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        buildRouterBar();
         buildSheet();
         buildDiagnostics();
         buildLog();
 
         root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                web.setPadding(0, insets.getSystemWindowInsetTop(), 0, 0);
-                if (shellRoot != null) shellRoot.setPadding(0, insets.getSystemWindowInsetTop(),
+                topInset = insets.getSystemWindowInsetTop();
+                if (shellRoot != null) shellRoot.setPadding(0, topInset,
                         0, insets.getSystemWindowInsetBottom());
+                refreshRouterBar();
                 return insets;
             }
         });
@@ -405,6 +412,77 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         t.setClickable(true);
         t.setFocusable(true);
         return t;
+    }
+
+    /**
+     * Always-visible exit from the original router page. It sits above the WebView, splash and
+     * error card, but below the settings sheet and diagnostics/log overlays. Leaving only hides
+     * the page: the proxy session stays signed in, so read-only discovery can run right after.
+     */
+    private void buildRouterBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(col(R.color.card));
+        bar.setPadding(dp(8), dp(4), dp(8), dp(4));
+        bar.setElevation(dp(6));
+        bar.setVisibility(View.GONE);
+
+        TextView back = pill("رجوع للوحة", R.drawable.btn_primary, R.color.accent_ink);
+        back.setContentDescription("رجوع للوحة التطبيق من صفحة الراوتر");
+        back.setMinHeight(dp(48));
+        back.setPadding(dp(14), 0, dp(14), 0);
+        back.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { closeRouterPage(); }
+        });
+        bar.addView(back, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
+
+        TextView title = new TextView(this);
+        title.setText("صفحة الراوتر");
+        title.setTextSize(16);
+        title.setTextColor(col(R.color.text));
+        title.setGravity(Gravity.CENTER);
+        bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1f));
+
+        routerDiscoverButton = pill("اكتشاف قراءة فقط", R.drawable.btn_ghost, R.color.text);
+        routerDiscoverButton.setContentDescription("الرجوع للوحة وتشغيل اكتشاف بيانات الراوتر قراءة فقط");
+        routerDiscoverButton.setMinHeight(dp(48));
+        routerDiscoverButton.setPadding(dp(12), 0, dp(12), 0);
+        routerDiscoverButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!routerDiscoverButton.isEnabled()) return;
+                closeRouterPage();
+                discoverRouterData();
+            }
+        });
+        bar.addView(routerDiscoverButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
+
+        routerBar = bar;
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56), Gravity.TOP);
+        root.addView(routerBar, lp);
+    }
+
+    private void refreshRouterBar() {
+        if (routerBar == null) return;
+        routerBar.setVisibility(routerOpen ? View.VISIBLE : View.GONE);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) routerBar.getLayoutParams();
+        lp.topMargin = topInset;
+        routerBar.setLayoutParams(lp);
+        if (web != null) web.setPadding(0, topInset + (routerOpen ? dp(56) : 0), 0, 0);
+        if (routerDiscoverButton != null) {
+            LegacyTlsProxy p = proxy;
+            boolean ready = routerOpen && p != null && p.loggedIn()
+                    && routerState.isShown() && !routerState.isStarting()
+                    && !routerState.isLoading() && !routerState.isFailed()
+                    && !discoveryBusy && !auditBusy && !diagBusy;
+            routerDiscoverButton.setEnabled(ready);
+            routerDiscoverButton.setAlpha(ready ? 1f : 0.45f);
+            routerDiscoverButton.setText(discoveryBusy ? "جارٍ الاكتشاف…" : "اكتشاف قراءة فقط");
+        }
     }
 
     private void buildSheet() {
@@ -802,6 +880,7 @@ private void confirmClearCache() {
         errorCard.setVisibility(View.GONE);
         if (web != null) web.setVisibility(routerOpen ? View.VISIBLE : View.INVISIBLE);
         if (routerOpen) { autofillPending = false; autofill(); } else autofillPending = true;
+        refreshRouterBar();
         AppLog.i("app", "page shown");
         checkPackOnce();
     }
@@ -1204,6 +1283,7 @@ private void confirmClearCache() {
     private void buildDiagnostics() {
         FrameLayout overlay = new FrameLayout(this);
         overlay.setBackgroundColor(col(R.color.scrim));
+        overlay.setClickable(true); // taps must not leak to the router bar/buttons underneath
         overlay.setVisibility(View.GONE);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -1259,6 +1339,7 @@ private void confirmClearCache() {
     private void buildLog() {
         FrameLayout overlay = new FrameLayout(this);
         overlay.setBackgroundColor(col(R.color.scrim));
+        overlay.setClickable(true); // taps must not leak to the router bar/buttons underneath
         overlay.setVisibility(View.GONE);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -1612,6 +1693,7 @@ private void confirmClearCache() {
     private void openRouterPage() {
         routerOpen = true;
         if (shellRoot != null) shellRoot.setVisibility(View.GONE);
+        refreshRouterBar();
         switch (routerState.open()) {
             case SHOW_PAGE:
                 hideSplash();
@@ -1632,6 +1714,7 @@ private void confirmClearCache() {
                 break;
             case START:
             default:
+                showSplash(); // recreation during a start must not leave a blank page
                 startWork();
                 break;
         }
@@ -1639,10 +1722,13 @@ private void confirmClearCache() {
 
     private void closeRouterPage() {
         routerOpen = false;
+        lastRouterCloseAt = System.currentTimeMillis();
         hideSplash();
         web.setVisibility(View.INVISIBLE);
         errorCard.setVisibility(View.GONE);
         if (shellRoot != null) shellRoot.setVisibility(View.VISIBLE);
+        refreshRouterBar();
+        refreshShellData();
     }
 
     private void bindFileListener(LegacyTlsProxy p) {
@@ -1666,6 +1752,7 @@ private void confirmClearCache() {
         routerState.startBegan();
         routerOpen = true;
         if (shellRoot != null) shellRoot.setVisibility(View.GONE);
+        refreshRouterBar();
         failedState(false);
         showSplash();
         new Thread(new Runnable() {
@@ -1804,6 +1891,7 @@ private void confirmClearCache() {
 
     private void showError(int res) {
         routerState.failed(res);
+        refreshRouterBar();
         if (!routerOpen) return;
         failedState(true);
         errorText.setText(res);
@@ -2101,6 +2189,7 @@ private void confirmClearCache() {
         if (discoveryBusy || auditBusy || diagBusy) {
             discoveryMessage = "في فحص شغال دلوقتي؛ استنى لما يخلص وبعدين شغّل الاكتشاف.";
             refreshShellData();
+            refreshRouterBar();
             return;
         }
         final LegacyTlsProxy p = proxy;
@@ -2110,6 +2199,7 @@ private void confirmClearCache() {
                     ? "لسه ما اتصلتش بالراوتر أو ما سجّلتش الدخول. افتح صفحة الراوتر وسجّل الدخول الأول، وبعدين ارجع وشغّل الاكتشاف."
                     : "صفحة الراوتر لسه بتحمّل أو بتسجّل الدخول. استنى لما تفتح، وبعدين شغّل الاكتشاف.";
             refreshShellData();
+            refreshRouterBar();
             return;
         }
         discoveryBusy = true;
@@ -2117,6 +2207,7 @@ private void confirmClearCache() {
         final int deletesAtStart = deleteGeneration;
         discoveryMessage = "جارٍ قراءة صفحات الراوتر قراءة فقط…";
         refreshShellData();
+        refreshRouterBar();
         new Thread(new Runnable() {
             public void run() {
                 final long now = System.currentTimeMillis();
@@ -2148,6 +2239,7 @@ private void confirmClearCache() {
                         discoveryBusy = false;
                         discoveryMessage = message;
                         target.refreshShellData();
+                        target.refreshRouterBar();
                     }
                 });
             }
@@ -2207,6 +2299,7 @@ private void confirmClearCache() {
             return;
         }
         if (routerOpen) { closeRouterPage(); return; }
+        if (System.currentTimeMillis() - lastRouterCloseAt < 500) return; // double-back must not exit the app
         if (shell != null && shell.state() == ShellUi.State.LOADING) {
             shell.setState(ShellUi.State.CONTENT);
             return;
@@ -2233,6 +2326,7 @@ private void confirmClearCache() {
         super.onResume();
         current = this;
         refreshShellData();
+        refreshRouterBar();
     }
 
     @Override
