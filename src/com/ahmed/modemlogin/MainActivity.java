@@ -2294,6 +2294,7 @@ private void confirmClearCache() {
         if (discoveryBusy) {
             // The same button cancels: discovery stops between pages, session untouched.
             discoveryCancel.set(true);
+            if (proxy != null) proxy.cancelDiscovery();
             discoveryMessage = "جارٍ إلغاء الاكتشاف…";
             refreshShellData();
             refreshRouterBar();
@@ -2324,6 +2325,61 @@ private void confirmClearCache() {
         discoveryBusy = true;
         discoveryCancel.set(false);
         p.beginDiscovery();
+        captureRouterDom(p);
+    }
+
+    /**
+     * Snapshot of the page the user is already signed in to, read from the live DOM:
+     * no extra request, no token/Referer replay. Secret inputs and scripts are removed
+     * inside the page before anything returns; values script wrote into inputs are
+     * synced first, which is exactly what the raw HTML was missing.
+     */
+    private void captureRouterDom(final LegacyTlsProxy p) {
+        if (web == null) { startDiscovery(p, null); return; }
+        final boolean[] done = { false };
+        String script = "(function(){try{"
+                + "var live=document.querySelectorAll('input,select,textarea');"
+                + "var c=document.documentElement.cloneNode(true);"
+                + "var cl=c.querySelectorAll('input,select,textarea');"
+                + "for(var i=Math.min(live.length,cl.length)-1;i>=0;i--){"
+                + "var n=((live[i].name||'')+' '+(live[i].id||'')).toLowerCase();"
+                + "if(/password|passwd|token|session|pppoe|serial|secret/.test(n)"
+                + "||live[i].type==='password'){cl[i].remove();continue;}"
+                + "if(live[i].tagName==='SELECT'){cl[i].setAttribute('data-value',live[i].value);"
+                + "for(var j=0;j<cl[i].options.length;j++)"
+                + "cl[i].options[j].selected=(j===live[i].selectedIndex);}"
+                + "else if(live[i].tagName==='TEXTAREA'){cl[i].textContent=live[i].value;}"
+                + "else{cl[i].setAttribute('value',live[i].value);}}"
+                + "var x=c.querySelectorAll('script,iframe,object,embed,link');"
+                + "for(var k=0;k<x.length;k++)x[k].remove();"
+                + "return c.outerHTML.slice(0,400000);}catch(e){return '';}})()";
+        try {
+            web.evaluateJavascript(script, new ValueCallback<String>() {
+                public void onReceiveValue(String value) {
+                    if (done[0]) return;
+                    done[0] = true;
+                    String dom = null;
+                    try {
+                        Object parsed = new org.json.JSONTokener(value).nextValue();
+                        if (parsed instanceof String && ((String) parsed).length() > 0)
+                            dom = (String) parsed;
+                    } catch (Exception ignored) { }
+                    if (discoveryCancel.get()) {
+                        discoveryBusy = false;
+                        discoveryMessage = "اتلغى الاكتشاف.";
+                        refreshShellData();
+                        refreshRouterBar();
+                        return;
+                    }
+                    startDiscovery(p, dom);
+                }
+            });
+        } catch (Exception e) {
+            if (!done[0]) { done[0] = true; startDiscovery(p, null); }
+        }
+    }
+
+    private void startDiscovery(final LegacyTlsProxy p, final String domHtml) {
         final int generation = ++discoveryGeneration;
         final int deletesAtStart = deleteGeneration;
         discoveryMessage = "جارٍ قراءة صفحات الراوتر قراءة فقط…";
@@ -2334,7 +2390,13 @@ private void confirmClearCache() {
                 final long now = System.currentTimeMillis();
                 final RealData.Discovery result = RealData.discover(
                         new RealData.PageReader() {
+                            private boolean domUsed;
                             public LegacyTlsProxy.Page read(String path) {
+                                if (!domUsed && domHtml != null && domHtml.length() > 0
+                                        && "/".equals(path)) {
+                                    domUsed = true;
+                                    return new LegacyTlsProxy.Page(200, domHtml, null, true);
+                                }
                                 return p.readPageDiscovery(path);
                             }
                         }, p.visitedPages(), now, 15000L,
@@ -2390,7 +2452,7 @@ private void confirmClearCache() {
                 });
             }
         }).start();
-    }
+        }
 
     private void exportSnapshots() {
         if (snapshots == null || snapshots.count() == 0) return;

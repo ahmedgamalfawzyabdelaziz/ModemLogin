@@ -277,6 +277,73 @@ public class LegacyTlsProxy {
     private volatile String sessionTokenName;
     private volatile String sessionTokenValue;
     private volatile String discoveryReferer = "/";
+    /** Exact visited path incl. token, memory only; trace/export see safe path + key names. */
+    private final java.util.Map<String, String> exactVisited =
+            new LinkedHashMap<String, String>();
+    private volatile boolean discoveryRetryUsed;
+    /** Hard total deadline per request chain; socket timeouts shrink to what remains. */
+    private final ThreadLocal<Long> deadlineAt = new ThreadLocal<Long>();
+    private final ThreadLocal<Socket> activeSocket = new ThreadLocal<Socket>();
+    private final ThreadLocal<Boolean> discoveryThread = new ThreadLocal<Boolean>();
+    private final java.util.Set<Socket> activeSockets =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<Socket>());
+    static final long DOCUMENT_DEADLINE_MS = 30000L;
+    static final long DISCOVERY_DEADLINE_MS = 15000L;
+
+    private long remainingMs() {
+        Long d = deadlineAt.get();
+        return d == null ? Long.MAX_VALUE : d - System.currentTimeMillis();
+    }
+    private void checkDeadline() throws IOException {
+        long left = remainingMs();
+        if (left <= 0) throw new IOException("deadline exceeded");
+        Socket sk = activeSocket.get();
+        if (sk != null && !sk.isClosed())
+            sk.setSoTimeout((int) Math.max(1, Math.min(READ_TIMEOUT_MS, left)));
+    }
+    /** Cancel discovery for real: close upstream sockets so reads die and the permit frees. */
+    public void cancelDiscovery() {
+        synchronized (activeSockets) {
+            for (Socket sk : new java.util.ArrayList<Socket>(activeSockets)) {
+                try { sk.close(); } catch (IOException ignored) { }
+            }
+        }
+    }
+    /** Exact replay only when the query carries routing + token/session keys, never actions. */
+    static boolean exactReplaySafe(String path) {
+        if (path == null) return false;
+        int q = path.indexOf('?');
+        if (q < 0) return true;
+        for (String part : path.substring(q + 1).split("&")) {
+            String name = part.split("=", 2)[0].toLowerCase(Locale.ROOT);
+            if (!(name.equals("pid") || name.equals("nextpage") || name.equals("page")
+                    || name.equals("subpage") || name.contains("token")
+                    || name.contains("session"))) return false;
+        }
+        return true;
+    }
+
+    String sessionKeyNames(String path) {
+        StringBuilder out = new StringBuilder();
+        synchronized (discoveryCookies) {
+            for (String k : discoveryCookies.keySet()) {
+                if (out.length() > 0) out.append(',');
+                out.append("cookie:").append(k);
+            }
+        }
+        if (path != null) {
+            int q = path.indexOf('?');
+            if (q >= 0) for (String part : path.substring(q + 1).split("&")) {
+                String name = part.split("=", 2)[0];
+                String low = name.toLowerCase(Locale.ROOT);
+                if (low.contains("token") || low.contains("session")) {
+                    if (out.length() > 0) out.append(',');
+                    out.append("query:").append(name);
+                }
+            }
+        }
+        return out.length() == 0 ? "none" : out.toString();
+    }
 
     public LegacyTlsProxy(String host, int tlsPort, int plainPort, List<TlsConnector> connectors, Listener listener) {
         this.host = host;
@@ -383,6 +450,7 @@ public class LegacyTlsProxy {
         /** Redacted content-type category only (html/text/other/unknown), never raw parameters. */
         final String contentType;
         boolean sessionRetried;
+        String sessionKeys = "none";
         /** The cookies this response set, name to value. The login page is what hands the session out. */
         final Map<String, String> cookies;
         Page(int status, String body, String why, boolean ok) {
@@ -418,32 +486,48 @@ public class LegacyTlsProxy {
      * it, so a status page cannot corrupt the live WebView session.
      */
     public Page readPageDiscovery(String path) {
-        Page page = readPage(withSessionToken(path), true, true, discoveryReferer);
-        if (page != null && page.body != null && hasSessionErrorDocument(page.body)
-                && !"/".equals(path)) {
-            // ZTE binds some status pages to a rotating _sessionTOKEN/SID and to the
-            // navigation order. Refresh once from home (a safe GET), capture the new
-            // cookie/token in memory, then retry the same safe page exactly once.
-            Page home = readPage(withSessionToken("/"), true, true, "/");
-            if (home != null && home.body != null) captureSessionToken(home.body);
-            Page retry = readPage(withSessionToken(path), true, true, "/");
-            if (retry != null) {
-                retry.sessionRetried = true;
-                if (retry.body != null && !hasSessionErrorDocument(retry.body)) {
-                    discoveryReferer = path;
-                    return retry;
+        String exact;
+        synchronized (exactVisited) { exact = exactVisited.get(path); }
+        String target = exact != null ? exact : path;
+        long previous = deadlineAt.get() == null ? 0 : deadlineAt.get();
+        deadlineAt.set(System.currentTimeMillis() + DISCOVERY_DEADLINE_MS);
+        discoveryThread.set(Boolean.TRUE);
+        try {
+            Page page = readPage(target, true, true, discoveryReferer);
+            if (page != null) page.sessionKeys = sessionKeyNames(target);
+            if (page != null && page.body != null && hasSessionErrorDocument(page.body)
+                    && !"/".equals(path) && !discoveryRetryUsed
+                    && remainingMs() > 3000) {
+                // One changed-variable retry per run, not four identical ones: refresh
+                // home for fresh cookie/token, then retry with the token appended.
+                discoveryRetryUsed = true;
+                Page home = readPage("/", true, true, "/");
+                if (home != null && home.body != null) captureSessionToken(home.body);
+                String retryTarget = withSessionToken(target);
+                Page retry = readPage(retryTarget, true, true, discoveryReferer);
+                if (retry != null) {
+                    retry.sessionRetried = true;
+                    retry.sessionKeys = sessionKeyNames(retryTarget);
+                    if (retry.body != null && !hasSessionErrorDocument(retry.body)) {
+                        discoveryReferer = path;
+                        return retry;
+                    }
+                    page = retry;
                 }
-                page = retry;
             }
+            if (page != null && page.ok() && page.body != null
+                    && !hasSessionErrorDocument(page.body)) discoveryReferer = path;
+            return page;
+        } finally {
+            discoveryThread.remove();
+            if (previous == 0) deadlineAt.remove(); else deadlineAt.set(previous);
         }
-        if (page != null && page.ok() && page.body != null
-                && !hasSessionErrorDocument(page.body)) discoveryReferer = path;
-        return page;
     }
 
     /** Starts a discovery run from the live session cookies, then tracks rotation locally. */
     public void beginDiscovery() {
         discoveryReferer = "/";
+        discoveryRetryUsed = false;
         synchronized (discoveryCookies) {
             discoveryCookies.clear();
             synchronized (sessionCookies) { discoveryCookies.putAll(sessionCookies); }
@@ -460,7 +544,7 @@ public class LegacyTlsProxy {
 
     private void captureSessionToken(String text) {
         if (text == null) return;
-        Matcher m = Pattern.compile("(?i)(_sessionTOKEN|sessionTOKEN|_sessionToken|sessionToken)"
+        Matcher m = Pattern.compile("(?i)([A-Za-z0-9_]*session_?token|_token|csrf_?token)"
                 + "(?:\\s*=\\s*[\"']?|\\s+value\\s*=\\s*[\"']|\"\\s*:\\s*\")"
                 + "([A-Za-z0-9._~%+\\-/=]{4,512})").matcher(text);
         if (m.find()) {
@@ -469,7 +553,7 @@ public class LegacyTlsProxy {
             return;
         }
         Matcher input = Pattern.compile("(?is)<input\\b[^>]*(?:name|id)\\s*=\\s*"
-                + "[\"'](_sessionTOKEN|sessionTOKEN)[\"'][^>]*>").matcher(text);
+                + "[\"']([A-Za-z0-9_]*session_?token|_token|csrf_?token)[\"'][^>]*>").matcher(text);
         if (input.find()) {
             Matcher value = Pattern.compile("(?is)\\bvalue\\s*=\\s*[\"']([^\"']{4,512})[\"']")
                     .matcher(input.group());
@@ -539,7 +623,7 @@ public class LegacyTlsProxy {
         h.add(new String[] { "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" });
         h.add(new String[] { "Accept-Language", "ar,en-US;q=0.8,en;q=0.7" });
         String safeReferer = refererPath == null || !refererPath.startsWith("/")
-                ? "/" : refererPath.split("[?#]", 2)[0];
+                ? "/" : safeCacheKey(refererPath.split("#", 2)[0]);
         h.add(new String[] { "Referer", "https://" + host + safeReferer });
         try {
             // Its own connection on purpose: the prefetch must not depend on a pooled socket that
@@ -606,7 +690,7 @@ public class LegacyTlsProxy {
 
     public void stop() {
         running = false;
-        synchronized (visitedPages) { visitedPages.clear(); }
+        synchronized (visitedPages) { visitedPages.clear(); synchronized (exactVisited) { exactVisited.clear(); } }
         synchronized (discoveryCookies) { discoveryCookies.clear(); }
         sessionTokenName = null;
         sessionTokenValue = null;
@@ -700,8 +784,9 @@ public class LegacyTlsProxy {
         Socket raw = new Socket();
         long t0 = System.currentTimeMillis();
         try {
-            raw.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
-            raw.setSoTimeout(READ_TIMEOUT_MS);
+            raw.connect(new InetSocketAddress(host, port),
+                    (int) Math.max(1, Math.min(CONNECT_TIMEOUT_MS, remainingMs())));
+            raw.setSoTimeout((int) Math.max(1, Math.min(READ_TIMEOUT_MS, remainingMs())));
             TlsSession session = sel.connector.connect(raw, host, port, sel.protocol, sel.suites, sel.bare);
             AppLog.i("tls", "handshake " + sel.connector.name() + " " + sel.protocol + " "
                     + sel.negotiatedSuite + (sel.bare ? " bare-hello" : " with-extensions")
@@ -717,8 +802,9 @@ public class LegacyTlsProxy {
 
     private Conn openPlain(int port) throws IOException {
         Socket s = new Socket();
-        s.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
-        s.setSoTimeout(READ_TIMEOUT_MS);
+        s.connect(new InetSocketAddress(host, port),
+                (int) Math.max(1, Math.min(CONNECT_TIMEOUT_MS, remainingMs())));
+        s.setSoTimeout((int) Math.max(1, Math.min(READ_TIMEOUT_MS, remainingMs())));
         return new Conn(s, null, false, port, "plain");
     }
 
@@ -912,6 +998,7 @@ public class LegacyTlsProxy {
                         synchronized (visitedPages) {
                             visitedPages.remove(safeVisited);
                             visitedPages.add(safeVisited);
+                            synchronized (exactVisited) { exactVisited.put(safeVisited, exactReplaySafe(pp) ? pp : safeVisited); }
                             while (visitedPages.size() > 32) {
                                 java.util.Iterator<String> it = visitedPages.iterator();
                                 it.next();
@@ -926,7 +1013,7 @@ public class LegacyTlsProxy {
                         // sanitized before disk, so no Set-Cookie is stored with it.
                         diskPut("p:" + pp, r);
                         loggedInThisRun = false; // the session is gone: the cached login page is good again
-                        synchronized (visitedPages) { visitedPages.clear(); }
+                        synchronized (visitedPages) { visitedPages.clear(); synchronized (exactVisited) { exactVisited.clear(); } }
                         synchronized (discoveryCookies) { discoveryCookies.clear(); }
                         sessionTokenName = null;
                         sessionTokenValue = null;
@@ -982,6 +1069,20 @@ public class LegacyTlsProxy {
 
     private Resp fetchFollowing(String method, String target, List<String[]> headers, byte[] body,
                                 boolean pooled, boolean withSession,
+                                boolean preserveSession) throws ProxyException {
+        if (deadlineAt.get() == null) {
+            deadlineAt.set(System.currentTimeMillis() + DOCUMENT_DEADLINE_MS);
+            try {
+                return fetchFollowingInner(method, target, headers, body, pooled,
+                        withSession, preserveSession);
+            } finally { deadlineAt.remove(); }
+        }
+        return fetchFollowingInner(method, target, headers, body, pooled,
+                withSession, preserveSession);
+    }
+
+    private Resp fetchFollowingInner(String method, String target, List<String[]> headers,
+                                byte[] body, boolean pooled, boolean withSession,
                                 boolean preserveSession) throws ProxyException {
         boolean tls = !plainMode;
         int port = tls ? tlsPort : plainPort;
@@ -1082,7 +1183,8 @@ public class LegacyTlsProxy {
                 if (tryJar != jar && jar != null && tryJar != null) jar.putAll(tryJar);
                 return ok;
             } catch (ProxyException e) {
-                if (attempt == 0 && idempotent) {
+                if (attempt == 0 && idempotent && remainingMs() > 2000
+                        && !String.valueOf(e.getMessage()).contains("deadline")) {
                     if (!keepCookies
                             && ((tryJar != null && !tryJar.isEmpty()) || hasCookieHeader(tryHeaders))) {
                         // A stale cookie is the one thing the app can change without touching the
@@ -1126,7 +1228,11 @@ public class LegacyTlsProxy {
         Conn up = null;
         boolean reusable = false;
         try {
-            poolPermits.acquire();
+            long wait = Math.min(remainingMs(), DOCUMENT_DEADLINE_MS);
+            if (wait <= 0 || !poolPermits.tryAcquire(wait,
+                    java.util.concurrent.TimeUnit.MILLISECONDS))
+                throw new ProxyException(ERR_OTHER,
+                        new IOException("deadline exceeded waiting for modem connection"));
         } catch (InterruptedException ie) {
             throw new ProxyException(ERR_OTHER, ie);
         }
@@ -1139,6 +1245,9 @@ public class LegacyTlsProxy {
                     throw new ProxyException(classify(e), e);
                 }
             }
+            activeSocket.set(up.raw);
+            if (Boolean.TRUE.equals(discoveryThread.get())) activeSockets.add(up.raw);
+            checkDeadline();
             StringBuilder req = new StringBuilder();
             req.append(method).append(' ').append(path).append(" HTTP/1.1\r\n");
             req.append("Host: ").append(host).append("\r\n");
@@ -1245,6 +1354,8 @@ public class LegacyTlsProxy {
             reusable = false;
             throw new ProxyException(classify(e), e);
         } finally {
+            if (up != null) activeSockets.remove(up.raw);
+            activeSocket.remove();
             returnConn(up, reusable);
             poolPermits.release();
         }
@@ -2239,10 +2350,11 @@ public class LegacyTlsProxy {
         return ERR_OTHER;
     }
 
-    private static String readHead(InputStream in) throws IOException {
+    private String readHead(InputStream in) throws IOException {
         ByteArrayOutputStream hb = new ByteArrayOutputStream();
         int state = 0, b;
         while (state < 4) {
+            checkDeadline();
             b = in.read();
             if (b < 0) return null;
             hb.write(b);
@@ -2253,11 +2365,12 @@ public class LegacyTlsProxy {
         return new String(hb.toByteArray(), StandardCharsets.ISO_8859_1);
     }
 
-    private static byte[] readN(InputStream in, int n) throws IOException {
+    private byte[] readN(InputStream in, int n) throws IOException {
         if (n < 0 || n > MAX_BODY) throw new IOException("bad length");
         byte[] b = new byte[n];
         int off = 0;
         while (off < n) {
+            checkDeadline();
             int k = in.read(b, off, n - off);
             if (k < 0) throw new IOException("short body");
             off += k;
@@ -2265,28 +2378,34 @@ public class LegacyTlsProxy {
         return b;
     }
 
-    private static byte[] readAll(InputStream in) throws IOException {
+    private byte[] readAll(InputStream in) throws IOException {
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         byte[] buf = new byte[16384];
         int n;
-        while ((n = in.read(buf)) > 0) {
+        while (true) {
+            checkDeadline();
+            n = in.read(buf);
+            if (n <= 0) break;
             o.write(buf, 0, n);
             if (o.size() > MAX_BODY) throw new IOException("too large");
         }
         return o.toByteArray();
     }
 
-    private static String readLine(InputStream in) throws IOException {
+    private String readLine(InputStream in) throws IOException {
         StringBuilder sb = new StringBuilder();
         int b;
-        while ((b = in.read()) >= 0) {
+        while (true) {
+            checkDeadline();
+            b = in.read();
+            if (b < 0) break;
             if (b == '\n') break;
             if (b != '\r') sb.append((char) b);
         }
         return sb.toString();
     }
 
-    private static byte[] readChunked(InputStream in) throws IOException {
+    private byte[] readChunked(InputStream in) throws IOException {
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         while (true) {
             String l = readLine(in).trim();

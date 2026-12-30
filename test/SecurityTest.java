@@ -290,10 +290,12 @@ public class SecurityTest {
                         && proxy.indexOf("cookies.putAll(jar);")
                                 < proxy.indexOf("The WebView's current cookie wins"),
                 "current WebView SID wins over stale jar and is captured for discovery");
-        check(proxy.contains("readPage(withSessionToken(\"/\"), true, true, \"/\")")
+        check(proxy.contains("discoveryRetryUsed")
                         && proxy.contains("retry.sessionRetried = true")
+                        && proxy.contains("DISCOVERY_DEADLINE_MS")
+                        && proxy.contains("cancelDiscovery")
                         && !proxy.contains("sessionTokenValue +"),
-                "session_error refreshes home and retries once without logging token");
+                "session_error one changed retry per run, hard deadline, real cancel");
         check(shell.contains("احفظ بيانات WE وخليك عامل كونكت")
                         && main.contains("احفظ WE وخليك كونكت")
                         && main.contains("خطوة اختيارية ومش هتتعمل من غيرك"),

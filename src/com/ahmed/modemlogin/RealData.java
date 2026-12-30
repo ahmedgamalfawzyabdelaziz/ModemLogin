@@ -1178,6 +1178,25 @@ final class RealData {
                 "attenuation upstream", "upstream attenuation", "توهين الرفع"), 0, 100);
         Long crcDown = pairDown(crcPair), crcUp = pairUp(crcPair);
         Long fecDown = pairDown(fecPair), fecUp = pairUp(fecPair);
+        if (crcDown == null) crcDown = labelledLong(text, "crc errors downstream");
+        if (crcUp == null) crcUp = labelledLong(text, "crc errors upstream");
+        if (fecDown == null) fecDown = labelledLong(text, "fec errors downstream");
+        if (fecUp == null) fecUp = labelledLong(text, "fec errors upstream");
+        Double powerDown = plausibleDb(pairDown(power), -30, 40);
+        Double powerUp = plausibleDb(pairUp(power), -30, 40);
+        if (powerDown == null) powerDown = plausibleDb(
+                labelledNumber(text, "output power downstream"), -30, 40);
+        if (powerUp == null) powerUp = plausibleDb(
+                labelledNumber(text, "output power upstream"), -30, 40);
+        Long depthDown = pairDown(depth), depthUp = pairUp(depth);
+        if (depthDown == null) depthDown = labelledLong(text, "interleave depth downstream");
+        if (depthUp == null) depthUp = labelledLong(text, "interleave depth upstream");
+        Double delayDown = pairDown(delay), delayUp = pairUp(delay);
+        if (delayDown == null) delayDown = labelledNumber(text, "interleave delay downstream");
+        if (delayUp == null) delayUp = labelledNumber(text, "interleave delay upstream");
+        Long inpDown = pairDown(inp), inpUp = pairUp(inp);
+        if (inpDown == null) inpDown = labelledLong(text, "inp downstream");
+        if (inpUp == null) inpUp = labelledLong(text, "inp upstream");
         if (crcDown == null && crcUp == null) crcDown = labelledLong(text, "crc errors", "crc");
         if (fecDown == null && fecUp == null) fecDown = labelledLong(text, "fec errors", "fec");
         Long uptime = parseShowtimeSeconds(showtime);
@@ -1185,13 +1204,11 @@ final class RealData {
                 "مدة تشغيل الخط");
         return new DslSnapshot(atMs, source, ratePlausible(down), ratePlausible(up),
                 ratePlausible(attDown), ratePlausible(attUp), snrDown, snrUp,
-                attDbDown, attDbUp,
-                plausibleDb(pairDown(power), -30, 40), plausibleDb(pairUp(power), -30, 40),
+                attDbDown, attDbUp, powerDown, powerUp,
                 crcDown, fecDown, labelledLong(text, "hec errors", "hec"), uptime,
                 labelledLong(text, "resync count", "resyncs", "عدد إعادة المزامنة"),
                 crcDown, crcUp, fecDown, fecUp,
-                pairDown(depth), pairUp(depth), pairDown(delay), pairUp(delay),
-                pairDown(inp), pairUp(inp),
+                depthDown, depthUp, delayDown, delayUp, inpDown, inpUp,
                 labelledText(text, "link status"), labelledText(text, "modulation type"),
                 labelledText(text, "data path(up/down)", "data path (up/down)", "data path"),
                 labelledText(text, "profile"), showtime, labelledText(text, "linkencap"));
@@ -1265,21 +1282,59 @@ final class RealData {
     }
 
     private static Double[] labelledPair(String text, String... labels) {
-        String value = labelledValue(text, labels);
-        if (value == null) return null;
-        Matcher m = Pattern.compile(
-                "(-?[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]+)?|-?[0-9]+(?:\\.[0-9]+)?)"
-                        + "\\s*/\\s*"
-                        + "(-?[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]+)?|-?[0-9]+(?:\\.[0-9]+)?)"
-                        + "\\s*(gbps|mbps|kbps|dbm|db|ms|symbols)?",
-                Pattern.CASE_INSENSITIVE).matcher(value);
-        if (!m.find()) return null;
-        double up = Double.parseDouble(m.group(1).replace(",", ""));
-        double down = Double.parseDouble(m.group(2).replace(",", ""));
-        String unit = m.group(3);
-        if (unit != null && unit.equalsIgnoreCase("gbps")) { up *= 1000000.0; down *= 1000000.0; }
-        else if (unit != null && unit.equalsIgnoreCase("mbps")) { up *= 1000.0; down *= 1000.0; }
-        return new Double[]{up, down};
+        for (String value : labelledValues(text, labels)) {
+            Matcher m = Pattern.compile(
+                    "(-?[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]+)?|-?[0-9]+(?:\\.[0-9]+)?)"
+                            + "\\s*(gbps|mbps|kbps|dbm|db|ms|symbols)?\\s*/\\s*"
+                            + "(-?[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]+)?|-?[0-9]+(?:\\.[0-9]+)?)"
+                            + "\\s*(gbps|mbps|kbps|dbm|db|ms|symbols)?",
+                    Pattern.CASE_INSENSITIVE).matcher(value);
+            if (!m.find()) continue;
+            double up = Double.parseDouble(m.group(1).replace(",", ""));
+            double down = Double.parseDouble(m.group(3).replace(",", ""));
+            String upUnit = m.group(2), downUnit = m.group(4);
+            if (upUnit == null) upUnit = downUnit;
+            if (downUnit == null) downUnit = upUnit;
+            up = scalePairValue(up, upUnit);
+            down = scalePairValue(down, downUnit);
+            return new Double[]{up, down};
+        }
+        return null;
+    }
+
+    private static double scalePairValue(double value, String unit) {
+        if (unit != null && unit.equalsIgnoreCase("gbps")) return value * 1000000.0;
+        if (unit != null && unit.equalsIgnoreCase("mbps")) return value * 1000.0;
+        return value;
+    }
+
+    private static java.util.List<String> labelledValues(String text, String... labels) {
+        java.util.List<String> out = new ArrayList<String>();
+        String[] lines = text.split("\n");
+        for (String label : labels) {
+            String wanted = label.toLowerCase(Locale.ROOT);
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i].trim();
+                String low = line.toLowerCase(Locale.ROOT);
+                if (low.equals(wanted)) {
+                    for (int j = i + 1; j < lines.length; j++) {
+                        String value = lines[j].trim();
+                        if (value.length() == 0) continue;
+                        if (!isKnownDslLabel(value) && !out.contains(value)) out.add(value);
+                        break;
+                    }
+                } else if (low.startsWith(wanted) && line.length() > label.length()) {
+                    char next = line.charAt(label.length());
+                    if (next == ':' || next == '=' || next == ' ' || next == '\t') {
+                        String value = line.substring(label.length())
+                                .replaceFirst("^[:=\\s]+", "").trim();
+                        if (value.length() > 0 && !isKnownDslLabel(value)
+                                && !out.contains(value)) out.add(value);
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     private static Long[] labelledLongPair(String text, String... labels) {
@@ -1320,20 +1375,35 @@ final class RealData {
     private static Double labelledRateKbps(String text, String... labels) {
         String low = text.toLowerCase(Locale.ROOT);
         for (String label : labels) {
-            int at = labelIndex(low, label.toLowerCase(Locale.ROOT));
-            if (at < 0) continue;
-            int from = at + label.length();
-            String window = labelWindow(text, from);
-            Matcher m = Pattern.compile(
-                    "(-?[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]+)?|-?[0-9]+(?:\\.[0-9]+)?)"
-                            + "\\s*(gbps|mbps|kbps|gb/s|mb/s|kb/s)?",
-                    Pattern.CASE_INSENSITIVE).matcher(window);
-            if (!m.find()) continue;
-            double value = Double.parseDouble(m.group(1).replace(",", ""));
-            String unit = m.group(2);
-            if (unit != null && unit.toLowerCase(Locale.ROOT).startsWith("g")) value *= 1000000.0;
-            else if (unit != null && unit.toLowerCase(Locale.ROOT).startsWith("m")) value *= 1000.0;
-            if (value >= 0 && value <= 10000000.0) return value;
+            String want = label.toLowerCase(Locale.ROOT);
+            int searchFrom = 0;
+            while (true) {
+                int at = labelIndex(low.substring(searchFrom), want);
+                if (at < 0) break;
+                at += searchFrom;
+                searchFrom = at + want.length();
+                String window = labelWindow(text, at + label.length());
+                String wtrim = window.trim().toLowerCase(Locale.ROOT);
+                if (wtrim.startsWith("--") || wtrim.startsWith("n/a")) continue;
+                Matcher m = Pattern.compile(
+                        "(-?[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]+)?|-?[0-9]+(?:\\.[0-9]+)?)"
+                                + "\\s*(gbps|mbps|kbps|bps|gb/s|mb/s|kb/s)?",
+                        Pattern.CASE_INSENSITIVE).matcher(window);
+                if (!m.find()) continue;
+                double value = Double.parseDouble(m.group(1).replace(",", ""));
+                String unit = m.group(2);
+                if (unit != null && unit.toLowerCase(Locale.ROOT).startsWith("g"))
+                    value *= 1000000.0;
+                else if (unit != null && unit.toLowerCase(Locale.ROOT).startsWith("m"))
+                    value *= 1000.0;
+                else if (unit != null && unit.equalsIgnoreCase("bps")) value /= 1000.0;
+                else if (unit == null && value > 1000000.0 && value <= 1000000000.0)
+                    value /= 1000.0; // raw bps with no unit
+                else if (unit == null && value > 0 && value < 1000
+                        && m.group(1).contains("."))
+                    value *= 1000.0; // decimal sync rate, no unit: Mbps on this firmware
+                if (value > 0 && value <= 1000000.0) return value;
+            }
         }
         return null;
     }
@@ -1355,13 +1425,18 @@ final class RealData {
     private static Double labelledNumber(String text, String... labels) {
         String low = text.toLowerCase(Locale.ROOT);
         for (String label : labels) {
-            int at = labelIndex(low, label.toLowerCase(Locale.ROOT));
-            if (at < 0) continue;
-            int from = at + label.length();
-            Matcher m = Pattern.compile(
-                    "-?[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]+)?|-?[0-9]+(?:\\.[0-9]+)?")
-                    .matcher(labelWindow(text, from));
-            if (m.find()) return Double.parseDouble(m.group().replace(",", ""));
+            String want = label.toLowerCase(Locale.ROOT);
+            int searchFrom = 0;
+            while (true) {
+                int at = labelIndex(low.substring(searchFrom), want);
+                if (at < 0) break;
+                at += searchFrom;
+                searchFrom = at + want.length();
+                Matcher m = Pattern.compile(
+                        "-?[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]+)?|-?[0-9]+(?:\\.[0-9]+)?")
+                        .matcher(labelWindow(text, at + label.length()));
+                if (m.find()) return Double.parseDouble(m.group().replace(",", ""));
+            }
         }
         return null;
     }
@@ -1461,6 +1536,35 @@ final class RealData {
             }
             out.add(new LanDevice(hostname, ipValue, macValue));
         }
+        if (!out.isEmpty()) return out;
+        // ARP/MAC/DHCP tables flatten to lines; an IP and MAC on the same line (or the
+        // next line, same row) are one device. The router's own address is not a device.
+        for (int li = 0; li < lines.length; li++) {
+            String window = lines[li];
+            Matcher ipM = IPV4.matcher(window);
+            Matcher macM = MAC.matcher(window);
+            if (!ipM.find() || !macM.find()) continue;
+            String ipValue = ipM.group();
+            String macValue = macM.group().toUpperCase(Locale.ROOT);
+            if ("192.168.1.1".equals(ipValue)) continue;
+            if (!seen.add(macValue + "|" + ipValue)) continue;
+            String hostname = null;
+            for (String token : window.trim().split("\\s+")) {
+                String t = token.trim();
+                if (t.length() == 0 || t.length() > 64) continue;
+                if (IPV4.matcher(t).find() || MAC.matcher(t).find()) continue;
+                String low = t.toLowerCase(Locale.ROOT);
+                if (low.contains("hostname") || low.contains("device") || low.contains("mac")
+                        || low.contains("address") || low.equals("connected")
+                        || low.equals("arp") || low.equals("dhcp") || low.equals("lan")
+                        || low.equals("wlan") || low.equals("table") || low.equals("client")
+                        || low.equals("status") || low.matches("[0-9]+")) continue;
+                hostname = t;
+                break;
+            }
+            out.add(new LanDevice(hostname, ipValue, macValue));
+            if (out.size() >= 64) break;
+        }
         return out;
     }
 
@@ -1514,6 +1618,8 @@ final class RealData {
         int arrays;
         int elements;
         int inputMapped;
+        int deviceInputGroups;
+        final java.util.List<String> mappedKeys = new ArrayList<String>();
         int total() { return byId.size() + byClass.size() + lines.size(); }
     }
 
@@ -1539,76 +1645,91 @@ final class RealData {
 
     private static String dslLabelForKey(String key) {
         String k = normalizeKey(key);
-        if (k.equals("linkstatus") || k.equals("dslstatus") || k.equals("linestatus"))
-            return "Link Status";
-        if (k.equals("modulationtype") || k.equals("modulation")) return "Modulation Type";
-        if (k.equals("actualrateup") || k.equals("upstreamrate") || k.equals("uprate"))
-            return "Upstream Rate";
-        if (k.equals("actualratedown") || k.equals("downstreamrate") || k.equals("downrate"))
-            return "Downstream Rate";
-        if (k.equals("actualrate") || k.equals("syncrate") || k.equals("linerate"))
-            return "Actual Rate(Up/Down)";
-        if (k.equals("attainablerate") || k.equals("maxrate")) return "Attainable Rate(Up/Down)";
-        if (k.equals("noisemarginup") || k.equals("snrup")) return "SNR Margin Upstream";
-        if (k.equals("noisemargindown") || k.equals("snrdown")) return "SNR Margin Downstream";
-        if (k.equals("noisemargin") || k.equals("snrmargin") || k.equals("snr"))
-            return "Noise Margin(Up/Down)";
-        if (k.equals("lineattenuation") || k.equals("attenuation"))
-            return "Line Attenuation(Up/Down)";
-        if (k.equals("outputpower") || k.equals("txpower")) return "Output Power(Up/Down)";
-        if (k.equals("datapath")) return "Data Path(Up/Down)";
-        if (k.equals("interleavedepth") || k.equals("depth")) return "Interleave Depth(Up/Down)";
-        if (k.equals("interleavedelay") || k.equals("delay")) return "Interleave Delay(Up/Down)";
-        if (k.equals("inp")) return "INP(Up/Down)";
-        if (k.equals("profile") || k.equals("dslprofile")) return "Profile";
-        if (k.equals("showtimestart") || k.equals("showtime") || k.equals("uptime"))
-            return "Showtime Start";
-        if (k.equals("linkencap") || k.equals("encapsulation")) return "LinkEncap";
-        if (k.equals("crcerrors") || k.equals("crc")) return "CRC Errors(Up/Down)";
-        if (k.equals("fecerrors") || k.equals("fec")) return "FEC Errors(Up/Down)";
+        if (k.length() == 0) return null;
+        // Settings/limits are never readings, however DSL-like their names look.
         if (k.contains("limit") || k.contains("threshold") || k.contains("userprofile")
                 || k.contains("wlan") || k.contains("ssid") || k.contains("config")
-                || k.contains("setting")) return null;
-        // ZTE input names are longer than the visible labels (Frm_UpCurrBitRate,
-        // Frm_DownNoiseMargin, IGD_DSL_...). Match the distinctive suffix, with
-        // up/down checked before the generic pair so direction is never swapped.
-        if (k.contains("linkstatus") || k.contains("dslstatus") || k.contains("linestatus"))
-            return "Link Status";
+                || k.contains("setting") || k.contains("target") || k.contains("minrate")
+                || k.contains("maxdelay") || k.contains("profileid")) return null;
+        boolean up = k.contains("updown") || k.contains("upstream") || k.contains("upcurr") || k.contains("upmax")
+                || k.contains("uprate") || k.contains("upspeed") || k.contains("upbitrate")
+                || k.contains("upsync") || k.contains("uplink") || k.contains("txrate")
+                || k.contains("sendrate") || k.endsWith("up") || k.contains("rateup")
+                || k.contains("marginup") || k.contains("attenuationup")
+                || k.contains("powerup") || k.contains("crcup") || k.contains("fecup")
+                || k.contains("depthup") || k.contains("delayup") || k.contains("inpup");
+        boolean down = k.contains("updown") || k.contains("downstream") || k.contains("downcurr")
+                || k.contains("downmax") || k.contains("downrate") || k.contains("downspeed")
+                || k.contains("downbitrate") || k.contains("downsync")
+                || k.contains("downlink") || k.contains("rxrate") || k.contains("recvrate")
+                || k.contains("receiverate") || k.endsWith("down") || k.contains("ratedown")
+                || k.contains("margindown") || k.contains("attenuationdown")
+                || k.contains("powerdown") || k.contains("crcdown") || k.contains("fecdown")
+                || k.contains("depthdown") || k.contains("delaydown") || k.contains("inpdown");
+        if (k.contains("linkstatus") || k.contains("dslstatus") || k.contains("linestatus")
+                || k.equals("status") && k.contains("dsl")) return "Link Status";
         if (k.contains("modulation")) return "Modulation Type";
-        if (k.contains("upcurrbitrate") || k.contains("actualrateup")
-                || k.contains("upstreamrate") || k.contains("uprate")) return "Upstream Rate";
-        if (k.contains("downcurrbitrate") || k.contains("actualratedown")
-                || k.contains("downstreamrate") || k.contains("downrate"))
-            return "Downstream Rate";
-        if (k.contains("upmaxbitrate") || k.contains("attainablerateup")
-                || k.contains("maxrateup")) return "Attainable Upstream";
-        if (k.contains("downmaxbitrate") || k.contains("attainableratedown")
-                || k.contains("maxratedown")) return "Attainable Downstream";
-        if (k.contains("actualrate") || k.contains("currbitrate") || k.contains("syncrate"))
-            return "Actual Rate(Up/Down)";
-        if (k.contains("attainablerate") || k.contains("maxbitrate"))
-            return "Attainable Rate(Up/Down)";
-        if ((k.contains("noisemargin") || k.contains("snr")) && k.contains("up"))
-            return "SNR Margin Upstream";
-        if ((k.contains("noisemargin") || k.contains("snr")) && k.contains("down"))
-            return "SNR Margin Downstream";
-        if (k.contains("noisemargin") || k.contains("snrmargin"))
+        boolean attainable = k.contains("attainable") || k.contains("maxbitrate")
+                || k.contains("maxrate") || k.contains("maxsync") || k.contains("capacity");
+        boolean rate = k.contains("currbitrate") || k.contains("actualrate")
+                || k.contains("syncrate") || k.contains("linerate") || k.contains("linkrate")
+                || k.contains("bitrate") || k.contains("downrate") || k.contains("uprate")
+                || k.contains("downspeed") || k.contains("upspeed") || k.contains("rxrate")
+                || k.contains("txrate") || k.contains("currrate") || k.contains("syncspeed")
+                || k.endsWith("rate") || k.endsWith("speed");
+        if (attainable && up && !down) return "Attainable Upstream";
+        if (attainable && down && !up) return "Attainable Downstream";
+        if (attainable) return "Attainable Rate(Up/Down)";
+        if (rate && up && !down) return "Upstream Rate";
+        if (rate && down && !up) return "Downstream Rate";
+        if (rate) return "Actual Rate(Up/Down)";
+        if (k.contains("noisemargin") || k.contains("snrmargin") || k.contains("snr")) {
+            if (up && !down) return "SNR Margin Upstream";
+            if (down && !up) return "SNR Margin Downstream";
             return "Noise Margin(Up/Down)";
-        if (k.contains("attenuation") && k.contains("up")) return "Attenuation Upstream";
-        if (k.contains("attenuation") && k.contains("down")) return "Attenuation Downstream";
-        if (k.contains("attenuation")) return "Line Attenuation(Up/Down)";
-        if (k.contains("outputpower") || k.contains("txpower"))
+        }
+        if (k.contains("attenuation") || k.contains("lineattn") || k.endsWith("attn")) {
+            if (up && !down) return "Attenuation Upstream";
+            if (down && !up) return "Attenuation Downstream";
+            return "Line Attenuation(Up/Down)";
+        }
+        if (k.contains("outputpower") || k.contains("txpower") || k.contains("transmitpower")) {
+            if (up && !down) return "Output Power Upstream";
+            if (down && !up) return "Output Power Downstream";
             return "Output Power(Up/Down)";
+        }
         if (k.contains("datapath")) return "Data Path(Up/Down)";
-        if (k.contains("interleavedepth")) return "Interleave Depth(Up/Down)";
-        if (k.contains("interleavedelay")) return "Interleave Delay(Up/Down)";
-        if (k.endsWith("inp") || k.contains("inpup") || k.contains("inpdown"))
+        if (k.contains("interleavedepth") || k.contains("depth")) {
+            if (up && !down) return "Interleave Depth Upstream";
+            if (down && !up) return "Interleave Depth Downstream";
+            return "Interleave Depth(Up/Down)";
+        }
+        if (k.contains("interleavedelay") || k.contains("delay")) {
+            if (up && !down) return "Interleave Delay Upstream";
+            if (down && !up) return "Interleave Delay Downstream";
+            return "Interleave Delay(Up/Down)";
+        }
+        if (k.contains("inp")) {
+            if (up && !down) return "INP Upstream";
+            if (down && !up) return "INP Downstream";
             return "INP(Up/Down)";
-        if (k.contains("dslprofile") || k.endsWith("profile")) return "Profile";
-        if (k.contains("showtime") || k.contains("linktime")) return "Showtime Start";
+        }
+        if (k.contains("dslprofile") || k.endsWith("profile") || k.contains("vdslprofile"))
+            return "Profile";
+        if (k.contains("showtime") || k.contains("linktime") || k.contains("dsluptime"))
+            return "Showtime Start";
         if (k.contains("linkencap") || k.contains("encapsulation")) return "LinkEncap";
-        if (k.contains("crc")) return "CRC Errors(Up/Down)";
-        if (k.contains("fec")) return "FEC Errors(Up/Down)";
+        if (k.contains("crc")) {
+            if (up && !down) return "CRC Errors Upstream";
+            if (down && !up) return "CRC Errors Downstream";
+            return "CRC Errors(Up/Down)";
+        }
+        if (k.contains("fec")) {
+            if (up && !down) return "FEC Errors Upstream";
+            if (down && !up) return "FEC Errors Downstream";
+            return "FEC Errors(Up/Down)";
+        }
+        if (k.contains("hec")) return "HEC Errors";
         return null;
     }
 
@@ -1648,13 +1769,24 @@ final class RealData {
             if (label != null) {
                 int before = out.lines.size();
                 addEmbeddedLine(out, label, value);
-                if (out.lines.size() > before) out.inputMapped++;
+                if (out.lines.size() > before) {
+                    out.inputMapped++;
+                    String safeKey = key.replaceAll("[^A-Za-z0-9_-]", "");
+                    if (safeKey.length() > 0 && safeKey.length() <= 48
+                            && !out.mappedKeys.contains(safeKey)) out.mappedKeys.add(safeKey);
+                }
                 continue;
             }
             String normalized = normalizeKey(key);
             Matcher suffix = Pattern.compile("^(.*?)([0-9]+)$").matcher(normalized);
             String base = suffix.matches() ? suffix.group(1) : normalized;
             String index = suffix.matches() ? suffix.group(2) : "0";
+            Matcher embeddedIndex = Pattern.compile(
+                    "^(client|device|host|wlan|lan|dhcp|arp)([0-9]+)(.*)$").matcher(base);
+            if (embeddedIndex.matches()) {
+                base = embeddedIndex.group(1) + embeddedIndex.group(3);
+                index = embeddedIndex.group(2);
+            }
             String field = null;
             if (base.contains("mac")) field = "mac";
             else if (base.contains("ipv6")) field = "ipv6";
@@ -1664,7 +1796,8 @@ final class RealData {
                     || base.contains("clientname") || base.endsWith("name")) field = "name";
             else if (base.contains("ssid")) field = "ssid";
             boolean clientContext = base.contains("client") || base.contains("device")
-                    || base.contains("host") || base.contains("wlan") || base.contains("lan");
+                    || base.contains("host") || base.contains("wlan") || base.contains("lan")
+                    || base.contains("dhcp") || base.contains("arp") || base.contains("mac");
             if (field == null || !clientContext) continue;
             String family = base.replace("macaddress", "").replace("mac", "")
                     .replace("ipv4address", "").replace("ipv4", "")
@@ -1681,13 +1814,15 @@ final class RealData {
             if (!client.containsKey(field)) client.put(field, value);
             else if (!value.equals(client.get(field))) client.put(field, "");
         }
+        out.deviceInputGroups = clients.size();
         int clientNo = 0;
         for (Map<String, String> client : clients.values()) {
             String mac = client.get("mac"), ip = client.get("ip");
             String name = client.get("name"), ssid = client.get("ssid");
-            if (!((mac != null && MAC.matcher(mac).find())
-                    || (ip != null && IPV4.matcher(ip).find()
-                            && (name != null || ssid != null)))) continue;
+            boolean hasMac = mac != null && MAC.matcher(mac).find();
+            boolean hasIp = ip != null && IPV4.matcher(ip).find();
+            if (!((hasMac && (hasIp || name != null || ssid != null))
+                    || (hasIp && (name != null || ssid != null)))) continue;
             clientNo++;
             StringBuilder block = new StringBuilder();
             block.append("WLAN Client Status\nClient-").append(clientNo).append('\n');
@@ -1705,10 +1840,54 @@ final class RealData {
         }
     }
 
+
+    private static void extractSelectTextareaValues(String html, EmbeddedValues out) {
+        Matcher selects = Pattern.compile("(?is)<select\\b([^>]*)>(.*?)</select>").matcher(html);
+        while (selects.find()) {
+            String attrs = selects.group(1);
+            String name = attrValue(attrs, "name");
+            String id = attrValue(attrs, "id");
+            if (isSecretName(name) || isSecretName(id)) continue;
+            String key = name != null ? name : id;
+            String label = key == null ? null : dslLabelForKey(key);
+            if (label == null && id != null) label = dslLabelForKey(id);
+            if (label == null) continue;
+            Matcher options = Pattern.compile("(?is)<option\\b([^>]*)>(.*?)</option>")
+                    .matcher(selects.group(2));
+            String chosen = null;
+            while (options.find()) {
+                String value = attrValue(options.group(1), "value");
+                if (value == null) value = visibleText(options.group(2)).trim();
+                if (chosen == null) chosen = value;
+                if (options.group(1).toLowerCase(Locale.ROOT).contains("selected")) {
+                    chosen = value;
+                    break;
+                }
+            }
+            int before = out.lines.size();
+            addEmbeddedLine(out, label, chosen);
+            if (out.lines.size() > before) out.inputMapped++;
+        }
+        Matcher areas = Pattern.compile("(?is)<textarea\\b([^>]*)>(.*?)</textarea>").matcher(html);
+        while (areas.find()) {
+            String name = attrValue(areas.group(1), "name");
+            String id = attrValue(areas.group(1), "id");
+            if (isSecretName(name) || isSecretName(id)) continue;
+            String key = name != null ? name : id;
+            String label = key == null ? null : dslLabelForKey(key);
+            if (label == null && id != null) label = dslLabelForKey(id);
+            if (label == null) continue;
+            int before = out.lines.size();
+            addEmbeddedLine(out, label, visibleText(areas.group(2)).trim());
+            if (out.lines.size() > before) out.inputMapped++;
+        }
+    }
+
     static EmbeddedValues extractEmbedded(String html) {
         EmbeddedValues out = new EmbeddedValues();
         if (html == null) return out;
         extractInputValues(html, out);
+        extractSelectTextareaValues(html, out);
         String[] idPatterns = {
             "(?is)Transfer_meaning\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*'((?:[^'\\\\]|\\\\.)*)'\\s*\\)",
             "(?is)Transfer_meaning\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*\\)",
@@ -1798,6 +1977,62 @@ final class RealData {
                 if (dslLabel != null) { out.objects++; addEmbeddedLine(out, dslLabel, value); }
             }
         }
+
+        Matcher indexed = Pattern.compile(
+                "(?is)\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\[\\s*([0-9]{1,3})\\s*\\]\\s*=\\s*"
+                        + "(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\")").matcher(html);
+        Map<String, Map<String, String>> indexedClients =
+                new LinkedHashMap<String, Map<String, String>>();
+        while (indexed.find()) {
+            String key = normalizeKey(indexed.group(1));
+            if (isSecretName(indexed.group(1))) continue;
+            String field = null;
+            if (key.contains("mac")) field = "mac";
+            else if (key.contains("ipv6")) field = "ipv6";
+            else if (key.contains("ipv4") || key.contains("ipaddress") || key.endsWith("ip"))
+                field = "ip";
+            else if (key.contains("hostname") || key.contains("devicename")
+                    || key.contains("clientname") || key.endsWith("name")) field = "name";
+            else if (key.contains("ssid")) field = "ssid";
+            boolean context = key.contains("client") || key.contains("device")
+                    || key.contains("host") || key.contains("wlan") || key.contains("lan")
+                    || key.contains("dhcp") || key.contains("arp");
+            if (field == null || !context) continue;
+            String value = jsUnescape(indexed.group(3) != null
+                    ? indexed.group(3) : indexed.group(4));
+            if (value == null) continue;
+            String family = key.replace("macaddress", "").replace("mac", "")
+                    .replace("ipv4address", "").replace("ipv4", "")
+                    .replace("ipv6address", "").replace("ipv6", "")
+                    .replace("ipaddress", "").replace("hostname", "")
+                    .replace("devicename", "").replace("clientname", "")
+                    .replace("ssid", "").replace("name", "").replace("ip", "");
+            String group = family + "#" + indexed.group(2);
+            Map<String, String> client = indexedClients.get(group);
+            if (client == null) {
+                client = new LinkedHashMap<String, String>();
+                indexedClients.put(group, client);
+            }
+            if (!client.containsKey(field)) client.put(field, value);
+        }
+        for (Map<String, String> client : indexedClients.values()) {
+            String mac = client.get("mac"), ip = client.get("ip");
+            String name = client.get("name"), ssid = client.get("ssid");
+            if (!((mac != null && MAC.matcher(mac).find())
+                    || (ip != null && IPV4.matcher(ip).find()
+                            && (name != null || ssid != null)))) continue;
+            clientNo++;
+            StringBuilder block = new StringBuilder();
+            block.append("WLAN Client Status\nClient-").append(clientNo).append('\n');
+            if (ssid != null) block.append("SSID\n").append(ssid).append('\n');
+            if (name != null) block.append("Name\n").append(name).append('\n');
+            if (ip != null) block.append("IPv4 Address\n").append(ip).append('\n');
+            if (mac != null) block.append("MAC Address\n").append(mac).append('\n');
+            if (client.get("ipv6") != null)
+                block.append("IPv6 Address\n").append(client.get("ipv6")).append('\n');
+            String line = block.toString().trim();
+            if (!out.lines.contains(line)) out.lines.add(line);
+        }
         // Assignments: var actualRate = '3000/24000 kbps'; window.dsl.profile = '17a';
         Matcher assigns = Pattern.compile(
                 "(?is)(?:var|let|const|window\\.|[A-Za-z_$][A-Za-z0-9_$]*\\.)?\\s*"
@@ -1865,8 +2100,10 @@ final class RealData {
         return low.contains("token") || low.contains("password") || low.contains("passwd")
                 || low.contains("passphrase") || low.contains("psk") || low.contains("secret")
                 || low.contains("wpa_key") || low.contains("wpakey") || low.contains("wlan_key")
-                || low.contains("auth") || low.contains("credential") || low.contains("private")
-                || low.contains("serial") || low.contains("pin");
+                || low.matches(".*(^|[^a-z])auth([^a-z]|$).*")
+                || low.contains("credential") || low.contains("private")
+                || low.contains("serial")
+                || low.matches(".*(^|[^a-z])pin([^a-z]|$).*");
     }
 
     private static String attrValue(String tag, String attr) {
@@ -2008,6 +2245,10 @@ final class RealData {
         int rejectedLinks;
         int duplicateLinks;
         int queuedLinks;
+        String mappedKeys = "none";
+        String sessionKeys = "none";
+        String missingDsl = "unknown";
+        int deviceInputGroups;
         String reason = "unknown";
     }
 
@@ -2087,6 +2328,10 @@ final class RealData {
                         .append(" rejectedLinks=").append(p.rejectedLinks)
                         .append(" duplicateLinks=").append(p.duplicateLinks)
                         .append(" queuedLinks=").append(p.queuedLinks)
+                        .append(" mappedKeys=").append(p.mappedKeys)
+                        .append(" missingDsl=").append(p.missingDsl)
+                        .append(" deviceInputGroups=").append(p.deviceInputGroups)
+                        .append(" sessionKeys=").append(p.sessionKeys)
                         .append(" reason=").append(p.reason)
                         .append('\n');
             }
@@ -2143,6 +2388,28 @@ final class RealData {
      * body, and counts that distinguish a menu/shell page from a content page whose values the
      * parser could not extract.
      */
+    /** Only pages that can carry DSL/device data; settings pages waste the session. */
+    static boolean settingsDiscoveryPage(String path) {
+        if (path == null) return true;
+        String lower = path.toLowerCase(Locale.ROOT);
+        return lower.contains("sntp") || lower.contains("firewall")
+                || lower.contains("system") || lower.contains("admin")
+                || lower.contains("password") || lower.contains("upgrade")
+                || lower.contains("backup") || lower.contains("restore")
+                || lower.contains("_log") || lower.contains("log_")
+                || lower.endsWith("log");
+    }
+
+    static boolean relevantDiscoveryPage(String path) {
+        if (path == null) return false;
+        String lower = path.toLowerCase(Locale.ROOT);
+        if (settingsDiscoveryPage(path)) return false;
+        return lower.contains("dsl") || lower.contains("wan") || lower.contains("wlan")
+                || lower.contains("dhcp") || lower.contains("client") || lower.contains("lan")
+                || lower.contains("status") || lower.contains("internet")
+                || lower.contains("network") || lower.equals("/");
+    }
+
     static Discovery discover(final PageReader reader, List<String> visited, long nowMs,
                               long pageTimeoutMs, DiscoveryProgress progress,
                               CancelFlag cancel) {
@@ -2167,7 +2434,7 @@ final class RealData {
             Set<String> visitedSeen = new LinkedHashSet<String>();
             for (String path : visited) {
                 String safe = safeVisitedPath(path);
-                if (safe != null && visitedSeen.add(safe)) {
+                if (safe != null && !settingsDiscoveryPage(safe) && visitedSeen.add(safe)) {
                     visitedEntries.add(new QueueEntry(safe, 1,
                             100 + statusScore(safe, ""), "visited", "visited page"));
                 } else {
@@ -2179,7 +2446,7 @@ final class RealData {
             });
             // Cap visited pages so home/fallback/discovered content can never be starved.
             for (QueueEntry entry : visitedEntries) {
-                if (result.visitedQueued >= 8) {
+                if (result.visitedQueued >= 5) {
                     result.visitedRejected++;
                     continue;
                 }
@@ -2188,13 +2455,19 @@ final class RealData {
                 else result.visitedRejected++;
             }
         }
-        // Documented fallbacks last, so they can never starve the real status pages.
-        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=status_wan_t.gch", 1, 5,
-                "fallback", "documented fallback");
-        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_dhcp_t.gch", 1, 4,
-                "fallback", "documented fallback");
-        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_wlan_statistics_t.gch", 1, 3,
-                "fallback", "documented fallback");
+        // .gch fallbacks belong to another firmware generation: on a .lua device they
+        // only burn the session (phone trace: three empty responses), so skip them.
+        boolean luaSeen = false;
+        if (visited != null) for (String v : visited)
+            if (v != null && v.contains(".lua")) luaSeen = true;
+        if (!luaSeen) {
+            enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=status_wan_t.gch", 1, 5,
+                    "fallback", "documented fallback");
+            enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_dhcp_t.gch", 1, 4,
+                    "fallback", "documented fallback");
+            enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_wlan_statistics_t.gch", 1, 3,
+                    "fallback", "documented fallback");
+        }
         Map<String, LanDevice> devices = new LinkedHashMap<String, LanDevice>();
         DslSnapshot bestDsl = null;
         java.util.concurrent.ExecutorService exec =
@@ -2208,7 +2481,7 @@ final class RealData {
                         });
         int done = 0;
         try {
-            while (!queue.isEmpty() && done < 12) {
+            while (!queue.isEmpty() && done < 8) {
                 if (cancel != null && cancel.cancelled()) {
                     result.cancelled = true;
                     result.stopReason = "cancelled_between_pages";
@@ -2272,6 +2545,7 @@ final class RealData {
                     trace.loginDocument = page.body != null && isLoginDocument(page.body);
                     trace.sessionError = page.body != null && hasSessionError(page.body);
                     trace.sessionRetried = page.sessionRetried;
+                    trace.sessionKeys = page.sessionKeys == null ? "none" : page.sessionKeys;
                 }
                 if (page == null || !page.ok() || page.body == null || trace.sessionError) {
                     trace.outcome = page == null ? "no_response"
@@ -2294,6 +2568,7 @@ final class RealData {
                 DslSnapshot parsed = parseDslHtml(page.body, nowMs, Source.ROUTER_PAGE);
                 trace.dslFields = parsed.fieldCount();
                 trace.dslDownPresent = parsed.downKbps != null;
+                trace.missingDsl = missingDslFields(parsed);
                 if (parsed.hasAny() && (bestDsl == null
                         || dslScore(parsed) > dslScore(bestDsl))) bestDsl = parsed;
                 List<LanDevice> parsedDevices = parseDevicesHtml(page.body);
@@ -2424,6 +2699,9 @@ final class RealData {
         trace.jsArrays = embedded.arrays;
         trace.elementValues = embedded.elements;
         trace.inputMapped = embedded.inputMapped;
+        trace.mappedKeys = embedded.mappedKeys.isEmpty() ? "none"
+                : joinKeys(embedded.mappedKeys);
+        trace.deviceInputGroups = embedded.deviceInputGroups;
         Matcher inputs = Pattern.compile("(?is)<input\\b[^>]*>").matcher(html);
         while (inputs.find()) {
             String tag = inputs.group();
@@ -2458,12 +2736,43 @@ final class RealData {
         return "readable page with no known DSL labels or client blocks (menu/shell/fallback page)";
     }
 
+    static String joinKeys(java.util.Collection<String> keys) {
+        StringBuilder out = new StringBuilder();
+        for (String k : keys) {
+            if (out.length() > 0) out.append(',');
+            out.append(k);
+            if (out.length() > 400) break;
+        }
+        return out.toString();
+    }
+
+    static String missingDslFields(DslSnapshot d) {
+        if (d == null) return "all";
+        List<String> missing = new ArrayList<String>();
+        if (d.downKbps == null) missing.add("down");
+        if (d.upKbps == null) missing.add("up");
+        if (d.attainableDownKbps == null) missing.add("downAttainable");
+        if (d.attainableUpKbps == null) missing.add("upAttainable");
+        if (d.snrDownDb == null) missing.add("downNoise");
+        if (d.snrUpDb == null) missing.add("upNoise");
+        if (d.attenuationDownDb == null) missing.add("downAttenuation");
+        if (d.attenuationUpDb == null) missing.add("upAttenuation");
+        if (d.modulationType == null) missing.add("modulation");
+        if (d.profile == null) missing.add("profile");
+        if (d.showtime == null) missing.add("showtime");
+        if (d.crcDown == null) missing.add("crcDown");
+        if (d.fecDown == null) missing.add("fecDown");
+        return missing.isEmpty() ? "none" : joinKeys(missing);
+    }
+
     private static String discoverySummary(Discovery result, DslSnapshot bestDsl, int deviceCount) {
         int read = 0, timeouts = 0, http = 0, network = 0, session = 0;
         int labelPages = 0, maxLabels = 0, maxFields = 0, blocks = 0, safeLinks = 0;
         int inputValues = 0, inputMapped = 0, sessionRetries = 0;
         int scriptValues = 0, embeddedValues = 0;
         int jsAssignments = 0, jsObjects = 0, jsArrays = 0, elementValues = 0;
+        int deviceInputGroups = 0;
+        Set<String> mappedKeySet = new LinkedHashSet<String>();
         for (PageTrace p : result.trace) {
             if ("read".equals(p.outcome)) read++;
             if ("timeout".equals(p.outcome)) timeouts++;
@@ -2485,7 +2794,12 @@ final class RealData {
             jsObjects += p.jsObjects;
             jsArrays += p.jsArrays;
             elementValues += p.elementValues;
+            deviceInputGroups += p.deviceInputGroups;
+            if (!"none".equals(p.mappedKeys))
+                for (String k : p.mappedKeys.split(",")) mappedKeySet.add(k);
         }
+        String mappedKeys = mappedKeySet.isEmpty() ? "none" : joinKeys(mappedKeySet);
+        String missingDsl = bestDsl == null ? "all" : missingDslFields(bestDsl);
         String base = "attempted=" + result.trace.size() + " read=" + read
                 + " timeouts=" + timeouts + " httpFailures=" + http
                 + " networkFailures=" + network + " sessionFailures=" + session

@@ -722,8 +722,8 @@ public class RealDataTest {
         RealData.Discovery capped = RealData.discover(new RealData.PageReader() {
             public LegacyTlsProxy.Page read(String path) { return page("<html>menu</html>"); }
         }, manyVisited, now);
-        check("visited pages capped and home attempted", capped.visitedQueued == 8
-                && capped.trace.size() == 12
+        check("visited pages capped and home attempted", capped.visitedQueued == 5
+                && capped.trace.size() == 8
                 && capped.traceText().contains("name=/"), capped.summary);
 
 
@@ -795,7 +795,7 @@ public class RealDataTest {
         check("189KB embedded home DSL parsed", home.length() >= 189000
                 && embeddedDsl.downKbps == 25000.0 && "Up".equals(embeddedDsl.linkStatus)
                 && "17a".equals(embeddedDsl.profile) && embeddedDsl.crcDown == 5,
-                embeddedDsl.downKbps + "/" + embeddedDsl.linkStatus + "/" + embeddedDsl.profile);
+                embeddedDsl.downKbps + "/" + embeddedDsl.linkStatus + "/" + embeddedDsl.profile + "/crc=" + embeddedDsl.crcDown + "/" + embeddedDsl.crcUp);
         check("embedded client object parsed masked/ipv6 presence",
                 embeddedDevices.size() == 1 && embeddedDevices.get(0).ipv6Present
                         && !embeddedDevices.get(0).maskedMac().contains("02:00"),
@@ -837,6 +837,120 @@ public class RealDataTest {
         check("separate embedded up/down parsed", separate.upKbps == 3000.0
                 && separate.downKbps == 24000.0 && separate.snrDownDb == 15.5,
                 separate.upKbps + "/" + separate.downKbps);
+
+
+        // 4.4.1 phone trace regressions: downstream name family, bps, shadowing, select.
+        RealData.DslSnapshot stream = RealData.parseDslHtml(
+                "<input type=hidden name=Frm_UpStreamCurrBitRate value=2559>"
+                + "<input type=hidden name=Frm_DownStreamCurrBitRate value=21502>"
+                + "<input type=hidden name=Frm_DownStreamMaxBitRate value=66376>"
+                + "<input type=hidden name=Frm_UpStreamMaxBitRate value=16790>",
+                now, RealData.Source.ROUTER_PAGE);
+        check("DownStreamCurrBitRate family parsed", stream.downKbps == 21502.0
+                && stream.upKbps == 2559.0 && stream.attainableDownKbps == 66376.0,
+                stream.downKbps + "/" + stream.upKbps);
+        RealData.DslSnapshot bps = RealData.parseDslHtml(
+                "<table><tr><td>Downstream Rate</td><td>--</td></tr>"
+                + "<tr><td>Downstream Rate</td><td>21502000</td></tr></table>",
+                now, RealData.Source.ROUTER_PAGE);
+        check("shadowed downstream bps parsed", bps.downKbps == 21502.0,
+                String.valueOf(bps.downKbps));
+        RealData.DslSnapshot sel = RealData.parseDslHtml(
+                "<select name=Frm_DslProfile><option value=8a>8a</option>"
+                + "<option value=17a selected>17a</option></select>",
+                now, RealData.Source.ROUTER_PAGE);
+        check("select DSL value parsed", "17a".equals(sel.profile), String.valueOf(sel.profile));
+        java.util.List<RealData.LanDevice> macIp = RealData.parseDevicesHtml(
+                "<input type=hidden name=Frm_MACAddress1 value=02:00:00:00:00:11>"
+                + "<input type=hidden name=Frm_IPAddress1 value=192.168.1.60>"
+                + "<input type=hidden name=Frm_HostName1 value=Synthetic>");
+        check("MACAddress/IPAddress indexed device parsed", macIp.size() == 1,
+                String.valueOf(macIp.size()));
+        java.util.List<RealData.LanDevice> arp = RealData.parseDevicesHtml(
+                "<pre>ARP Table\nSyntheticBox 192.168.1.61 02:00:00:00:00:12</pre>");
+        check("ARP line device parsed", arp.size() == 1
+                && "SyntheticBox".equals(arp.get(0).hostname), String.valueOf(arp.size()));
+        check("discovery prunes settings pages",
+                !RealData.relevantDiscoveryPage("/getpage.lua?pid=1&nextpage=Internet_sntp_lua.lua")
+                && !RealData.relevantDiscoveryPage("/getpage.lua?pid=1&nextpage=firewall_lua.lua")
+                && RealData.relevantDiscoveryPage(
+                        "/getpage.lua?pid=1&nextpage=internet_dsl_interface_lua.lua"),
+                "prune");
+        check("export time is not ipv6",
+                DiagnosticsExport.redact("exportedAt=2026-12-30 9:56:39 \u0645")
+                        .contains("9:56:39")
+                && DiagnosticsExport.redact("addr fe80::1234:5678").contains("[ipv6 omitted]"),
+                DiagnosticsExport.redact("exportedAt=2026-12-30 9:56:39"));
+        check("session reason survives redaction",
+                DiagnosticsExport.redact("sessionErrorReason=http200_session_error_document_queryKeys_pid,nextpage")
+                        .contains("http200_session_error_document"),
+                "reason");
+
+
+        // 442s getpage regression: a trickling socket must die at the discovery
+        // deadline (15s), free the single permit, and the next read must work.
+        {
+            final java.net.ServerSocket server = new java.net.ServerSocket(0);
+            final int[] hits = { 0 };
+            Thread trickle = new Thread(new Runnable() {
+                public void run() {
+                    try {
+                        while (true) {
+                            final java.net.Socket c = server.accept();
+                            hits[0]++;
+                            new Thread(new Runnable() {
+                                public void run() {
+                                    try {
+                                        java.io.InputStream in = c.getInputStream();
+                                        byte[] buf = new byte[4096];
+                                        in.read(buf);
+                                        java.io.OutputStream out = c.getOutputStream();
+                                        if (hits[0] <= 1) {
+                                            out.write(("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n"
+                                                    + "Content-Length: 100000\r\n\r\n<html>")
+                                                    .getBytes("ISO-8859-1"));
+                                            out.flush();
+                                            for (int i = 0; i < 200; i++) {
+                                                Thread.sleep(500);
+                                                out.write('x');
+                                                out.flush();
+                                            }
+                                        } else {
+                                            byte[] body = "<html>recovered</html>".getBytes("ISO-8859-1");
+                                            out.write(("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n"
+                                                    + "Content-Length: " + body.length + "\r\n\r\n")
+                                                    .getBytes("ISO-8859-1"));
+                                            out.write(body);
+                                            out.flush();
+                                        }
+                                        c.close();
+                                    } catch (Exception ignored) { }
+                                }
+                            }).start();
+                        }
+                    } catch (Exception ignored) { }
+                }
+            });
+            trickle.setDaemon(true);
+            trickle.start();
+            LegacyTlsProxy proxy = new LegacyTlsProxy("127.0.0.1", 1, server.getLocalPort(),
+                    new ArrayList<TlsConnector>(), new LegacyTlsProxy.Listener() {
+                        public void onProxyError(int kind) { }
+                    });
+            proxy.setPlainMode(true);
+            proxy.beginDiscovery();
+            long t0 = System.currentTimeMillis();
+            LegacyTlsProxy.Page slowPage = proxy.readPageDiscovery(
+                    "/getpage.lua?pid=1002&nextpage=internet_dsl_interface_lua.lua");
+            long elapsed = System.currentTimeMillis() - t0;
+            check("trickling getpage dies at deadline", !slowPage.ok() && elapsed < 20000,
+                    "elapsed=" + elapsed + " ok=" + slowPage.ok());
+            LegacyTlsProxy.Page after = proxy.readPageDiscovery("/");
+            check("permit freed and session recovers after deadline",
+                    after.ok() && after.body != null && after.body.contains("recovered"),
+                    "ok=" + after.ok());
+            server.close();
+        }
 
         // Wavy progress geometry: 0/50/100, indeterminate sentinel, wave bounds.
         check("wavy 0/50/100 clamp", WavyProgressMath.clampFraction(0f) == 0f

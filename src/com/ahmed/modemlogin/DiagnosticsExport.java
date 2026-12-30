@@ -132,9 +132,22 @@ final class DiagnosticsExport {
                 .matcher(s).replaceAll("[mac omitted]");
         s = Pattern.compile("(?i)\\b[0-9a-f]{2}(?:-[0-9a-f]{2}){5}\\b")
                 .matcher(s).replaceAll("[mac omitted]");
-        s = Pattern.compile("(?i)(?<![0-9a-f:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}"
-                        + "(?:/[0-9]{1,3})?(?![0-9a-f:])")
-                .matcher(s).replaceAll("[ipv6 omitted]");
+        // IPv6, but a clock time (9:56:39) is not an address: require a hex letter,
+        // a "::" compression, or at least five groups.
+        java.util.regex.Matcher v6 = Pattern.compile(
+                "(?i)(?<![0-9a-f:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}"
+                        + "(?:/[0-9]{1,3})?(?![0-9a-f:])").matcher(s);
+        StringBuffer v6clean = new StringBuffer();
+        while (v6.find()) {
+            String v = v6.group();
+            boolean letter = v.matches("(?i).*[a-f].*");
+            int groups = v.split(":").length;
+            boolean address = letter || v.contains("::") || groups >= 5;
+            v6.appendReplacement(v6clean, java.util.regex.Matcher.quoteReplacement(
+                    address ? "[ipv6 omitted]" : v));
+        }
+        v6.appendTail(v6clean);
+        s = v6clean.toString();
         java.util.regex.Matcher ip = Pattern.compile(
                 "\\b(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\.){3}"
                         + "(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\b").matcher(s);
@@ -157,7 +170,8 @@ final class DiagnosticsExport {
                 if (c >= '0' && c <= '9') digit = true;
                 else if (Character.isLetter(c)) alpha = true;
             }
-            boolean knownSuite = v.startsWith("TLS_") || v.startsWith("SSL_");
+            boolean knownSuite = v.startsWith("TLS_") || v.startsWith("SSL_")
+                    || v.matches("(?i)(http[0-9]+|session|discovery|dsl|we|router)[a-z0-9_]*");
             token.appendReplacement(cleaned, java.util.regex.Matcher.quoteReplacement(
                     digit && alpha && !knownSuite ? "[token omitted]" : v));
         }
