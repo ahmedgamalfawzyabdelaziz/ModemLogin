@@ -423,6 +423,14 @@ final class RealData {
                     || s.source == Source.SYNTHETIC_FIXTURE || s.atMs <= 0
                     || s.atMs > nowMs + DAY_MS) return false;
             DslSnapshot latest = latestDsl();
+            // A shell/partial home read must never hide the last complete reading:
+            // only an explicit link-down state may replace a downstream rate.
+            if (latest != null && latest.downKbps != null
+                    && !"down".equalsIgnoreCase(s.linkStatus == null ? "" : s.linkStatus)
+                    && (s.downKbps == null
+                            || (latest.fieldCount() >= 8
+                                    && s.fieldCount() * 2 < latest.fieldCount())))
+                return true; // kept last complete reading; not a save failure
             if (latest != null && sameDsl(latest, s)) return true; // no duplicate history
             dsls.add(s);
             prune(nowMs);
@@ -2396,6 +2404,10 @@ final class RealData {
         String sessionKeys = "none";
         String missingDsl = "unknown";
         int deviceInputGroups;
+        int frameCount;
+        String frameSources = "none";
+        boolean homeShell;
+        String homeShellReason = "none";
         String reason = "unknown";
     }
 
@@ -2479,6 +2491,10 @@ final class RealData {
                         .append(" missingDsl=").append(p.missingDsl)
                         .append(" deviceInputGroups=").append(p.deviceInputGroups)
                         .append(" sessionKeys=").append(p.sessionKeys)
+                        .append(" frameCount=").append(p.frameCount)
+                        .append(" frameSources=").append(p.frameSources)
+                        .append(" homeShell=").append(p.homeShell)
+                        .append(" homeShellReason=").append(p.homeShellReason)
                         .append(" reason=").append(p.reason)
                         .append('\n');
             }
@@ -2648,6 +2664,7 @@ final class RealData {
                             }
                         });
         int done = 0;
+        boolean homeRetried = false;
         try {
             while (!queue.isEmpty() && done < 8) {
                 if (cancel != null && cancel.cancelled()) {
@@ -2744,6 +2761,16 @@ final class RealData {
                 trace.devicesParsed = parsedDevices.size();
                 for (LanDevice device : parsedDevices) devices.put(device.key(), device);
                 trace.reason = pageReason(trace);
+                boolean homeLike = "/".equals(path) || "live-dom".equals(entry.source);
+                trace.homeShell = homeLike && trace.dslLabels == 0
+                        && parsed.downKbps == null && parsedDevices.isEmpty()
+                        && trace.inputValues <= 2;
+                if (trace.homeShell) {
+                    trace.homeShellReason = trace.frameCount > 0
+                            ? "shell_with_frames_no_dsl_labels_or_values"
+                            : "shell_without_frames_no_dsl_labels_or_values";
+                    trace.reason += "; home shell incomplete (" + trace.homeShellReason + ")";
+                }
                 if (bestDsl != null && bestDsl.downKbps != null && !devices.isEmpty()) {
                     result.stopReason = "dsl_and_devices_read";
                     break;
@@ -2759,9 +2786,20 @@ final class RealData {
                             trace.reason += "; page cap reached before all safe links queued";
                             break;
                         }
-                        if (enqueue(queue, queued, linked.path, entry.depth + 1, linked.score,
+                        int linkedScore = linked.score
+                                + (trace.homeShell && "frame".equals(linked.source) ? 500 : 0);
+                        if (enqueue(queue, queued, linked.path, entry.depth + 1, linkedScore,
                                 linked.source, linked.label)) trace.queuedLinks++;
                         else trace.duplicateLinks++;
+                    }
+                    // Shell home with no usable frame/link: re-read home once; the
+                    // firmware sometimes serves a frame shell first, full page next.
+                    if (trace.homeShell && trace.queuedLinks == 0 && !homeRetried
+                            && trace.bodyBytes > 20000 && "/".equals(path)) {
+                        homeRetried = true;
+                        queued.remove("/");
+                        if (enqueue(queue, queued, "/", 0, 900, "home-retry",
+                                "router home")) trace.reason += "; home re-read queued once";
                     }
                 } else {
                     trace.reason += "; depth limit reached, links not followed";
@@ -2885,6 +2923,21 @@ final class RealData {
             String value = attrValue(tag, "value");
             if (value != null && value.trim().length() > 0) trace.inputValues++;
         }
+        java.util.LinkedHashSet<String> frameSrcs = new java.util.LinkedHashSet<String>();
+        Matcher frameTags = Pattern.compile("(?is)<(?:frame|iframe)\\b[^>]*>").matcher(html);
+        while (frameTags.find()) {
+            trace.frameCount++;
+            String src = attrValue(frameTags.group(), "src");
+            if (src != null && src.trim().length() > 0)
+                frameSrcs.add(tracePageName(src.trim()));
+        }
+        Matcher frameMarkers = Pattern.compile(
+                "<!--modemlogin-frame:([A-Za-z0-9_.-]{1,80})-->").matcher(html);
+        while (frameMarkers.find()) {
+            trace.frameCount++;
+            frameSrcs.add(frameMarkers.group(1));
+        }
+        if (!frameSrcs.isEmpty()) trace.frameSources = joinKeys(frameSrcs);
         Matcher clients = Pattern.compile("(?im)^\\s*client[- ]?[0-9]+\\s*$")
                 .matcher(visibleText(html));
         while (clients.find()) trace.clientBlocks++;
@@ -3151,10 +3204,23 @@ final class RealData {
         return scan;
     }
 
+    private static boolean frameSettingsPage(String path) {
+        String low = path.toLowerCase(Locale.ROOT);
+        String[] words = {"security", "account", "dmz", "remote", "management",
+                "credential", "password", "admin", "system", "firewall", "sntp",
+                "backup", "restore", "upgrade", "config", "_log", "log_"};
+        for (String w : words) if (low.contains(w)) return true;
+        return settingsDiscoveryPage(path);
+    }
+
     private static void addLink(LinkScan scan, Set<String> seen, String href, String label,
                                 String source) {
-        String safe = safeStatusPath(href == null ? null : href.trim().replace("&amp;", "&"),
-                label);
+        String clean = href == null ? null : href.trim().replace("&amp;", "&");
+        // A frame the firmware itself loads in the signed-in shell is a GET content
+        // page even when its name is opaque; action/settings names stay rejected.
+        String safe = "frame".equals(source) ? safeVisitedPath(clean)
+                : safeStatusPath(clean, label);
+        if (safe != null && "frame".equals(source) && frameSettingsPage(safe)) safe = null;
         if (safe == null) {
             scan.rejected++;
             return;

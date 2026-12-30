@@ -493,6 +493,76 @@ public class RealDataTest {
                         && !liveDom.traceText().contains("02:00:00:00:00:80"),
                 liveDom.traceText());
 
+        // 4.4.4 phone trace: home sometimes arrives as a shell (no DSL labels,
+        // one input) whose content lives in an opaque-named frame; visited and
+        // script pages answer session_error. The frame must be followed GET-only.
+        final List<String> shellRequested = new ArrayList<String>();
+        String shellHome = "<html><frameset><frame src='/mainFrame_lua.lua'>"
+                + "<frame src='/reboot_lua.lua'></frameset>"
+                + "<input type=hidden name=Frm_Unrelated value=x></html>";
+        RealData.Discovery shell = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                shellRequested.add(path);
+                if ("/".equals(path)) return page(shellHome);
+                if (path.contains("mainFrame")) return page(firmwareDsl + columnar);
+                return page("<html>IF_ERRORSTR session_error</html>");
+            }
+        }, Arrays.asList("/getpage.lua?pid=1002&nextpage=home_wlanDevice_lua.lua"), now);
+        check("shell home frame followed to DSL and devices",
+                shell.dsl != null && shell.dsl.downKbps != null && shell.devices != null
+                        && shell.devices.devices.size() == 3
+                        && !shellRequested.toString().contains("reboot"),
+                shell.summary + " requested=" + shellRequested);
+        check("shell trace names frames and reason, no secrets",
+                shell.trace.get(0).homeShell && shell.trace.get(0).frameCount == 2
+                        && shell.traceText().contains("frameSources=mainFrame_lua.lua")
+                        && shell.traceText().contains("shell_with_frames"),
+                shell.traceText());
+        // Merged live-DOM frame content (WLAN table inside a frame) parses.
+        String mergedDom = "<html><body>Local Network</body></html>"
+                + "<!--modemlogin-frame:home_wlanDevice_lua.lua-->\n" + columnar;
+        RealData.Discovery framed = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                if ("/".equals(path)) return page(firmwareDsl);
+                return page("<html>IF_ERRORSTR session_error</html>");
+            }
+        }, null, now, 15000L, null, null, mergedDom, "/");
+        check("devices parsed from merged frame DOM",
+                framed.devices != null && framed.devices.devices.size() == 3
+                        && framed.trace.get(0).frameCount == 1
+                        && framed.traceText().contains(
+                                "frameSources=home_wlanDevice_lua.lua"),
+                framed.traceText());
+        // Shell home with no frame/link: home re-read once, full page wins.
+        final int[] homeReads = {0};
+        RealData.Discovery retried = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                if ("/".equals(path)) {
+                    homeReads[0]++;
+                    return page(homeReads[0] == 1
+                            ? "<html><body>shell" + new String(new char[21000]).replace("\0","x") + "</body></html>" : firmwareDsl);
+                }
+                return page("<html>IF_ERRORSTR session_error</html>");
+            }
+        }, null, now);
+        check("incomplete shell home re-read once",
+                homeReads[0] == 2 && retried.dsl != null
+                        && retried.dsl.downKbps != null,
+                "homeReads=" + homeReads[0] + " " + retried.summary);
+        // Incomplete reading never hides last complete DSL; explicit down may.
+        RealData.SnapshotStore keepStore =
+                new RealData.SnapshotStore(new File(dir, "keep.tsv"));
+        keepStore.addDsl(fw, now);
+        RealData.DslSnapshot partialShell = RealData.parseDslHtml(
+                "<table><tr><td>Link Status</td><td>Up</td></tr></table>",
+                now + 60000, RealData.Source.ROUTER_PAGE);
+        boolean partialSaved = keepStore.addDsl(partialShell, now + 60000);
+        check("partial shell reading keeps complete DSL",
+                partialSaved && keepStore.latestDsl() != null
+                        && keepStore.latestDsl().downKbps != null,
+                "kept=" + (keepStore.latestDsl() == null
+                        ? null : keepStore.latestDsl().downKbps));
+
         // Auto-refresh data path: changed speed/errors replace the latest reading;
         // a failed refresh simply adds nothing, so the last good snapshot remains.
         RealData.SnapshotStore refreshStore =

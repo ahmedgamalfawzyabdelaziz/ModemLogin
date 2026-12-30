@@ -2369,22 +2369,47 @@ private void confirmClearCache() {
     private void captureRouterDom(final LegacyTlsProxy p) {
         if (web == null) { startDiscovery(p, null, null); return; }
         final boolean[] done = { false };
+        // Recursive same-origin frame capture: ZTE firmware serves the visible
+        // WLAN/LAN table inside a frame, so top-document-only snapshots missed it.
+        // Secrets/scripts removed in every document; caps: depth 3, 12 frames,
+        // ~700KB total; cycles and cross-origin frames are skipped.
         String script = "(function(){try{"
-                + "var live=document.querySelectorAll('input,select,textarea');"
-                + "var c=document.documentElement.cloneNode(true);"
+                + "var budget=[700000],seen=[],out=[];"
+                + "function clean(doc){var live=doc.querySelectorAll('input,select,textarea');"
+                + "var c=doc.documentElement.cloneNode(true);"
                 + "var cl=c.querySelectorAll('input,select,textarea');"
                 + "for(var i=Math.min(live.length,cl.length)-1;i>=0;i--){"
                 + "var n=((live[i].name||'')+' '+(live[i].id||'')).toLowerCase();"
-                + "if(/password|passwd|token|session|pppoe|serial|secret/.test(n)"
+                + "if(/password|passwd|passphrase|token|session|pppoe|serial|secret|psk|wpakey|wpa_key|wlan_key|credential|pin|auth|cookie/.test(n)"
                 + "||live[i].type==='password'){cl[i].remove();continue;}"
                 + "if(live[i].tagName==='SELECT'){cl[i].setAttribute('data-value',live[i].value);"
                 + "for(var j=0;j<cl[i].options.length;j++)"
                 + "cl[i].options[j].selected=(j===live[i].selectedIndex);}"
                 + "else if(live[i].tagName==='TEXTAREA'){cl[i].textContent=live[i].value;}"
                 + "else{cl[i].setAttribute('value',live[i].value);}}"
-                + "var x=c.querySelectorAll('script,iframe,object,embed,link');"
+                + "var x=c.querySelectorAll('script,object,embed,link,frame,iframe');"
                 + "for(var k=0;k<x.length;k++)x[k].remove();"
-                + "return (location.pathname||'/')+'\\n'+c.outerHTML.slice(0,400000);"
+                + "var ln=c.querySelectorAll('a,form');"
+                + "for(var m=0;m<ln.length;m++){"
+                + "var u=(ln[m].getAttribute('href')||ln[m].getAttribute('action')||'').toLowerCase();"
+                + "if(/token|session|password|secret|auth|cookie/.test(u)){"
+                + "ln[m].removeAttribute('href');ln[m].removeAttribute('action');}}"
+                + "return c.outerHTML;}"
+                + "function walk(win,depth){if(depth>3||out.length>=13||budget[0]<=0)return;"
+                + "var doc;try{doc=win.document;}catch(e){return;}"
+                + "if(!doc||!doc.documentElement)return;"
+                + "for(var i=0;i<seen.length;i++)if(seen[i]===doc)return;"
+                + "seen.push(doc);"
+                + "var path='/';try{path=win.location.pathname||'/';}catch(e){}"
+                + "var cap=depth===0?Math.min(300000,budget[0]):budget[0];"
+                + "var html=clean(doc).slice(0,Math.max(0,cap));"
+                + "budget[0]-=html.length;out.push({path:path,html:html});"
+                + "var frames=doc.querySelectorAll('frame,iframe');"
+                + "for(var j=0;j<frames.length;j++){"
+                + "try{var cw=frames[j].contentWindow;"
+                + "if(cw&&cw.location.origin===location.origin)walk(cw,depth+1);}"
+                + "catch(e){}}}"
+                + "walk(window,0);return JSON.stringify(out);"
                 + "}catch(e){return '';}})()";
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
             public void run() {
@@ -2401,15 +2426,31 @@ private void confirmClearCache() {
                     try {
                         Object parsed = new org.json.JSONTokener(value).nextValue();
                         if (parsed instanceof String && ((String) parsed).length() > 0) {
-                            String captured = (String) parsed;
-                            int split = captured.indexOf('\n');
-                            if (split > 0) {
-                                domPath = RealData.safeVisitedPath(
-                                        captured.substring(0, split));
-                                dom = captured.substring(split + 1);
-                            } else {
-                                dom = captured;
+                            org.json.JSONArray docs =
+                                    new org.json.JSONArray((String) parsed);
+                            StringBuilder merged = new StringBuilder();
+                            for (int i = 0; i < docs.length() && i < 13; i++) {
+                                org.json.JSONObject doc = docs.getJSONObject(i);
+                                String path = doc.optString("path", "/");
+                                String html = doc.optString("html", "");
+                                if (html.length() == 0) continue;
+                                if (i == 0) domPath = RealData.safeVisitedPath(path);
+                                else {
+                                    String safe = RealData.safeVisitedPath(path);
+                                    String name = safe == null ? "frame" : safe;
+                                    int slash = name.lastIndexOf('/');
+                                    if (slash >= 0) name = name.substring(slash + 1);
+                                    int q = name.indexOf('?');
+                                    if (q >= 0) name = name.substring(0, q);
+                                    if (!name.matches("[A-Za-z0-9_.-]{1,80}"))
+                                        name = "frame";
+                                    merged.append("<!--modemlogin-frame:")
+                                            .append(name).append("-->\n");
+                                }
+                                merged.append(html).append('\n');
+                                if (merged.length() > 720000) break;
                             }
+                            if (merged.length() > 0) dom = merged.toString();
                         }
                     } catch (Exception ignored) { }
                     if (discoveryCancel.get()) {
