@@ -98,7 +98,7 @@ final class DiagnosticsExport {
 
     private static String time(long ms) {
         if (ms <= 0) return "unknown";
-        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(new Date(ms));
+        return TimeText.dateTimeSeconds(ms);
     }
 
     private static String ensureNewline(String s) {

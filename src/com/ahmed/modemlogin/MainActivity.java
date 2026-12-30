@@ -153,6 +153,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private View weRoot;
     private WebView weWeb;
     private TextView weStatus;
+    private TextView weCredsButton;
     private boolean weOpen;
     private boolean weInspectBusy;
     private long weLastInspectAt;
@@ -435,6 +436,11 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             public void onExportDiagnostics() { exportDiagnostics(); }
             public void onDeleteDiagnostics() { confirmDeleteDiagnostics(); }
             public void onOpenWe() { openWePortal(); }
+            public void onSaveWeCredentials() {
+                guardWeCredentialEdit(new Runnable() {
+                    public void run() { showWeCredentialDialog(true); }
+                });
+            }
             public void onDeleteWeData() { confirmDeleteWeData(); }
             public void onDeleteSnapshots() { confirmDeleteSnapshots(); }
             public void onUpdatePrimary() { updatePrimary(); }
@@ -1528,8 +1534,7 @@ private void confirmClearCache() {
             dir.mkdirs();
             clearOldSharedFiles(dir);
             long nowMs = System.currentTimeMillis();
-            String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
-                    .format(new java.util.Date(nowMs));
+            String stamp = TimeText.fileStamp(nowMs);
             String name = "modem-log-" + stamp + "-" + (nowMs % 100000) + ".txt";
             byte[] data = AppLog.fullText().getBytes("UTF-8");
             java.io.File out = new java.io.File(dir, name);
@@ -1568,8 +1573,7 @@ private void confirmClearCache() {
             public void run() {
                 java.io.File dir = new java.io.File(getCacheDir(), LogFileProvider.DIR);
                 dir.mkdirs();
-                String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
-                        .format(new java.util.Date());
+                String stamp = TimeText.fileStamp(System.currentTimeMillis());
                 final String name = "modem-pages-" + stamp + ".txt";
                 java.io.File out = new java.io.File(dir, name);
                 String summary = null;
@@ -1878,8 +1882,7 @@ private void confirmClearCache() {
                     // connection state is the live handshake, never the fact that HTML arrived.
                     connected = html != null && proxy.currentSpec() != null;
                     if (connected) {
-                        lastOkAt = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.US)
-                                .format(new java.util.Date());
+                        lastOkAt = TimeText.time(System.currentTimeMillis());
                     }
                     AppLog.i("app", "first page " + (html == null ? "failed" : html.length() + "B")
                             + " in " + (System.currentTimeMillis() - t0) + "ms, connection "
@@ -2266,6 +2269,9 @@ private void confirmClearCache() {
     // ------------------------------------------------------------------ phase 2 real data
 
     private void refreshShellData() {
+        if (weCredsButton != null) weCredsButton.setText(
+                weStore != null && weStore.exists() && prefs != null && prefs.weKeepSession()
+                        ? "بيانات WE المحفوظة" : "احفظ WE وخليك كونكت");
         if (shell != null) shell.setWeState(weStore != null && weStore.exists(),
                 prefs != null && prefs.weKeepSession());
         if (shell != null) shell.setDiagnosticsTraceExists(
@@ -2442,8 +2448,7 @@ private void confirmClearCache() {
             java.io.File dir = new java.io.File(getCacheDir(), LogFileProvider.DIR);
             dir.mkdirs();
             clearOldSharedFiles(dir);
-            String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
-                    .format(new java.util.Date(info.exportedAtMs));
+            String stamp = TimeText.fileStamp(info.exportedAtMs);
             String name = "modemlogin-diagnostics-" + stamp + "-"
                     + (info.exportedAtMs % 100000) + ".txt";
             java.io.File out = new java.io.File(dir, name);
@@ -2554,7 +2559,11 @@ private void confirmClearCache() {
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
         readLp.setMarginStart(dp(8));
         bar.addView(read, readLp);
-        TextView creds = pill("بيانات WE المحفوظة", R.drawable.btn_ghost, R.color.text);
+        TextView creds = pill(weStore != null && weStore.exists()
+                        && prefs != null && prefs.weKeepSession()
+                        ? "بيانات WE المحفوظة" : "احفظ WE وخليك كونكت",
+                R.drawable.btn_ghost, R.color.text);
+        weCredsButton = creds;
         creds.setPadding(dp(16), dp(10), dp(16), dp(10));
         creds.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { guardWeCredentialEdit(new Runnable() {
@@ -2752,7 +2761,21 @@ private void confirmClearCache() {
             discoveryMessage = saved
                     ? "اتقرت باقة WE الرسمية واتحفظت كلقطة مؤرخة."
                     : "اتقرت باقة WE لكن حفظ اللقطة محليًا فشل.";
+            boolean keepConnected = weStore != null && weStore.exists()
+                    && prefs != null && prefs.weKeepSession();
             if (weStatus != null) weStatus.setText(discoveryMessage
+                    + (quota.renewalAtMs == null
+                            ? " تاريخ التجديد مش مكتوب في صفحة WE الحالية، فاللوحة هتعرضه "
+                                    + "بحسب قاعدتك (تنتهي بنهاية 15، والتجديد 16 الساعة 12:00 ص) وموسوم إنه مش "
+                                    + "قراءة رسمية. لو فتحت Usage Details / More Details "
+                                    + "وظهر التاريخ صراحة، دوس قراءة الباقة من هناك وهيتقدّم "
+                                    + "على القاعدة."
+                            : " تاريخ التجديد الرسمي اتقرأ من WE وهيتقدّم على قاعدة 16.")
+                    + (keepConnected
+                            ? " و«خليك عامل كونكت» مفعّل، فمش هتحتاج تسجل دخول كل شوية."
+                            : " عشان ما تسجلش دخول كل شوية، دوس «احفظ WE وخليك كونكت» "
+                                    + "فوق واحفظ بياناتك مشفرة على هاتفك وفعّل الخيار؛ "
+                                    + "دي خطوة اختيارية ومش هتتعمل من غيرك.")
                     + " تقدر ترجع للوحة وتشوفها في الرئيسية والحساب.");
             AppLog.i("we", "quota read saved=" + saved);
             refreshShellData();
@@ -2854,7 +2877,9 @@ private void confirmClearCache() {
         }
     }
 
-    private void showWeCredentialDialog() {
+    private void showWeCredentialDialog() { showWeCredentialDialog(false); }
+
+    private void showWeCredentialDialog(boolean defaultKeepOn) {
         final String[] saved = weStore == null ? null : weStore.load();
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
@@ -2884,7 +2909,7 @@ private void confirmClearCache() {
         form.addView(pass);
         final Switch keep = new Switch(this);
         keep.setText("خليك عامل كونكت: حفظ الجلسة وإعادة الدخول تلقائيًا عند انتهائها");
-        keep.setChecked(prefs == null || prefs.weKeepSession());
+        keep.setChecked(defaultKeepOn || prefs == null || prefs.weKeepSession());
         form.addView(keep);
         new AlertDialog.Builder(this)
                 .setTitle("بيانات WE المحفوظة")
@@ -2906,7 +2931,11 @@ private void confirmClearCache() {
                             prefs.resetWeAutoAttempts();
                             discoveryMessage = "اتحفظت بيانات WE مشفرة على هاتفك فقط.";
                             if (weStatus != null) weStatus.setText(discoveryMessage
-                                    + " افتح WE وهيعمل كونكت تلقائيًا على النطاق الرسمي.");
+                                    + (keep.isChecked()
+                                            ? " «خليك عامل كونكت» مفعّل: افتح WE وهيعمل كونكت "
+                                                    + "تلقائيًا على النطاق الرسمي."
+                                            : " «خليك عامل كونكت» مطفأ باختيارك، فهتسجل دخول "
+                                                    + "WE بنفسك لما الجلسة تنتهي."));
                             AppLog.i("we", "credentials saved encrypted");
                         } catch (Exception e) {
                             Toast.makeText(MainActivity.this,

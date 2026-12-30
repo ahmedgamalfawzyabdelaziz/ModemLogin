@@ -282,6 +282,36 @@ public class SecurityTest {
         check(!manager.contains("startActivity") || manager.contains("FLAG_GRANT_READ_URI_PERMISSION"),
                 "installer intent grants read on the verified file only");
 
+        String proxy = new String(Files.readAllBytes(new File(
+                System.getProperty("modemlogin.root", "."),
+                "src/com/ahmed/modemlogin/LegacyTlsProxy.java").toPath()),
+                StandardCharsets.UTF_8);
+        check(proxy.contains("captureRequestCookies(kept)")
+                        && proxy.indexOf("cookies.putAll(jar);")
+                                < proxy.indexOf("The WebView's current cookie wins"),
+                "current WebView SID wins over stale jar and is captured for discovery");
+        check(proxy.contains("readPage(withSessionToken(\"/\"), true, true, \"/\")")
+                        && proxy.contains("retry.sessionRetried = true")
+                        && !proxy.contains("sessionTokenValue +"),
+                "session_error refreshes home and retries once without logging token");
+        check(shell.contains("احفظ بيانات WE وخليك عامل كونكت")
+                        && main.contains("احفظ WE وخليك كونكت")
+                        && main.contains("خطوة اختيارية ومش هتتعمل من غيرك"),
+                "WE save/keep-connected step is clear and optional after quota read");
+        check(shell.contains("تنتهي بنهاية") && shell.contains("وعند 12:00 ص يبدأ يوم 16")
+                        && shell.contains("مش قراءة WE رسمية"),
+                "renewal rule explains end of 15 then renewal 16 at 12 ص without contradiction");
+        check("safeCacheKey strips session token".length() > 0
+                        && !LegacyTlsProxy.safeCacheKey(
+                                "/app.js?_sessionTOKEN=secret&v=2").contains("secret")
+                        && LegacyTlsProxy.safeCacheKey(
+                                "/app.js?_sessionTOKEN=secret&v=2").contains("v=2"),
+                "cache key never stores session token");
+        check(main.contains("showWeCredentialDialog(true)")
+                        && main.contains("مطفأ باختيارك"),
+                "keep-connected button defaults on and message stays truthful");
+
+
         System.out.println(bad == 0 ? "ALL SECURITY TESTS PASSED" : bad + " FAILED");
         if (bad != 0) System.exit(1);
     }

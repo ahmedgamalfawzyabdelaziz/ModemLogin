@@ -273,6 +273,10 @@ public class LegacyTlsProxy {
     /** Discovery-local cookie jar: follows SID rotation without overwriting the live session. */
     private final java.util.Map<String, String> discoveryCookies =
             new LinkedHashMap<String, String>();
+    /** ZTE session token captured only in memory; never logged, traced, or exported. */
+    private volatile String sessionTokenName;
+    private volatile String sessionTokenValue;
+    private volatile String discoveryReferer = "/";
 
     public LegacyTlsProxy(String host, int tlsPort, int plainPort, List<TlsConnector> connectors, Listener listener) {
         this.host = host;
@@ -378,6 +382,7 @@ public class LegacyTlsProxy {
         final boolean ok;
         /** Redacted content-type category only (html/text/other/unknown), never raw parameters. */
         final String contentType;
+        boolean sessionRetried;
         /** The cookies this response set, name to value. The login page is what hands the session out. */
         final Map<String, String> cookies;
         Page(int status, String body, String why, boolean ok) {
@@ -413,15 +418,104 @@ public class LegacyTlsProxy {
      * it, so a status page cannot corrupt the live WebView session.
      */
     public Page readPageDiscovery(String path) {
-        return readPage(path, true, true);
+        Page page = readPage(withSessionToken(path), true, true, discoveryReferer);
+        if (page != null && page.body != null && hasSessionErrorDocument(page.body)
+                && !"/".equals(path)) {
+            // ZTE binds some status pages to a rotating _sessionTOKEN/SID and to the
+            // navigation order. Refresh once from home (a safe GET), capture the new
+            // cookie/token in memory, then retry the same safe page exactly once.
+            Page home = readPage(withSessionToken("/"), true, true, "/");
+            if (home != null && home.body != null) captureSessionToken(home.body);
+            Page retry = readPage(withSessionToken(path), true, true, "/");
+            if (retry != null) {
+                retry.sessionRetried = true;
+                if (retry.body != null && !hasSessionErrorDocument(retry.body)) {
+                    discoveryReferer = path;
+                    return retry;
+                }
+                page = retry;
+            }
+        }
+        if (page != null && page.ok() && page.body != null
+                && !hasSessionErrorDocument(page.body)) discoveryReferer = path;
+        return page;
     }
 
     /** Starts a discovery run from the live session cookies, then tracks rotation locally. */
     public void beginDiscovery() {
+        discoveryReferer = "/";
         synchronized (discoveryCookies) {
             discoveryCookies.clear();
             synchronized (sessionCookies) { discoveryCookies.putAll(sessionCookies); }
         }
+    }
+
+    private String withSessionToken(String path) {
+        String name = sessionTokenName, value = sessionTokenValue;
+        if (path == null || "/".equals(path) || name == null || value == null
+                || path.toLowerCase(Locale.ROOT).contains(name.toLowerCase(Locale.ROOT) + "="))
+            return path;
+        return path + (path.indexOf('?') >= 0 ? "&" : "?") + name + "=" + urlEncode(value);
+    }
+
+    private void captureSessionToken(String text) {
+        if (text == null) return;
+        Matcher m = Pattern.compile("(?i)(_sessionTOKEN|sessionTOKEN|_sessionToken|sessionToken)"
+                + "(?:\\s*=\\s*[\"']?|\\s+value\\s*=\\s*[\"']|\"\\s*:\\s*\")"
+                + "([A-Za-z0-9._~%+\\-/=]{4,512})").matcher(text);
+        if (m.find()) {
+            sessionTokenName = m.group(1);
+            sessionTokenValue = m.group(2);
+            return;
+        }
+        Matcher input = Pattern.compile("(?is)<input\\b[^>]*(?:name|id)\\s*=\\s*"
+                + "[\"'](_sessionTOKEN|sessionTOKEN)[\"'][^>]*>").matcher(text);
+        if (input.find()) {
+            Matcher value = Pattern.compile("(?is)\\bvalue\\s*=\\s*[\"']([^\"']{4,512})[\"']")
+                    .matcher(input.group());
+            if (value.find()) {
+                sessionTokenName = input.group(1);
+                sessionTokenValue = value.group(1);
+            }
+        }
+    }
+
+    private void captureRequestCookies(String cookieHeader) {
+        if (cookieHeader == null) return;
+        for (String part : cookieHeader.split(";")) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            String name = part.substring(0, eq).trim();
+            String value = part.substring(eq + 1).trim();
+            if (name.length() == 0 || AUTH_COOKIE.equals(name)) continue;
+            sessionCookies.put(name, value);
+        }
+    }
+
+    private static boolean hasSessionErrorDocument(String body) {
+        if (body == null) return false;
+        if (Pattern.compile("(?is)<IF_ERRORSTR>\\s*[^<]+</IF_ERRORSTR>")
+                .matcher(body).find()) return true;
+        return Pattern.compile("(?i)(?:session_error|session error)\\s*[:=]")
+                .matcher(body).find();
+    }
+
+    /** Cache keys/logs never carry session/token/password query values. */
+    static String safeCacheKey(String path) {
+        if (path == null) return null;
+        int q = path.indexOf('?');
+        if (q < 0) return path;
+        StringBuilder out = new StringBuilder(path.substring(0, q));
+        String sep = "?";
+        for (String part : path.substring(q + 1).split("&")) {
+            String name = part.split("=", 2)[0].toLowerCase(Locale.ROOT);
+            if (name.contains("token") || name.contains("session")
+                    || name.contains("password") || name.contains("passwd")
+                    || name.contains("secret") || name.contains("auth")) continue;
+            out.append(sep).append(part);
+            sep = "&";
+        }
+        return out.toString();
     }
 
     /**
@@ -435,16 +529,25 @@ public class LegacyTlsProxy {
     }
 
     private Page readPage(String path, boolean withSession, boolean preserveSession) {
+        return readPage(path, withSession, preserveSession, "/");
+    }
+
+    private Page readPage(String path, boolean withSession, boolean preserveSession,
+                          String refererPath) {
         List<String[]> h = new ArrayList<String[]>();
         h.add(new String[] { "User-Agent", userAgent });
         h.add(new String[] { "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" });
         h.add(new String[] { "Accept-Language", "ar,en-US;q=0.8,en;q=0.7" });
-        h.add(new String[] { "Referer", "https://" + host + "/" });
+        String safeReferer = refererPath == null || !refererPath.startsWith("/")
+                ? "/" : refererPath.split("[?#]", 2)[0];
+        h.add(new String[] { "Referer", "https://" + host + safeReferer });
         try {
             // Its own connection on purpose: the prefetch must not depend on a pooled socket that
             // the modem may already have dropped, and it must not take one from the page either.
             Resp r = fetchFollowing("GET", path, h, new byte[0], false, withSession, preserveSession);
             String body = r.body.length > 0 ? new String(r.body, StandardCharsets.ISO_8859_1) : null;
+            captureSessionToken(path);
+            captureSessionToken(body);
             Map<String, String> set = new LinkedHashMap<String, String>();
             for (String[] hh : r.headers) {
                 if (!hh[0].equalsIgnoreCase("set-cookie")) continue;
@@ -505,6 +608,9 @@ public class LegacyTlsProxy {
         running = false;
         synchronized (visitedPages) { visitedPages.clear(); }
         synchronized (discoveryCookies) { discoveryCookies.clear(); }
+        sessionTokenName = null;
+        sessionTokenValue = null;
+        discoveryReferer = "/";
         clearPool();
         try { if (server != null) server.close(); } catch (IOException ignored) { }
     }
@@ -667,6 +773,7 @@ public class LegacyTlsProxy {
                 if (n.equals(AUTH_HEADER.toLowerCase(Locale.ROOT))) continue; // never forwarded
                 if (n.equals("cookie")) {
                     String kept = stripAuthCookie(h[1]);
+                    captureRequestCookies(kept);
                     if (kept != null) fwd.add(new String[] { h[0], kept });
                     continue;
                 }
@@ -681,7 +788,8 @@ public class LegacyTlsProxy {
                         ? new String[] { h[0], h[1].replace(loopOrigin, "https://" + host) } : h);
             }
 
-            String pageKey = method.equals("GET") ? targetPath(rl[1]) : null;
+            captureSessionToken(rl[1]);
+            String pageKey = method.equals("GET") ? safeCacheKey(targetPath(rl[1])) : null;
             if (pageKey != null) {
                 Cached ph = null;
                 if (skipPageCacheOnce) {
@@ -711,7 +819,7 @@ public class LegacyTlsProxy {
                 }
                 pageFromCache.put(pageKey, Boolean.FALSE);
             }
-            String cacheKey = method.equals("GET") && isStatic(rl[1]) ? targetPath(rl[1]) : null;
+            String cacheKey = method.equals("GET") && isStatic(rl[1]) ? safeCacheKey(targetPath(rl[1])) : null;
             if (cacheKey != null) {
                 Cached hit = cacheLookup(cacheKey);
                 if (hit != null) {
@@ -793,6 +901,8 @@ public class LegacyTlsProxy {
                 diskPut("a:" + cacheKey, r);
                 AppLog.i("cache", "store " + cacheKey + " " + r.body.length + "B");
             }
+            if (r.body != null && r.body.length > 0)
+                captureSessionToken(new String(r.body, StandardCharsets.ISO_8859_1));
             if (r.status == 200 && method.equals("GET")) {
                 String ct = r.header("Content-Type");
                 if (ct != null && ct.toLowerCase(Locale.ROOT).indexOf("html") >= 0) {
@@ -818,6 +928,8 @@ public class LegacyTlsProxy {
                         loggedInThisRun = false; // the session is gone: the cached login page is good again
                         synchronized (visitedPages) { visitedPages.clear(); }
                         synchronized (discoveryCookies) { discoveryCookies.clear(); }
+                        sessionTokenName = null;
+                        sessionTokenValue = null;
                     } else {
                         // Anything else -- the page behind the login, a settings page with a
                         // password field, a session answer -- is never cached as a login page.
@@ -1031,8 +1143,12 @@ public class LegacyTlsProxy {
             req.append(method).append(' ').append(path).append(" HTTP/1.1\r\n");
             req.append("Host: ").append(host).append("\r\n");
             Map<String, String> cookies = new LinkedHashMap<String, String>();
+            cookies.putAll(jar);
             for (String[] h : headers) {
                 if (h[0].equalsIgnoreCase("cookie")) {
+                    // The WebView's current cookie wins over any older jar copy: SID
+                    // rotation otherwise sends a stale session and ZTE answers
+                    // session_error even though the visible page is signed in.
                     for (String part : h[1].split(";")) {
                         int eq = part.indexOf('=');
                         if (eq > 0) cookies.put(part.substring(0, eq).trim(), part.substring(eq + 1).trim());
@@ -1041,7 +1157,6 @@ public class LegacyTlsProxy {
                     req.append(h[0]).append(": ").append(h[1]).append("\r\n");
                 }
             }
-            cookies.putAll(jar);
             if (!cookies.isEmpty()) {
                 StringBuilder cb = new StringBuilder();
                 for (Map.Entry<String, String> e : cookies.entrySet()) {
@@ -1777,8 +1892,7 @@ public class LegacyTlsProxy {
                 new java.io.FileOutputStream(out), "UTF-8"));
         try {
             w.println("#MPK1 page files");
-            w.println("#built " + new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", java.util.Locale.US)
-                    .format(new java.util.Date()));
+            w.println("#built " + TimeText.dateTimeSeconds(System.currentTimeMillis()));
             w.println("#count " + keep.size());
             for (DiskCache.Entry e : keep) {
                 w.println("==== path " + e.key.substring(2));

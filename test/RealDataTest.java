@@ -138,6 +138,33 @@ public class RealDataTest {
                 "corrupt=" + corrupt.corruptLines);
         check("delete all", reloaded.deleteAll() && reloaded.count() == 0, "deleted");
 
+
+        // Legacy Q snapshot with rounded-sum total is repaired from explicit plan total,
+        // and Q2 precision round-trips without inventing decimals.
+        File legacyFile = new File(dir, "legacy-quota.tsv");
+        Files.write(legacyFile.toPath(), Arrays.asList(
+                "Q|" + now + "|WE_OFFICIAL|149.0|45.0|104.0||Synthetic Plan (150 GB)"),
+                StandardCharsets.UTF_8);
+        RealData.SnapshotStore legacy = new RealData.SnapshotStore(legacyFile);
+        legacy.load(now);
+        check("legacy rounded-sum quota total repaired", legacy.latestQuota() != null
+                && legacy.latestQuota().totalGb == 150.0
+                && legacy.latestQuota().precision == RealData.QuotaPrecision.WHOLE_GB_ROUNDED
+                && legacy.exportRedacted().contains("precision=whole_gb_rounded"),
+                legacy.latestQuota() == null ? "null"
+                        : String.valueOf(legacy.latestQuota().totalGb));
+        check("legacy quota resaved as Q2", legacy.addQuota(
+                new RealData.QuotaSnapshot(now + 1000, RealData.Source.WE_OFFICIAL,
+                        "Synthetic Plan (150 GB)", 150.0, 45.18, 104.82, null,
+                        RealData.QuotaPrecision.DECIMAL, 0, 2, 2), now + 1000), "stored");
+        RealData.SnapshotStore legacyReloaded = new RealData.SnapshotStore(legacyFile);
+        legacyReloaded.load(now + 1000);
+        check("quota precision Q2 round-trip", legacyReloaded.latestQuota() != null
+                && legacyReloaded.latestQuota().precision == RealData.QuotaPrecision.DECIMAL
+                && legacyReloaded.latestQuota().remainingDecimals == 2
+                && legacyReloaded.latestQuota().totalGb == 150.0,
+                legacyReloaded.latestQuota() == null ? "null" : "ok");
+
         // Discovery: home-linked status page + documented fallbacks, GET reader only.
         final List<String> requested = new ArrayList<String>();
         RealData.PageReader reader = new RealData.PageReader() {
@@ -532,9 +559,134 @@ public class RealDataTest {
         check("opaque visited page re-read without query extras",
                 requested5.toString().contains("pid=777")
                 && !requested5.toString().contains("token=secret"), requested5.toString());
-        check("trace records link scan counts", linked.trace.get(1).linkCandidates >= 4
-                && linked.trace.get(1).safeLinks >= 3
-                && linked.trace.get(1).rejectedLinks >= 1, linked.traceText());
+        check("trace records link scan counts", linked.trace.get(0).linkCandidates >= 4
+                && linked.trace.get(0).safeLinks >= 3
+                && linked.trace.get(0).rejectedLinks >= 1, linked.traceText());
+
+        // 4.4.1 home trace: labels in table, values in separate-form ZTE inputs.
+        StringBuilder homeInputs = new StringBuilder("<html><body><h1>DSL Link Information</h1><table>");
+        String[] traceLabels = {"Link Status","Modulation Type","Actual Rate(Up/Down)",
+                "Attainable Rate(Up/Down)","Noise Margin(Up/Down)","Line Attenuation(Up/Down)",
+                "Output Power(Up/Down)","Data Path","Interleave Depth(Up/Down)",
+                "Interleave Delay(Up/Down)","INP(Up/Down)","Profile","Showtime Start",
+                "LinkEncap","CRC Errors(Up/Down)","FEC Errors(Up/Down)"};
+        for (String label : traceLabels)
+            homeInputs.append("<tr><td>").append(label).append("</td><td></td></tr>");
+        homeInputs.append("</table><form>");
+        homeInputs.append("<input type=hidden name=Frm_LinkStatus value=Up>");
+        homeInputs.append("<input type=hidden name=Frm_ModulationType value=VDSL2>");
+        homeInputs.append("<input type=hidden name=Frm_UpCurrBitRate value=2559>");
+        homeInputs.append("<input type=hidden name=Frm_DownCurrBitRate value=21502>");
+        homeInputs.append("<input type=hidden name=Frm_UpMaxBitRate value=16790>");
+        homeInputs.append("<input type=hidden name=Frm_DownMaxBitRate value=66376>");
+        homeInputs.append("<input type=hidden name=Frm_UpNoiseMargin value=28.3>");
+        homeInputs.append("<input type=hidden name=Frm_DownNoiseMargin value=22.6>");
+        homeInputs.append("<input type=hidden name=Frm_UpLineAttenuation value=0>");
+        homeInputs.append("<input type=hidden name=Frm_DownLineAttenuation value=6.6>");
+        homeInputs.append("<input type=hidden name=Frm_DslProfile value=17a>");
+        homeInputs.append("<input type=hidden name=Frm_ShowTimeStart value='2026-12-30 19:00'>");
+        homeInputs.append("<input type=hidden name=Frm_LinkEncap value=PTM>");
+        homeInputs.append("<input type=hidden name=Frm_ClientName1 value=SyntheticPhone>");
+        homeInputs.append("<input type=hidden name=Frm_ClientIPv4Address1 value=192.168.1.50>");
+        homeInputs.append("<input type=hidden name=Frm_ClientMACAddress1 value=02:00:00:00:00:01>");
+        homeInputs.append("<input type=hidden name=Frm_ClientName2 value=SyntheticLaptop>");
+        homeInputs.append("<input type=hidden name=Frm_ClientIPv4Address2 value=192.168.1.51>");
+        homeInputs.append("<input type=hidden name=Frm_ClientMACAddress2 value=02:00:00:00:00:02>");
+        for (int i = 0; i < 55; i++)
+            homeInputs.append("<input type=hidden name=Frm_Unrelated").append(i)
+                    .append(" value=x").append(i).append(">");
+        homeInputs.append("<input type=password name=Frm_Password value=never-read>");
+        homeInputs.append("<input type=hidden name=_sessionTOKEN value=never-exported>");
+        homeInputs.append("</form></body></html>");
+        final List<String> homeOrder = new ArrayList<String>();
+        RealData.Discovery homeDiscovery = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                homeOrder.add(path);
+                if ("/".equals(path)) return page(homeInputs.toString());
+                return page("<html>IF_ERRORSTR session_error</html>");
+            }
+        }, Arrays.asList("/getpage.lua?pid=1002&nextpage=internet_dsl_interface_lua.lua",
+                "/getpage.lua?pid=1002&nextpage=home_wlanDevice_lua.lua"), now);
+        check("discovery reads home first for ZTE session rotation",
+                homeOrder.size() > 0 && "/".equals(homeOrder.get(0)), homeOrder.toString());
+        check("separate-form ZTE inputs map to DSL",
+                homeDiscovery.dsl != null && homeDiscovery.dsl.downKbps != null
+                        && homeDiscovery.dsl.downKbps == 21502,
+                String.valueOf(homeDiscovery.dsl == null ? null : homeDiscovery.dsl.downKbps));
+        check("indexed client inputs map to devices",
+                homeDiscovery.devices != null && homeDiscovery.devices.devices.size() == 2,
+                homeDiscovery.summary);
+        check("trace counts mapped inputs",
+                homeDiscovery.trace.get(0).inputValues >= 70
+                        && homeDiscovery.trace.get(0).inputMapped >= 10,
+                homeDiscovery.traceText());
+        check("token/password inputs absent from trace",
+                !homeDiscovery.traceText().contains("never-exported")
+                        && !homeDiscovery.traceText().contains("never-read"),
+                "redacted");
+
+
+        // 12-hour display boundaries + user renewal rule (16th 12:00 ص).
+        java.util.TimeZone utc = java.util.TimeZone.getTimeZone("UTC");
+        java.util.Calendar tc = java.util.Calendar.getInstance(utc);
+        tc.set(2026, 11, 30, 0, 5, 0); tc.set(java.util.Calendar.MILLISECOND, 0);
+        check("12h midnight is 12 ص", "12:05 ص".equals(TimeText.time(tc.getTimeInMillis(), utc)),
+                TimeText.time(tc.getTimeInMillis(), utc));
+        tc.set(java.util.Calendar.HOUR_OF_DAY, 12);
+        check("12h noon is 12 م", "12:05 م".equals(TimeText.time(tc.getTimeInMillis(), utc)),
+                TimeText.time(tc.getTimeInMillis(), utc));
+        tc.set(java.util.Calendar.HOUR_OF_DAY, 13);
+        check("12h 13 is 1 م", "1:05 م".equals(TimeText.time(tc.getTimeInMillis(), utc)),
+                TimeText.time(tc.getTimeInMillis(), utc));
+        tc.set(java.util.Calendar.HOUR_OF_DAY, 23);
+        check("12h 23 is 11 م", "11:05 م".equals(TimeText.time(tc.getTimeInMillis(), utc)),
+                TimeText.time(tc.getTimeInMillis(), utc));
+        java.util.Calendar rc = java.util.Calendar.getInstance();
+        rc.set(2026, 11, 30, 21, 0, 0); rc.set(java.util.Calendar.MILLISECOND, 0);
+        long rule = RealData.nextUserRuleRenewalMs(rc.getTimeInMillis());
+        java.util.Calendar out = java.util.Calendar.getInstance();
+        out.setTimeInMillis(rule);
+        check("renewal rule crosses year to Jan 16 midnight",
+                out.get(java.util.Calendar.YEAR) == 2027
+                        && out.get(java.util.Calendar.MONTH) == 0
+                        && out.get(java.util.Calendar.DAY_OF_MONTH) == 16
+                        && out.get(java.util.Calendar.HOUR_OF_DAY) == 0,
+                out.getTime().toString());
+        rc.set(2027, 0, 15, 23, 59, 0);
+        out.setTimeInMillis(RealData.nextUserRuleRenewalMs(rc.getTimeInMillis()));
+        check("renewal rule before 16th stays same month",
+                out.get(java.util.Calendar.MONTH) == 0
+                        && out.get(java.util.Calendar.DAY_OF_MONTH) == 16, out.getTime().toString());
+        rc.set(2027, 0, 16, 0, 0, 0);
+        out.setTimeInMillis(RealData.nextUserRuleRenewalMs(rc.getTimeInMillis()));
+        check("renewal rule at exact moment rolls to next month",
+                out.get(java.util.Calendar.MONTH) == 1
+                        && out.get(java.util.Calendar.DAY_OF_MONTH) == 16, out.getTime().toString());
+        rc.set(2027, 0, 16, 0, 1, 0);
+        out.setTimeInMillis(RealData.nextUserRuleRenewalMs(rc.getTimeInMillis()));
+        check("renewal rule after moment rolls to Feb 16",
+                out.get(java.util.Calendar.MONTH) == 1
+                        && out.get(java.util.Calendar.DAY_OF_MONTH) == 16, out.getTime().toString());
+
+
+        // Review cases: settings inputs are not DSL readings; unrelated indexed
+        // tables do not compose a device.
+        RealData.DslSnapshot settingsOnly = RealData.parseDslHtml(
+                "<form><input type=hidden name=Frm_WlanUpRateLimit value=999>"
+                + "<input type=hidden name=Frm_CrcThreshold value=777>"
+                + "<input type=hidden name=Frm_UserProfile value=admin></form>",
+                now, RealData.Source.ROUTER_PAGE);
+        check("DSL settings inputs rejected", settingsOnly == null
+                || (settingsOnly.upKbps == null && settingsOnly.crcUp == null
+                        && settingsOnly.profile == null), "settings");
+        java.util.List<RealData.LanDevice> composed = RealData.parseDevicesHtml(
+                "<form><input type=hidden name=Frm_DhcpMacAddress1 value=02:00:00:00:00:09>"
+                + "<input type=hidden name=Frm_WlanIpAddress1 value=192.168.1.99>"
+                + "<input type=hidden name=Frm_HostName1 value=Other></form>");
+        check("unrelated indexed tables do not compose device",
+                composed == null || composed.isEmpty(),
+                composed == null ? "null" : String.valueOf(composed.size()));
+
 
         // Labels reached but values empty: summary must say that, not generic no-reading.
         String labelsNoValues = "<table><tr><td>Link Status</td><td></td></tr>"

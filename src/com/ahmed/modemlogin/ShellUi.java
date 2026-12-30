@@ -81,6 +81,9 @@ public final class ShellUi {
         /** Open the official WE portal (user signs in personally; saved login autofills there). */
         default void onOpenWe() { }
 
+        /** Save WE credentials / enable keep-connected (user choice, never forced). */
+        default void onSaveWeCredentials() { }
+
         /** Delete saved WE credentials/session (coordinator confirms first). */
         default void onDeleteWeData() { }
 
@@ -545,14 +548,20 @@ public final class ShellUi {
         } else {
             hero.addView(text(quota.plan == null ? (quota.source == RealData.Source.WE_OFFICIAL ? "باقة WE الرسمية" : "باقة WE") : quota.plan,
                     15, p.heroDim, true), matchWrap());
-            TextView remaining = text(ltr(fmt(quota.remaining()) + " GB"), 36, p.onNavy, true);
+            TextView remaining = text(ltr(fmtQuota(quota.remaining(), quota.remainingDecimals)
+                    + " GB"), 36, p.onNavy, true);
             remaining.setTextDirection(View.TEXT_DIRECTION_LTR);
             remaining.setGravity(Gravity.START);
             hero.addView(remaining, matchWrap());
-            hero.addView(text("المتبقي من " + ltr(fmt(quota.total()) + " GB")
-                    + " — مستخدم " + ltr(fmt(quota.used()) + " GB")
-                    + " (" + ltr(fmt(quota.usedPercent()) + "%") + ")",
+            hero.addView(text("المتبقي من " + ltr(fmtQuota(quota.total(), quota.totalDecimals)
+                    + " GB")
+                    + " — مستخدم " + ltr(fmtQuota(quota.used(), quota.usedDecimals) + " GB")
+                    + " (" + ltr(fmtPercent(quota) + "%") + ")",
                     15, p.onNavy, false), matchWrap());
+            if (quota.roundedWholeGb()) {
+                hero.addView(text("قيم البطاقة مقربة لأقرب جيجا كما تعرضها WE؛ "
+                        + "الإجمالي من اسم الباقة الصريح.", 13, p.heroDim, false), matchWrap());
+            }
             Double remainingPercent = quota.remainingPercent();
             BarView bar = new BarView(activity,
                     remainingPercent == null ? 0f : remainingPercent.floatValue() / 100f,
@@ -562,13 +571,30 @@ public final class ShellUi {
             barLp.topMargin = dp(14);
             barLp.bottomMargin = dp(10);
             hero.addView(bar, barLp);
-            Long days = quota.daysToRenewal(System.currentTimeMillis());
+            long nowMs = System.currentTimeMillis();
+            Long days = quota.daysToRenewal(nowMs);
             boolean renewalPast = quota.renewalAtMs != null
-                    && quota.renewalAtMs <= System.currentTimeMillis();
-            hero.addView(text(days == null ? "تاريخ التجديد: غير متاح"
-                            : renewalPast ? "تاريخ التجديد المسجل عدى؛ محتاج قراءة رسمية جديدة"
-                            : "التجديد بعد " + ltr(String.valueOf(days)) + " يوم",
-                    14, p.heroDim, false), matchWrap());
+                    && quota.renewalAtMs <= nowMs;
+            String renewalText;
+            if (quota.renewalAtMs != null && !renewalPast) {
+                renewalText = "التجديد الرسمي من WE: " + dateText(quota.renewalAtMs)
+                        + " (بعد " + ltr(String.valueOf(days)) + " يوم)";
+            } else if (renewalPast) {
+                renewalText = "تاريخ التجديد الرسمي المسجل عدى؛ محتاج قراءة WE جديدة";
+            } else {
+                long rule = RealData.nextUserRuleRenewalMs(nowMs);
+                long ruleDays = Math.max(0, (rule - nowMs + 86399999L) / 86400000L);
+                String endDate = new java.text.SimpleDateFormat("yyyy-MM-dd",
+                        java.util.Locale.US).format(new java.util.Date(rule - 86400000L));
+                renewalText = "تنتهي بنهاية " + endDate
+                        + "، والتجديد " + dateText(rule)
+                        + " (بعد " + ltr(String.valueOf(ruleDays)) + " يوم؛ "
+                        + "بحسب قاعدتك: WE تكتب 15 لأن الباقة تنتهي بنهاية يوم 15، "
+                        + "وعند 12:00 ص يبدأ يوم 16 وهو موعد التجديد. "
+                        + "مش قراءة WE رسمية — التاريخ مش مكتوب في صفحة WE الحالية، "
+                        + "ولو ظهر في Usage Details هيتقدّم على القاعدة)";
+            }
+            hero.addView(text(renewalText, 14, p.heroDim, false), matchWrap());
             hero.addView(text("آخر قراءة رسمية: " + dateText(quota.atMs)
                             + (isStale(quota.atMs) ? " (قديمة — مش قراءة حالية)" : ""),
                     14, p.heroDim, false), matchWrap());
@@ -856,6 +882,22 @@ public final class ShellUi {
             }
         });
         page.addView(link, spaced());
+        if (!weCredentialsSaved || !weKeepSession) {
+            Button saveWe = primaryButton(weCredentialsSaved
+                    ? "فعّل «خليك عامل كونكت» لWE"
+                    : "احفظ بيانات WE وخليك عامل كونكت");
+            saveWe.setContentDescription("حفظ اسم مستخدم وكلمة مرور WE مشفرين على الهاتف "
+                    + "وتفعيل إعادة الدخول التلقائية، باختيارك");
+            saveWe.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (listener != null) listener.onSaveWeCredentials();
+                }
+            });
+            page.addView(saveWe, spaced());
+            page.addView(noteCard("خطوة اختيارية: من غيرها هتسجل دخول WE بنفسك كل ما "
+                    + "الجلسة تنتهي. لو حفظت البيانات وفعّلت «خليك عامل كونكت»، "
+                    + "البرنامج هيعيد الدخول لوحده على WE الرسمي بس."), spaced());
+        }
         page.addView(noteCard("الدخول على my.te.eg الرسمي بس. لو اخترت حفظ اسم المستخدم "
                 + "وكلمة المرور، بيتحفظوا مشفرين بمفتاح Android Keystore على هاتفك فقط: "
                 + "مش في المحادثة، ومش في سجل أو تصدير التشخيص، ومفيش نسخ احتياطي سحابي. "
@@ -920,6 +962,23 @@ public final class ShellUi {
                 : String.format(java.util.Locale.US, "%.2f", value);
     }
 
+    /** Show only the precision WE itself showed; whole-GB card values get no invented .00. */
+    private static String fmtQuota(Double value, int decimals) {
+        if (value == null) return "غير متاح";
+        if (decimals == 0) return String.format(java.util.Locale.US, "%.0f", value);
+        if (decimals < 0 && Math.abs(value - Math.rint(value)) < 0.000001)
+            return String.format(java.util.Locale.US, "%.0f", value);
+        int shown = decimals < 0 ? 2 : Math.min(decimals, 6);
+        return String.format(java.util.Locale.US, "%." + shown + "f", value);
+    }
+
+    private static String fmtPercent(RealData.QuotaSnapshot quota) {
+        Double value = quota.usedPercent();
+        if (value == null) return "غير متاح";
+        return String.format(java.util.Locale.US,
+                quota.roundedWholeGb() ? "%.1f" : "%.2f", value);
+    }
+
     private static String rateText(Double kbps) {
         if (kbps == null) return "غير متاح";
         return kbps >= 1000 ? String.format(java.util.Locale.US, "%.2f Mbps", kbps / 1000.0)
@@ -957,8 +1016,7 @@ public final class ShellUi {
     }
 
     private static String dateText(long atMs) {
-        return new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
-                .format(new java.util.Date(atMs));
+        return TimeText.dateTime(atMs);
     }
 
     // ------------------------------------------------------------------ state card

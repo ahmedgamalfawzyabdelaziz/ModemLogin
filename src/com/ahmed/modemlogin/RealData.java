@@ -37,10 +37,26 @@ final class RealData {
 
     enum Source { WE_OFFICIAL, ROUTER_PAGE, SYNTHETIC_FIXTURE }
 
+    /** How much precision the source itself showed; never upgrade rounded card values. */
+    enum QuotaPrecision { UNKNOWN, WHOLE_GB_ROUNDED, DECIMAL }
+
     static final long RETENTION_MS = 24L * 30L * 24L * 60L * 60L * 1000L;
     private static final long DAY_MS = 24L * 60L * 60L * 1000L;
 
     // ------------------------------------------------------------------ quota
+
+    /** User-stated rule: renewal on day 16 at 12:00 ص local. Not an official WE reading. */
+    static long nextUserRuleRenewalMs(long nowMs) {
+        java.util.Calendar c = java.util.Calendar.getInstance(java.util.Locale.US);
+        c.setTimeInMillis(nowMs);
+        c.set(java.util.Calendar.DAY_OF_MONTH, 16);
+        c.set(java.util.Calendar.HOUR_OF_DAY, 0);
+        c.set(java.util.Calendar.MINUTE, 0);
+        c.set(java.util.Calendar.SECOND, 0);
+        c.set(java.util.Calendar.MILLISECOND, 0);
+        if (nowMs >= c.getTimeInMillis()) c.add(java.util.Calendar.MONTH, 1);
+        return c.getTimeInMillis();
+    }
 
     static final class QuotaSnapshot {
         final long atMs;
@@ -50,9 +66,20 @@ final class RealData {
         final Double usedGb;        // null = unknown
         final Double remainingGb;   // null = unknown
         final Long renewalAtMs;     // null = unknown
+        final QuotaPrecision precision;
+        final int totalDecimals;    // -1 = source precision unknown
+        final int usedDecimals;
+        final int remainingDecimals;
 
         QuotaSnapshot(long atMs, Source source, String plan, Double totalGb, Double usedGb,
                       Double remainingGb, Long renewalAtMs) {
+            this(atMs, source, plan, totalGb, usedGb, remainingGb, renewalAtMs,
+                    QuotaPrecision.UNKNOWN, -1, -1, -1);
+        }
+
+        QuotaSnapshot(long atMs, Source source, String plan, Double totalGb, Double usedGb,
+                      Double remainingGb, Long renewalAtMs, QuotaPrecision precision,
+                      int totalDecimals, int usedDecimals, int remainingDecimals) {
             this.atMs = atMs;
             this.source = source;
             this.plan = clean(plan);
@@ -60,7 +87,17 @@ final class RealData {
             this.usedGb = nonNegative(usedGb);
             this.remainingGb = nonNegative(remainingGb);
             this.renewalAtMs = renewalAtMs != null && renewalAtMs > 0 ? renewalAtMs : null;
+            this.precision = precision == null ? QuotaPrecision.UNKNOWN : precision;
+            this.totalDecimals = clampDecimals(totalDecimals);
+            this.usedDecimals = clampDecimals(usedDecimals);
+            this.remainingDecimals = clampDecimals(remainingDecimals);
         }
+
+        private static int clampDecimals(int value) {
+            return value < 0 ? -1 : Math.min(value, 6);
+        }
+
+        boolean roundedWholeGb() { return precision == QuotaPrecision.WHOLE_GB_ROUNDED; }
 
         boolean usable() {
             if (source == null || atMs <= 0) return false;
@@ -461,6 +498,9 @@ final class RealData {
                         .append(" usedGb=").append(num(s.usedGb))
                         .append(" remainingGb=").append(num(s.remainingGb))
                         .append(" renewalAt=").append(s.renewalAtMs == null ? "unknown" : s.renewalAtMs)
+                        .append(" precision=").append(s.precision.name().toLowerCase(Locale.ROOT))
+                        .append(" decimals=").append(s.totalDecimals).append('/')
+                        .append(s.usedDecimals).append('/').append(s.remainingDecimals)
                         .append('\n');
             }
             for (DslSnapshot s : dsls) {
@@ -541,9 +581,11 @@ final class RealData {
                 out = new BufferedWriter(new OutputStreamWriter(
                         new FileOutputStream(tmp), StandardCharsets.UTF_8));
                 for (QuotaSnapshot s : quotas) {
-                    out.write("Q|" + s.atMs + "|" + s.source + "|" + num(s.totalGb) + "|"
+                    out.write("Q2|" + s.atMs + "|" + s.source + "|" + num(s.totalGb) + "|"
                             + num(s.usedGb) + "|" + num(s.remainingGb) + "|"
-                            + (s.renewalAtMs == null ? "" : s.renewalAtMs) + "|" + esc(s.plan));
+                            + (s.renewalAtMs == null ? "" : s.renewalAtMs) + "|" + esc(s.plan)
+                            + "|" + s.precision.name() + "|" + s.totalDecimals + "|"
+                            + s.usedDecimals + "|" + s.remainingDecimals);
                     out.newLine();
                 }
                 for (DslSnapshot s : dsls) {
@@ -590,10 +632,22 @@ final class RealData {
 
         private void parseLine(String line) {
             String[] f = line.split("\\|", -1);
-            if ("Q".equals(f[0]) && f.length == 8) {
-                QuotaSnapshot s = new QuotaSnapshot(Long.parseLong(f[1]), Source.valueOf(f[2]),
-                        unesc(f[7]), parseDouble(f[3]), parseDouble(f[4]), parseDouble(f[5]),
-                        f[6].length() == 0 ? null : Long.valueOf(f[6]));
+            if (("Q".equals(f[0]) && f.length == 8)
+                    || ("Q2".equals(f[0]) && f.length == 12)) {
+                QuotaPrecision precision = QuotaPrecision.UNKNOWN;
+                int totalDecimals = -1, usedDecimals = -1, remainingDecimals = -1;
+                if (f.length == 12) {
+                    try { precision = QuotaPrecision.valueOf(f[8]); }
+                    catch (Exception ignored) { precision = QuotaPrecision.UNKNOWN; }
+                    totalDecimals = parseIntOr(f[9], -1);
+                    usedDecimals = parseIntOr(f[10], -1);
+                    remainingDecimals = parseIntOr(f[11], -1);
+                }
+                QuotaSnapshot s = repairLegacyQuotaTotal(new QuotaSnapshot(
+                        Long.parseLong(f[1]), Source.valueOf(f[2]), unesc(f[7]),
+                        parseDouble(f[3]), parseDouble(f[4]), parseDouble(f[5]),
+                        f[6].length() == 0 ? null : Long.valueOf(f[6]), precision,
+                        totalDecimals, usedDecimals, remainingDecimals));
                 if (s.usable() && s.source != Source.SYNTHETIC_FIXTURE) quotas.add(s);
                 else corruptLines++;
             } else if ("D2".equals(f[0]) && f.length == 32) {
@@ -663,6 +717,71 @@ final class RealData {
             "(-?[0-9]+(?:[.,][0-9]+)?)\\s*(GB|GiB|MB|MiB|جيجا|جيجابايت|ميجا)",
             Pattern.CASE_INSENSITIVE);
 
+    private static final class QuotaValue {
+        final double value;
+        final int decimals;
+        QuotaValue(double value, int decimals) { this.value = value; this.decimals = decimals; }
+    }
+
+    private static int decimalsOf(String number) {
+        int dot = Math.max(number.indexOf('.'), number.indexOf(','));
+        return dot < 0 ? 0 : number.length() - dot - 1;
+    }
+
+    private static QuotaValue quotaValue(String number, String unit) {
+        double value = gbValue(number, unit);
+        int decimals = decimalsOf(number);
+        // An integer MB value can still be a fractional GB value after conversion.
+        if (unit != null && (unit.equalsIgnoreCase("MB") || unit.equalsIgnoreCase("MiB")
+                || unit.equals("ميجا")) && Math.abs(value - Math.rint(value)) > 0.000001)
+            decimals = Math.max(decimals, 2);
+        return new QuotaValue(value, decimals);
+    }
+
+    /**
+     * Pre-4.4.1 snapshots could store used+remaining as total when the plan name carried
+     * "(150 GB)" in parentheses. Repair only that exact rounded-sum shape on load; an
+     * explicit plan total wins, and unrelated totals are never rewritten.
+     */
+    private static QuotaSnapshot repairLegacyQuotaTotal(QuotaSnapshot s) {
+        if (s == null || s.plan == null) return s;
+        QuotaValue explicit = explicitPlanTotal(s.plan);
+        if (explicit == null) return s;
+        boolean integral = s.usedGb != null && s.remainingGb != null
+                && Math.abs(s.usedGb - Math.rint(s.usedGb)) < 0.000001
+                && Math.abs(s.remainingGb - Math.rint(s.remainingGb)) < 0.000001;
+        boolean roundedSum = integral && s.totalGb != null
+                && Math.abs(s.usedGb + s.remainingGb - s.totalGb) < 0.000001
+                && Math.abs(explicit.value - s.totalGb)
+                        <= Math.max(2.0, explicit.value * 0.02);
+        if (s.totalGb == null && integral
+                && s.usedGb + s.remainingGb > explicit.value
+                        + Math.max(2.0, explicit.value * 0.02)) return s;
+        if (s.totalGb != null && !roundedSum
+                && Math.abs(s.totalGb - explicit.value) > 0.000001) return s;
+        if (s.totalGb != null && Math.abs(s.totalGb - explicit.value) < 0.000001
+                && s.precision != QuotaPrecision.UNKNOWN) return s;
+        QuotaPrecision precision = s.precision;
+        int totalDecimals = explicit.decimals;
+        int usedDecimals = s.usedDecimals, remainingDecimals = s.remainingDecimals;
+        if (integral && precision == QuotaPrecision.UNKNOWN) {
+            precision = QuotaPrecision.WHOLE_GB_ROUNDED;
+            usedDecimals = 0;
+            remainingDecimals = 0;
+        }
+        return new QuotaSnapshot(s.atMs, s.source, s.plan, explicit.value, s.usedGb,
+                s.remainingGb, s.renewalAtMs, precision, totalDecimals, usedDecimals,
+                remainingDecimals);
+    }
+
+    private static QuotaValue explicitPlanTotal(String plan) {
+        Matcher m = Pattern.compile("[\\[(]\\s*([0-9]+(?:[.,][0-9]+)?)\\s*"
+                + "(GB|GiB|MB|MiB)\\s*[\\])]", Pattern.CASE_INSENSITIVE).matcher(plan);
+        if (!m.find()) return null;
+        QuotaValue value = quotaValue(m.group(1), m.group(2));
+        return value.value > 0 && value.value <= 100000 ? value : null;
+    }
+
     /**
      * Labelled quota text only. Until the official WE portal structure is inspected with the user
      * signed in, this is proven against synthetic fixtures and must not be pointed at a guessed
@@ -671,39 +790,70 @@ final class RealData {
     static QuotaSnapshot parseQuotaText(String text, long atMs, Source source) {
         if (text == null) return null;
         String normalized = normalizeDigits(text);
-        Double remaining = labelledGb(normalized,
+        QuotaValue remaining = labelledQuotaValue(normalized,
                 "المتبقي من الباقة", "السعة المتبقية", "المتبقي", "متبقي",
                 "remaining quota", "remaining balance", "remaining", "available quota", "left");
-        Double used = labelledGb(normalized,
+        QuotaValue used = labelledQuotaValue(normalized,
                 "المستهلك من الباقة", "السعة المستهلكة", "المستهلك", "المستخدم",
                 "used quota", "consumed", "usage", "used");
-        Double total = labelledGb(normalized,
+        QuotaValue total = labelledQuotaValue(normalized,
                 "إجمالي الباقة", "اجمالي الباقة", "حجم الباقة", "السعة الأساسية",
                 "total quota", "package size", "basic quota", "total",
                 "الإجمالي", "الاجمالي");
         if (remaining == null || total == null) {
-            Double[] ofPair = remainingOfTotal(normalized);
+            QuotaValue[] ofPair = remainingOfTotal(normalized);
             if (ofPair != null) {
                 if (remaining == null) remaining = ofPair[0];
                 if (total == null) total = ofPair[1];
             }
         }
         String plan = labelledPlan(normalized);
-        if (total == null) total = planBracketGb(normalized);
-        Double[] card = usageCardPair(normalized, total);
+        QuotaValue planTotal = planBracketGb(normalized);
+        if (planTotal == null && plan != null) planTotal = explicitPlanTotal(plan);
+        if (total == null) {
+            total = planTotal;
+        } else if (planTotal != null && remaining != null && used != null
+                && Math.abs(total.value - (remaining.value + used.value)) < 0.000001
+                && Math.abs(planTotal.value - total.value)
+                        <= Math.max(2.0, planTotal.value * 0.02)) {
+            // A labelled total that is exactly the rounded card sum must not displace
+            // the explicit plan total. A genuinely different labelled total (add-ons)
+            // is left alone.
+            total = planTotal;
+        }
+        QuotaValue[] card = usageCardPair(normalized, total == null ? null : total.value);
         if (card != null) {
             if (remaining == null) remaining = card[0];
             if (used == null) used = card[1];
-            if (total == null && remaining != null && used != null) total = remaining + used;
+            if (total == null && remaining != null && used != null) {
+                // Only derive a total when no explicit total exists anywhere. This is
+                // a rounded sum, so its own precision stays unknown.
+                total = new QuotaValue(remaining.value + used.value, -1);
+            }
         }
         if (total != null && remaining != null && used != null
-                && Math.abs(remaining + used - total) > Math.max(2.0, total * 0.02)) {
+                && Math.abs(remaining.value + used.value - total.value)
+                        > Math.max(2.0, total.value * 0.02)) {
             // Rounded card values may miss the plan total by about a GB; a larger gap is a
             // different number (bill/price) wearing a quota label, so refuse the whole reading.
             return null;
         }
+        QuotaPrecision precision = QuotaPrecision.UNKNOWN;
+        if ((remaining != null && remaining.decimals > 0)
+                || (used != null && used.decimals > 0)) {
+            precision = QuotaPrecision.DECIMAL;
+        } else if (remaining != null && used != null
+                && remaining.decimals == 0 && used.decimals == 0) {
+            precision = QuotaPrecision.WHOLE_GB_ROUNDED;
+        }
         QuotaSnapshot s = new QuotaSnapshot(atMs, source, plan,
-                total, used, remaining, labelledRenewal(normalized));
+                total == null ? null : total.value,
+                used == null ? null : used.value,
+                remaining == null ? null : remaining.value,
+                labelledRenewal(normalized), precision,
+                total == null ? -1 : total.decimals,
+                used == null ? -1 : used.decimals,
+                remaining == null ? -1 : remaining.decimals);
         return s.usable() ? s : null;
     }
 
@@ -725,18 +875,19 @@ final class RealData {
         return "quota_labels_present_values_inconsistent_or_unusable";
     }
 
-    /** Plan-card total: "[150 GB]" only in the current-plan area, never a stray bracket. */
-    private static Double planBracketGb(String text) {
+    /** Plan-card total: "[150 GB]" or "(150 GB)" only near current plan, never stray. */
+    private static QuotaValue planBracketGb(String text) {
         String low = text.toLowerCase(Locale.ROOT);
         int at = Math.max(low.indexOf("your current plan"), low.indexOf("current plan"));
         if (at < 0) at = Math.max(low.indexOf("الباقة الحالية"), low.indexOf("اسم الباقة"));
         if (at < 0) return null;
         String window = text.substring(at, Math.min(text.length(), at + 220));
-        Matcher m = Pattern.compile("\\[\\s*([0-9]+(?:[.,][0-9]+)?)\\s*(GB|GiB|MB|MiB)\\s*\\]",
+        Matcher m = Pattern.compile("[\\[(]\\s*([0-9]+(?:[.,][0-9]+)?)\\s*"
+                + "(GB|GiB|MB|MiB)\\s*[\\])]",
                 Pattern.CASE_INSENSITIVE).matcher(window);
         if (!m.find()) return null;
-        double value = gbValue(m.group(1), m.group(2));
-        return value > 0 && value <= 100000 ? value : null;
+        QuotaValue value = quotaValue(m.group(1), m.group(2));
+        return value.value > 0 && value.value <= 100000 ? value : null;
     }
 
     /**
@@ -744,7 +895,7 @@ final class RealData {
      * inside a Usage Overview / Home Internet card. Both numbers must sit in that context,
      * neither may carry a bill/currency marker, and their rounded sum must fit the plan total.
      */
-    private static Double[] usageCardPair(String text, Double total) {
+    private static QuotaValue[] usageCardPair(String text, Double total) {
         String low = text.toLowerCase(Locale.ROOT);
         int context = -1;
         for (String marker : new String[]{"usage overview", "home internet",
@@ -755,15 +906,16 @@ final class RealData {
         if (context < 0) return null;
         String segment = text.substring(context, Math.min(text.length(), context + 900));
         String segmentLow = segment.toLowerCase(Locale.ROOT);
-        Double remaining = numberBeforeCardLabel(segment, segmentLow, "remaining", "المتبقي");
-        Double used = numberBeforeCardLabel(segment, segmentLow, "used", "المستهلك");
+        QuotaValue remaining = numberBeforeCardLabel(segment, segmentLow, "remaining", "المتبقي");
+        QuotaValue used = numberBeforeCardLabel(segment, segmentLow, "used", "المستهلك");
         if (remaining == null || used == null) return null;
-        if (total != null && (remaining > total + 0.01 || used > total + 0.01
-                || Math.abs(remaining + used - total) > Math.max(2.0, total * 0.02))) return null;
-        return new Double[]{remaining, used};
+        if (total != null && (remaining.value > total + 0.01 || used.value > total + 0.01
+                || Math.abs(remaining.value + used.value - total)
+                        > Math.max(2.0, total * 0.02))) return null;
+        return new QuotaValue[]{remaining, used};
     }
 
-    private static Double numberBeforeCardLabel(String segment, String segmentLow,
+    private static QuotaValue numberBeforeCardLabel(String segment, String segmentLow,
                                                 String... labels) {
         for (String label : labels) {
             Matcher m = Pattern.compile(
@@ -779,17 +931,18 @@ final class RealData {
                 if (before.contains("egp") || before.contains("bill") || before.contains("invoice")
                         || before.contains("فاتورة") || before.contains("جنيه")
                         || after.contains("egp") || after.contains("جنيه")) continue;
-                double value = m.group(2) == null
-                        ? Double.parseDouble(m.group(1).replace(',', '.'))
-                        : gbValue(m.group(1), m.group(2));
-                if (value >= 0 && value <= 100000) return value;
+                QuotaValue value = m.group(2) == null
+                        ? new QuotaValue(Double.parseDouble(m.group(1).replace(',', '.')),
+                                decimalsOf(m.group(1)))
+                        : quotaValue(m.group(1), m.group(2));
+                if (value.value >= 0 && value.value <= 100000) return value;
             }
         }
         return null;
     }
 
     /** "104.82 GB من 150 GB" near a quota/remaining label: remaining of total, never a bare pair. */
-    private static Double[] remainingOfTotal(String text) {
+    private static QuotaValue[] remainingOfTotal(String text) {
         Pattern pair = Pattern.compile(
                 "([0-9]+(?:[.,][0-9]+)?)\\s*(GB|GiB|MB|MiB|جيجا|جيجابايت|ميجا)"
                         + "\\s*(?:من|of|/)\\s*"
@@ -802,9 +955,10 @@ final class RealData {
             if (!(before.contains("متبقي") || before.contains("باقة")
                     || before.contains("remaining") || before.contains("quota")
                     || before.contains("available"))) continue;
-            double rem = gbValue(m.group(1), m.group(2));
-            double tot = gbValue(m.group(3), m.group(4));
-            if (tot > 0 && rem >= 0 && rem <= tot) return new Double[]{rem, tot};
+            QuotaValue rem = quotaValue(m.group(1), m.group(2));
+            QuotaValue tot = quotaValue(m.group(3), m.group(4));
+            if (tot.value > 0 && rem.value >= 0 && rem.value <= tot.value)
+                return new QuotaValue[]{rem, tot};
         }
         return null;
     }
@@ -821,6 +975,9 @@ final class RealData {
                 "plan name", "package name", "current package" };
         String low = text.toLowerCase(Locale.ROOT);
         for (String label : labels) {
+            boolean expiryLabel = label.contains("انتهاء") || label.contains("ينتهي")
+                    || label.contains("تنتهي") || label.contains("صلاحية")
+                    || label.contains("expir") || label.contains("valid");
             int at = low.indexOf(label.toLowerCase(Locale.ROOT));
             if (at < 0) continue;
             String rest = text.substring(at + label.length());
@@ -847,22 +1004,28 @@ final class RealData {
     }
 
     private static Long labelledRenewal(String text) {
-        String[] labels = { "تاريخ التجديد", "موعد التجديد", "تجديد الباقة", "ينتهي في",
-                "تاريخ الانتهاء", "الانتهاء", "renewal date", "renewal", "expiry date",
-                "expires on", "valid until" };
+        String[] labels = { "تاريخ تجديد الباقة", "تاريخ التجديد", "موعد التجديد",
+                "تجديد الباقة", "يجدد في", "التجديد في", "تاريخ انتهاء الباقة",
+                "انتهاء الباقة", "موعد الانتهاء", "صلاحية الباقة حتى", "تنتهي الباقة في",
+                "ينتهي في", "تاريخ الانتهاء", "next renewal date", "renewal date",
+                "renewal on", "renewal", "expiry date", "expiration date", "expires on",
+                "expiry", "valid until", "valid through" };
         String low = text.toLowerCase(Locale.ROOT);
         Pattern date = Pattern.compile(
                 "(20\\d\\d)[-/](\\d{1,2})[-/](\\d{1,2})"
                         + "|(\\d{1,2})[-/](\\d{1,2})[-/](20\\d\\d)");
         for (String label : labels) {
+            boolean expiryLabel = label.contains("انتهاء") || label.contains("ينتهي")
+                    || label.contains("تنتهي") || label.contains("صلاحية")
+                    || label.contains("expir") || label.contains("valid");
             int at = low.indexOf(label.toLowerCase(Locale.ROOT));
             if (at < 0) continue;
             int from = at + label.length();
-            String window = text.substring(from, Math.min(text.length(), from + 64));
+            String window = text.substring(from, Math.min(text.length(), from + 96));
             Matcher m = date.matcher(window);
             if (!m.find()) {
                 Long named = namedMonthDate(window);
-                if (named != null) return named;
+                if (named != null) return expiryLabel ? named + DAY_MS : named;
                 continue;
             }
             try {
@@ -880,7 +1043,9 @@ final class RealData {
                 c.setLenient(false);
                 c.clear();
                 c.set(year, month - 1, day);
-                return c.getTimeInMillis();
+                // "Expiry 15" means valid through the end of day 15; renewal starts
+                // at 12:00 ص on day 16. A renewal label is already that start.
+                return c.getTimeInMillis() + (expiryLabel ? DAY_MS : 0L);
             } catch (Exception ignored) {
                 // An impossible date is unknown, never guessed.
             }
@@ -889,6 +1054,25 @@ final class RealData {
     }
 
     private static Long namedMonthDate(String window) {
+        String[] arabicMonths = {"يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+                "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"};
+        Matcher arabic = Pattern.compile("([0-9]{1,2})\\s+(\\S+)\\s+(20[0-9]{2})")
+                .matcher(window);
+        while (arabic.find()) {
+            for (int i = 0; i < arabicMonths.length; i++) {
+                if (!arabicMonths[i].equals(arabic.group(2))) continue;
+                try {
+                    java.util.Calendar c = java.util.Calendar.getInstance();
+                    c.setLenient(false);
+                    c.clear();
+                    c.set(Integer.parseInt(arabic.group(3)), i,
+                            Integer.parseInt(arabic.group(1)));
+                    return c.getTimeInMillis();
+                } catch (Exception ignored) {
+                    return null;
+                }
+            }
+        }
         String[] months = {"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep",
                 "oct", "nov", "dec"};
         Matcher m = Pattern.compile("(?i)([0-9]{1,2})\\s+([A-Za-z]{3,9})\\s+(20[0-9]{2})"
@@ -913,7 +1097,7 @@ final class RealData {
         }
     }
 
-    private static Double labelledGb(String text, String... labels) {
+    private static QuotaValue labelledQuotaValue(String text, String... labels) {
         String low = text.toLowerCase(Locale.ROOT);
         for (String label : labels) {
             String wanted = label.toLowerCase(Locale.ROOT);
@@ -936,8 +1120,8 @@ final class RealData {
                 }
                 Matcher m = NUMBER_UNIT.matcher(window);
                 if (m.find()) {
-                    double value = gbValue(m.group(1), m.group(2));
-                    if (value >= 0) return value;
+                    QuotaValue value = quotaValue(m.group(1), m.group(2));
+                    if (value.value >= 0) return value;
                 }
                 fromSearch = at + Math.max(1, label.length());
             }
@@ -1329,6 +1513,7 @@ final class RealData {
         int objects;
         int arrays;
         int elements;
+        int inputMapped;
         int total() { return byId.size() + byClass.size() + lines.size(); }
     }
 
@@ -1381,6 +1566,49 @@ final class RealData {
         if (k.equals("linkencap") || k.equals("encapsulation")) return "LinkEncap";
         if (k.equals("crcerrors") || k.equals("crc")) return "CRC Errors(Up/Down)";
         if (k.equals("fecerrors") || k.equals("fec")) return "FEC Errors(Up/Down)";
+        if (k.contains("limit") || k.contains("threshold") || k.contains("userprofile")
+                || k.contains("wlan") || k.contains("ssid") || k.contains("config")
+                || k.contains("setting")) return null;
+        // ZTE input names are longer than the visible labels (Frm_UpCurrBitRate,
+        // Frm_DownNoiseMargin, IGD_DSL_...). Match the distinctive suffix, with
+        // up/down checked before the generic pair so direction is never swapped.
+        if (k.contains("linkstatus") || k.contains("dslstatus") || k.contains("linestatus"))
+            return "Link Status";
+        if (k.contains("modulation")) return "Modulation Type";
+        if (k.contains("upcurrbitrate") || k.contains("actualrateup")
+                || k.contains("upstreamrate") || k.contains("uprate")) return "Upstream Rate";
+        if (k.contains("downcurrbitrate") || k.contains("actualratedown")
+                || k.contains("downstreamrate") || k.contains("downrate"))
+            return "Downstream Rate";
+        if (k.contains("upmaxbitrate") || k.contains("attainablerateup")
+                || k.contains("maxrateup")) return "Attainable Upstream";
+        if (k.contains("downmaxbitrate") || k.contains("attainableratedown")
+                || k.contains("maxratedown")) return "Attainable Downstream";
+        if (k.contains("actualrate") || k.contains("currbitrate") || k.contains("syncrate"))
+            return "Actual Rate(Up/Down)";
+        if (k.contains("attainablerate") || k.contains("maxbitrate"))
+            return "Attainable Rate(Up/Down)";
+        if ((k.contains("noisemargin") || k.contains("snr")) && k.contains("up"))
+            return "SNR Margin Upstream";
+        if ((k.contains("noisemargin") || k.contains("snr")) && k.contains("down"))
+            return "SNR Margin Downstream";
+        if (k.contains("noisemargin") || k.contains("snrmargin"))
+            return "Noise Margin(Up/Down)";
+        if (k.contains("attenuation") && k.contains("up")) return "Attenuation Upstream";
+        if (k.contains("attenuation") && k.contains("down")) return "Attenuation Downstream";
+        if (k.contains("attenuation")) return "Line Attenuation(Up/Down)";
+        if (k.contains("outputpower") || k.contains("txpower"))
+            return "Output Power(Up/Down)";
+        if (k.contains("datapath")) return "Data Path(Up/Down)";
+        if (k.contains("interleavedepth")) return "Interleave Depth(Up/Down)";
+        if (k.contains("interleavedelay")) return "Interleave Delay(Up/Down)";
+        if (k.endsWith("inp") || k.contains("inpup") || k.contains("inpdown"))
+            return "INP(Up/Down)";
+        if (k.contains("dslprofile") || k.endsWith("profile")) return "Profile";
+        if (k.contains("showtime") || k.contains("linktime")) return "Showtime Start";
+        if (k.contains("linkencap") || k.contains("encapsulation")) return "LinkEncap";
+        if (k.contains("crc")) return "CRC Errors(Up/Down)";
+        if (k.contains("fec")) return "FEC Errors(Up/Down)";
         return null;
     }
 
@@ -1391,9 +1619,96 @@ final class RealData {
         if (!out.lines.contains(line)) out.lines.add(line);
     }
 
+    /**
+     * Home page evidence: 74 input values, 17 DSL labels, zero script values. The
+     * values live in input name/id attributes, often in a form away from the label
+     * table, so map by name/id and by client index; in-row inputs also keep their
+     * table position through htmlWithValues.
+     */
+    private static void extractInputValues(String html, EmbeddedValues out) {
+        Map<String, Map<String, String>> clients =
+                new LinkedHashMap<String, Map<String, String>>();
+        Matcher inputs = Pattern.compile("(?is)<input\\b[^>]*>").matcher(html);
+        while (inputs.find()) {
+            String tag = inputs.group();
+            String type = attrValue(tag, "type");
+            if (type != null && (type.equalsIgnoreCase("password")
+                    || type.equalsIgnoreCase("button") || type.equalsIgnoreCase("submit")
+                    || type.equalsIgnoreCase("checkbox") || type.equalsIgnoreCase("radio")
+                    || type.equalsIgnoreCase("file"))) continue;
+            String name = attrValue(tag, "name");
+            String id = attrValue(tag, "id");
+            if (isSecretName(name) || isSecretName(id)) continue;
+            String value = jsUnescape(attrValue(tag, "value"));
+            if (value == null) continue;
+            String key = name != null ? name : id;
+            if (key == null) continue;
+            String label = dslLabelForKey(key);
+            if (label == null && id != null) label = dslLabelForKey(id);
+            if (label != null) {
+                int before = out.lines.size();
+                addEmbeddedLine(out, label, value);
+                if (out.lines.size() > before) out.inputMapped++;
+                continue;
+            }
+            String normalized = normalizeKey(key);
+            Matcher suffix = Pattern.compile("^(.*?)([0-9]+)$").matcher(normalized);
+            String base = suffix.matches() ? suffix.group(1) : normalized;
+            String index = suffix.matches() ? suffix.group(2) : "0";
+            String field = null;
+            if (base.contains("mac")) field = "mac";
+            else if (base.contains("ipv6")) field = "ipv6";
+            else if (base.contains("ipv4") || base.contains("ipaddress")
+                    || base.endsWith("ip")) field = "ip";
+            else if (base.contains("hostname") || base.contains("devicename")
+                    || base.contains("clientname") || base.endsWith("name")) field = "name";
+            else if (base.contains("ssid")) field = "ssid";
+            boolean clientContext = base.contains("client") || base.contains("device")
+                    || base.contains("host") || base.contains("wlan") || base.contains("lan");
+            if (field == null || !clientContext) continue;
+            String family = base.replace("macaddress", "").replace("mac", "")
+                    .replace("ipv4address", "").replace("ipv4", "")
+                    .replace("ipv6address", "").replace("ipv6", "")
+                    .replace("ipaddress", "").replace("hostname", "")
+                    .replace("devicename", "").replace("clientname", "")
+                    .replace("ssid", "").replace("name", "").replace("ip", "");
+            String group = family + "#" + index;
+            Map<String, String> client = clients.get(group);
+            if (client == null) {
+                client = new LinkedHashMap<String, String>();
+                clients.put(group, client);
+            }
+            if (!client.containsKey(field)) client.put(field, value);
+            else if (!value.equals(client.get(field))) client.put(field, "");
+        }
+        int clientNo = 0;
+        for (Map<String, String> client : clients.values()) {
+            String mac = client.get("mac"), ip = client.get("ip");
+            String name = client.get("name"), ssid = client.get("ssid");
+            if (!((mac != null && MAC.matcher(mac).find())
+                    || (ip != null && IPV4.matcher(ip).find()
+                            && (name != null || ssid != null)))) continue;
+            clientNo++;
+            StringBuilder block = new StringBuilder();
+            block.append("WLAN Client Status\nClient-").append(clientNo).append('\n');
+            if (ssid != null) block.append("SSID\n").append(ssid).append('\n');
+            if (name != null) block.append("Name\n").append(name).append('\n');
+            if (ip != null) block.append("IPv4 Address\n").append(ip).append('\n');
+            if (mac != null) block.append("MAC Address\n").append(mac).append('\n');
+            if (client.get("ipv6") != null)
+                block.append("IPv6 Address\n").append(client.get("ipv6")).append('\n');
+            String line = block.toString().trim();
+            if (!out.lines.contains(line)) {
+                out.lines.add(line);
+                out.inputMapped++;
+            }
+        }
+    }
+
     static EmbeddedValues extractEmbedded(String html) {
         EmbeddedValues out = new EmbeddedValues();
         if (html == null) return out;
+        extractInputValues(html, out);
         String[] idPatterns = {
             "(?is)Transfer_meaning\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*'((?:[^'\\\\]|\\\\.)*)'\\s*\\)",
             "(?is)Transfer_meaning\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*\\)",
@@ -1676,6 +1991,8 @@ final class RealData {
         int dslFields;
         boolean dslDownPresent;
         int inputValues;
+        int inputMapped;
+        boolean sessionRetried;
         int scriptValues;
         int embeddedValues;
         int jsAssignments;
@@ -1753,6 +2070,8 @@ final class RealData {
                         .append(" dslFields=").append(p.dslFields)
                         .append(" dslDown=").append(p.dslDownPresent)
                         .append(" inputValues=").append(p.inputValues)
+                        .append(" inputMapped=").append(p.inputMapped)
+                        .append(" sessionRetried=").append(p.sessionRetried)
                         .append(" scriptValues=").append(p.scriptValues)
                         .append(" embeddedValues=").append(p.embeddedValues)
                         .append(" jsAssignments=").append(p.jsAssignments)
@@ -1839,6 +2158,9 @@ final class RealData {
         }
         List<QueueEntry> queue = new ArrayList<QueueEntry>();
         Set<String> queued = new LinkedHashSet<String>();
+        // Home first: it refreshes ZTE SID/_sessionTOKEN rotation and carries the
+        // DSL input values; visited pages replayed before it answered session_error.
+        enqueue(queue, queued, "/", 0, 1000, "home", "router home");
         if (visited != null) {
             result.visitedSeen = visited.size();
             List<QueueEntry> visitedEntries = new ArrayList<QueueEntry>();
@@ -1866,7 +2188,6 @@ final class RealData {
                 else result.visitedRejected++;
             }
         }
-        enqueue(queue, queued, "/", 0, 90, "home", "router home");
         // Documented fallbacks last, so they can never starve the real status pages.
         enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=status_wan_t.gch", 1, 5,
                 "fallback", "documented fallback");
@@ -1950,6 +2271,7 @@ final class RealData {
                     trace.bodyBytes = page.body == null ? -1 : page.body.length();
                     trace.loginDocument = page.body != null && isLoginDocument(page.body);
                     trace.sessionError = page.body != null && hasSessionError(page.body);
+                    trace.sessionRetried = page.sessionRetried;
                 }
                 if (page == null || !page.ok() || page.body == null || trace.sessionError) {
                     trace.outcome = page == null ? "no_response"
@@ -2101,6 +2423,7 @@ final class RealData {
         trace.jsObjects = embedded.objects;
         trace.jsArrays = embedded.arrays;
         trace.elementValues = embedded.elements;
+        trace.inputMapped = embedded.inputMapped;
         Matcher inputs = Pattern.compile("(?is)<input\\b[^>]*>").matcher(html);
         while (inputs.find()) {
             String tag = inputs.group();
@@ -2127,7 +2450,8 @@ final class RealData {
         if (trace.devicesParsed > 0) return "devices parsed; no DSL fields on this page";
         if (trace.dslLabels > 0)
             return "DSL labels present but no usable values extracted (inputValues="
-                    + trace.inputValues + ", scriptValues=" + trace.scriptValues
+                    + trace.inputValues + ", inputMapped=" + trace.inputMapped
+                    + ", scriptValues=" + trace.scriptValues
                     + ", embeddedValues=" + trace.embeddedValues + ")";
         if (trace.clientBlocks > 0)
             return "client blocks present but no usable device identity extracted";
@@ -2137,7 +2461,8 @@ final class RealData {
     private static String discoverySummary(Discovery result, DslSnapshot bestDsl, int deviceCount) {
         int read = 0, timeouts = 0, http = 0, network = 0, session = 0;
         int labelPages = 0, maxLabels = 0, maxFields = 0, blocks = 0, safeLinks = 0;
-        int inputValues = 0, scriptValues = 0, embeddedValues = 0;
+        int inputValues = 0, inputMapped = 0, sessionRetries = 0;
+        int scriptValues = 0, embeddedValues = 0;
         int jsAssignments = 0, jsObjects = 0, jsArrays = 0, elementValues = 0;
         for (PageTrace p : result.trace) {
             if ("read".equals(p.outcome)) read++;
@@ -2152,6 +2477,8 @@ final class RealData {
             blocks += p.clientBlocks;
             safeLinks += p.safeLinks;
             inputValues += p.inputValues;
+            inputMapped += p.inputMapped;
+            if (p.sessionRetried) sessionRetries++;
             scriptValues += p.scriptValues;
             embeddedValues += p.embeddedValues;
             jsAssignments += p.jsAssignments;
@@ -2165,6 +2492,7 @@ final class RealData {
                 + " dslLabelPages=" + labelPages + " maxDslLabels=" + maxLabels
                 + " maxDslFields=" + maxFields + " clientBlocks=" + blocks
                 + " safeLinksFound=" + safeLinks + " inputValues=" + inputValues
+                + " inputMapped=" + inputMapped + " sessionRetries=" + sessionRetries
                 + " scriptValues=" + scriptValues + " embeddedValues=" + embeddedValues
                 + " jsAssignments=" + jsAssignments + " jsObjects=" + jsObjects
                 + " jsArrays=" + jsArrays + " elementValues=" + elementValues + "; ";
@@ -2573,6 +2901,10 @@ final class RealData {
 
     private static Long parseLong(String s) {
         return s == null || s.length() == 0 ? null : Long.valueOf(s);
+    }
+
+    private static int parseIntOr(String s, int fallback) {
+        try { return Integer.parseInt(s); } catch (Exception e) { return fallback; }
     }
 
     private static String esc(String s) {

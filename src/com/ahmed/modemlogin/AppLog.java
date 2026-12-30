@@ -30,7 +30,7 @@ final class AppLog {
 
     private static final ArrayDeque<String> memory = new ArrayDeque<String>();
     private static final LinkedBlockingQueue<String> queue = new LinkedBlockingQueue<String>();
-    private static final SimpleDateFormat TS = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US);
+    private static final SimpleDateFormat TS = new SimpleDateFormat("yyyy-MM-dd h:mm:ss.SSS", Locale.US);
     private static volatile File file;
     private static volatile boolean started;
 
@@ -161,7 +161,11 @@ final class AppLog {
 
     private static String format(String level, String tag, String msg) {
         String ts;
-        synchronized (TS) { ts = TS.format(new Date()); }
+        long nowMs = System.currentTimeMillis();
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        cal.setTimeInMillis(nowMs);
+        synchronized (TS) { ts = TS.format(new Date(nowMs))
+                + (cal.get(java.util.Calendar.HOUR_OF_DAY) < 12 ? " ص" : " م"); }
         String body = msg == null ? "" : msg;
         body = body.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ');
         if (body.indexOf("<html") >= 0 || body.indexOf("<script") >= 0 || body.indexOf("function(") >= 0)

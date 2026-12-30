@@ -54,7 +54,8 @@ public class WePortalTest {
                 now, RealData.Source.WE_OFFICIAL);
         check("WE usage card exact shape parses", card != null && card.totalGb == 150.0
                 && card.remainingGb == 104.0 && card.usedGb == 45.0
-                && card.plan != null && card.plan.contains("Synthetic Home Plan"),
+                && card.plan != null && card.plan.contains("Synthetic Home Plan")
+                && card.precision == RealData.QuotaPrecision.WHOLE_GB_ROUNDED,
                 card == null ? "null" : card.plan + " " + card.remainingGb + "+"
                         + card.usedGb + "/" + card.totalGb);
         check("WE card numbers without usage context rejected",
@@ -73,9 +74,69 @@ public class WePortalTest {
                         + "74.5 Remaining\n25.5 Used",
                 now, RealData.Source.WE_OFFICIAL);
         check("WE card decimal numbers parse", cardDecimal != null
-                && cardDecimal.remainingGb == 74.5 && cardDecimal.usedGb == 25.5,
+                && cardDecimal.remainingGb == 74.5 && cardDecimal.usedGb == 25.5
+                && cardDecimal.precision == RealData.QuotaPrecision.DECIMAL
+                && cardDecimal.remainingDecimals == 1,
                 cardDecimal == null ? "null" : "ok");
 
+
+        // Exact 2026-12-30 phone shape: parentheses plan total must win over 104+45=149.
+        RealData.QuotaSnapshot parenCard = RealData.parseQuotaText(
+                "Your Current Plan\nSynthetic Home Plan (150 GB)\n"
+                        + "Usage Overview\nHome Internet\n104 Remaining\n45 Used",
+                now, RealData.Source.WE_OFFICIAL);
+        check("WE parentheses plan total wins over rounded sum", parenCard != null
+                && parenCard.totalGb == 150.0 && parenCard.remainingGb == 104.0
+                && parenCard.usedGb == 45.0
+                && parenCard.precision == RealData.QuotaPrecision.WHOLE_GB_ROUNDED
+                && parenCard.totalDecimals == 0 && parenCard.usedDecimals == 0
+                && parenCard.remainingDecimals == 0 && parenCard.renewalAtMs == null,
+                parenCard == null ? "null" : parenCard.totalGb + " " + parenCard.precision);
+        RealData.QuotaSnapshot decimalCard = RealData.parseQuotaText(
+                "Your Current Plan\nSynthetic Home Plan (150 GB)\n"
+                        + "Usage Overview\nHome Internet\n104.82 Remaining\n45.18 Used\n"
+                        + "Renewal Date: 16 January 2027",
+                now, RealData.Source.WE_OFFICIAL);
+        check("WE decimal card keeps fractions and renewal", decimalCard != null
+                && decimalCard.totalGb == 150.0 && decimalCard.remainingGb == 104.82
+                && decimalCard.usedGb == 45.18
+                && decimalCard.precision == RealData.QuotaPrecision.DECIMAL
+                && decimalCard.remainingDecimals == 2 && decimalCard.usedDecimals == 2
+                && decimalCard.renewalAtMs != null,
+                decimalCard == null ? "null" : decimalCard.remainingGb + "/"
+                        + decimalCard.usedGb + "/" + decimalCard.totalGb);
+        check("WE parentheses inconsistent card rejected",
+                RealData.parseQuotaText("Your Current Plan\nSynthetic Plan (150 GB)\n"
+                        + "Usage Overview\nHome Internet\n20 Remaining\n20 Used",
+                        now, RealData.Source.WE_OFFICIAL) == null);
+        RealData.QuotaSnapshot arabicRenewal = RealData.parseQuotaText(
+                "الباقة الحالية\nSynthetic Plan (150 GB)\nنظرة عامة على الاستخدام\n"
+                        + "الإنترنت المنزلي\n104 المتبقي\n45 المستهلك\n"
+                        + "تاريخ انتهاء الباقة: 16 يناير 2027",
+                now, RealData.Source.WE_OFFICIAL);
+        check("WE arabic renewal label and month parse", arabicRenewal != null
+                && arabicRenewal.renewalAtMs != null && arabicRenewal.totalGb == 150.0,
+                arabicRenewal == null ? "null" : String.valueOf(arabicRenewal.renewalAtMs));
+        RealData.QuotaSnapshot expiryRenewal = RealData.parseQuotaText(
+                "Current plan: Synthetic\nRemaining 75 GB\nUsed 25 GB\nTotal 100 GB\n"
+                        + "Expiry Date: 2027/01/16",
+                now, RealData.Source.WE_OFFICIAL);
+        check("WE expiry renewal parses", expiryRenewal != null
+                && expiryRenewal.renewalAtMs != null, expiryRenewal == null ? "null" : "ok");
+        check("WE absent renewal stays unknown", parenCard != null
+                && parenCard.renewalAtMs == null);
+        RealData.QuotaSnapshot expiry15 = RealData.parseQuotaText(
+                "Your Current Plan\nSynthetic Plan (150 GB)\nUsage Overview\n"
+                        + "104 Remaining\n45 Used\nExpiry Date: 15/01/2027",
+                now, RealData.Source.WE_OFFICIAL);
+        java.util.Calendar expCal = java.util.Calendar.getInstance();
+        if (expiry15 != null && expiry15.renewalAtMs != null)
+            expCal.setTimeInMillis(expiry15.renewalAtMs);
+        check("WE expiry 15 means renewal 16 at 12 ص",
+                expiry15 != null && expiry15.renewalAtMs != null
+                        && expCal.get(java.util.Calendar.DAY_OF_MONTH) == 16
+                        && expCal.get(java.util.Calendar.HOUR_OF_DAY) == 0,
+                expiry15 == null ? "null" : String.valueOf(expiry15.renewalAtMs));
 
         check("WE failure reason distinguishes labels present",
                 "quota_labels_present_one_value_only".equals(RealData.quotaFailureReason(
