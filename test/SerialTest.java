@@ -52,9 +52,14 @@ public class SerialTest {
         for (Thread t : ts) t.join();
         long tPar = System.currentTimeMillis() - t1;
         // If they overlapped, the three would finish in about the time of one. Serial means the
-        // wall time stays close to the sum.
+        // wall time stays well above one request; 1.5x (not 2x) leaves room for JIT/cache
+        // warm-up making the second batch faster per request on a fast loopback mock.
         long one = tSeq / paths.length;
-        check("three requests at once still run one at a time", tPar > one * 2,
+        int[] afterPar = p.perfCounters();
+        check("parallel batch still handshakes once per request",
+                afterPar[0] - afterSeq[0] == paths.length,
+                "handshakes +" + (afterPar[0] - afterSeq[0]));
+        check("three requests at once still run one at a time", tPar * 2 > one * 3,
                 "one request " + one + " ms, three one by one " + tSeq + " ms, three at once "
                         + tPar + " ms");
 

@@ -176,7 +176,7 @@ run_suite() { # $1 = label, rest = command; run in a clean per-suite dir
 }
 
 for name in "${SELECTED_UNIT[@]}"; do
-  run_suite "$name" "$JAVA" -Dfile.encoding=UTF-8 -cp "$RUN_CP" "com.ahmed.modemlogin.$name"
+  run_suite "$name" "$JAVA" -Dfile.encoding=UTF-8 -Dmodemlogin.root="$ROOT" -cp "$RUN_CP" "com.ahmed.modemlogin.$name"
 done
 
 if [ "${#SELECTED_MOCK[@]}" -gt 0 ]; then

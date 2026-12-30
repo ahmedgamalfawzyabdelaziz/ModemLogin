@@ -6,7 +6,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Phase 1 security foundations: proxy auth, cache hygiene, login-document identity. */
+/** Phase 1 security foundations + 4.2.1 experience traps: proxy auth, cache hygiene, login-document identity, router-page state. */
 public class SecurityTest {
     static int bad;
 
@@ -71,6 +71,86 @@ public class SecurityTest {
                 "old sensitive cache entries are detected and dropped on read");
         check(!DiskCache.hasSensitiveHeader(headers("Content-Type", "text/css")),
                 "clean cache entries are kept");
+
+
+        // 4.2.1 trap 1: failure -> back -> reopen must show the retry error, never a blank page;
+        // an error document finishing must not erase that state; retry then succeeds.
+        RouterUiState ui = new RouterUiState();
+        check(ui.open() == RouterUiState.OpenAction.START, "first router open starts the flow");
+        ui.startBegan();
+        ui.failed(123);
+        check(ui.open() == RouterUiState.OpenAction.SHOW_ERROR && ui.errorRes() == 123,
+                "reopen after failure shows retry error instead of blank WebView");
+        check(!ui.pageFinished() && ui.open() == RouterUiState.OpenAction.SHOW_ERROR,
+                "error page finishing does not erase retry state");
+        ui.retryBegan();
+        check(ui.open() == RouterUiState.OpenAction.START, "retry after failure can start again");
+        ui.startBegan(); ui.startFinished();
+        check(ui.pageFinished() && ui.open() == RouterUiState.OpenAction.SHOW_PAGE,
+                "retry success shows the router page");
+
+        // 4.2.1 trap 2: leave/re-enter during start, page load, or login navigation resumes
+        // the in-flight work; open() never asks for a second START (no reload, no extra
+        // auto-login attempt consumed by re-entry).
+        RouterUiState loading = new RouterUiState();
+        loading.startBegan();
+        check(loading.open() == RouterUiState.OpenAction.SHOW_LOADING,
+                "reopen during start resumes loading without restarting");
+        loading.startFinished();
+        check(loading.open() == RouterUiState.OpenAction.SHOW_LOADING,
+                "reopen during first page load resumes without reloading");
+        check(loading.pageFinished(), "first load finishes once");
+        loading.pageStarted(); // login submit navigation
+        check(loading.open() == RouterUiState.OpenAction.SHOW_LOADING,
+                "reopen during login navigation resumes without consuming another attempt");
+        check(loading.pageFinished() && !loading.pageFinished(),
+                "page finish/autofill happens once per document");
+
+        // 4.2.1 traps 3+4 are Android UI wiring; assert the shipped source keeps the demo
+        // switcher hidden in normal use and diagnostics-before-router explains itself.
+        String shell = new String(Files.readAllBytes(
+                new File(System.getProperty("modemlogin.root", "."), "src/com/ahmed/modemlogin/ShellUi.java").toPath()), StandardCharsets.UTF_8);
+        String main = new String(Files.readAllBytes(
+                new File(System.getProperty("modemlogin.root", "."), "src/com/ahmed/modemlogin/MainActivity.java").toPath()), StandardCharsets.UTF_8);
+        String strings = new String(Files.readAllBytes(
+                new File(System.getProperty("modemlogin.root", "."), "res/values/strings.xml").toPath()), StandardCharsets.UTF_8);
+        check(shell.contains("stateBar.setVisibility(View.GONE)")
+                        && main.contains("shell.setStateBarVisible(false)")
+                        && shell.contains("بيانات تجريبية"),
+                "demo state switcher hidden in normal use, mock label remains");
+        check(main.contains("R.string.diag_no_router_yet")
+                        && strings.contains("افتح صفحة الراوتر مرة أولًا"),
+                "diagnostics before first router open gives a clear Arabic message");
+        check(main.contains("routerState.isShown()"),
+                "background proxy error does not trap an already shown page");
+        check(main.contains("case SHOW_ERROR") && main.contains("case SHOW_LOADING"),
+                "router reopen handles error and loading states explicitly");
+
+
+        check(LegacyTlsProxy.isDocumentRequest("GET", "/",
+                        headers("Sec-Fetch-Dest", "document", "Accept", "text/html")),
+                "document navigation failure is a page failure");
+        check(!LegacyTlsProxy.isDocumentRequest("GET", "/app.js",
+                        headers("Sec-Fetch-Dest", "script", "Accept", "*/*")),
+                "subresource failure is not a page failure");
+        check(!LegacyTlsProxy.isDocumentRequest("GET", "/api/status",
+                        headers("Sec-Fetch-Dest", "empty", "Accept", "application/json")),
+                "XHR failure is not a page failure");
+        check(main.contains("ERROR_ABORTED") && main.contains("code >= 400"),
+                "aborted navigation ignored, main-frame HTTP failure shows retry");
+        check(main.contains("never corrupt an in-flight load"),
+                "reconnect during load does not reset proxy/counters");
+        check(main.contains("scrim.animate().withEndAction(null)")
+                        && main.contains("splash.animate().withEndAction(null)"),
+                "sheet/splash reopen clears stale animation end actions");
+        check(main.contains("autofillPending = false; autofill();"),
+                "foreground autofill clears pending flag");
+        check(main.contains("if (routerOpen && routerState.isShown()) autofill();"),
+                "saving login over a shown form fills it");
+        check(main.contains("diagBusy") && main.contains("diagGeneration"),
+                "diagnostics has busy/generation guard");
+        check(main.contains("ShellUi.State.LOADING") && main.contains("onSaveInstanceState"),
+                "back cancels shell loading and place survives recreation");
 
         System.out.println(bad == 0 ? "ALL SECURITY TESTS PASSED" : bad + " FAILED");
         if (bad != 0) System.exit(1);

@@ -54,6 +54,20 @@ public class LegacyTlsProxy {
 
     public interface Listener {
         void onProxyError(int kind);
+        /** documentRequest=false for subresources/XHR: their failure must not fail the page. */
+        default void onProxyError(int kind, boolean documentRequest) { onProxyError(kind); }
+    }
+
+    static boolean isDocumentRequest(String method, String target, List<String[]> headers) {
+        if (isStatic(target)) return false;
+        String dest = null, accept = null;
+        for (String[] h : headers) {
+            if (h[0].equalsIgnoreCase("sec-fetch-dest")) dest = h[1].trim().toLowerCase(Locale.ROOT);
+            if (h[0].equalsIgnoreCase("accept")) accept = h[1].toLowerCase(Locale.ROOT);
+        }
+        if (dest != null) return dest.equals("document") || dest.equals("iframe");
+        if ("POST".equals(method)) return true;
+        return accept != null && accept.contains("text/html");
     }
 
     /**
@@ -677,14 +691,14 @@ public class LegacyTlsProxy {
                     } catch (ProxyException e2) {
                         AppLog.e("http", "POST / login failed kind=" + e2.kind
                                 + " after " + (System.currentTimeMillis() - t0) + "ms", e2.getCause());
-                        if (listener != null) listener.onProxyError(e2.kind);
+                        if (listener != null) listener.onProxyError(e2.kind, isDocumentRequest(method, rl[1], hdrs));
                         sendStatus(cout, 502, "Bad Gateway");
                         return;
                     }
                 } else {
                     AppLog.e("http", method + " " + pathOf(rl[1]) + " failed kind=" + e.kind
                             + " after " + (System.currentTimeMillis() - t0) + "ms", e.getCause());
-                    if (listener != null) listener.onProxyError(e.kind);
+                    if (listener != null) listener.onProxyError(e.kind, isDocumentRequest(method, rl[1], hdrs));
                     sendStatus(cout, 502, "Bad Gateway"); // empty body; the app shows its own Arabic message
                     return;
                 }

@@ -58,7 +58,7 @@ never appear in the log.
 - A speed test that runs only when tapped, a network check (router, DNS, internet), and a settings
   check that reads the router's own pages and suggests improvements. The settings check never
   changes anything on the router.
-- A redacted, shareable log includes the build line `start version 4.2-no-pagepack (33)`, so you can identify the installed build.
+- A redacted, shareable log includes the build line `start version 4.2.1-no-pagepack (34)`, so you can identify the installed build.
 - Modem file responses are captured and saved locally. On Android 10 and later they go to Downloads; on earlier versions they go to the app-specific Downloads folder.
 - One permission: `android.permission.INTERNET`. No storage permission, location, or accounts.
 
@@ -122,7 +122,7 @@ and the APK SHA-256, and uploads the APK with its `.sha256` file as an artifact.
 
 If `pagepack.mpk` (or `$PACK`) is present it is embedded and the build is labelled
 `with-pagepack`; if it is absent the build is labelled `no-pagepack`. The label appears in the APK
-file name, in `versionName` (for example `4.2-no-pagepack`), in `build/build-info.txt`, and on
+file name, in `versionName` (for example `4.2.1-no-pagepack`), in `build/build-info.txt`, and on
 stdout, so a pack-less build can never be mistaken for a full one. `versionCode` is not changed by
 the label, so upgrades keep working either way. Setting `PACK` explicitly to a missing file is a
 hard failure rather than a silent no-pagepack build.
@@ -217,6 +217,7 @@ no cookie values.
 | 4.0 | The saved login read says why it came back empty and asks again; the click waits for the page's script to be ready; one more click if nothing happens; the silent post-click check cut from 20 s to 4.5 s. |
 | 4.1 | Captures modem file responses and saves them instead of letting the WebView drop them. |
 | 4.2 | Phase 1 foundation: five-page Arabic RTL shell with labelled mock data (light/dark, teal/navy), original router page behind a button; loopback proxy now requires a per-process session secret, autofill/click limited to the confirmed login form, session cookies never cached, connection pool keyed by TLS identity; frozen build (never generates a signing key, no-pagepack labelled) with CI workflow and a portable test runner. New signing key: installing 4.2 over 4.1 requires uninstalling first, which clears the saved login. |
+| 4.2.1 | Narrow experience fixes before first install: router-page failure now reopens on a clear retry card instead of a blank WebView; leaving/re-entering during load or login resumes without reloading or consuming an auto-login attempt; the demo state switcher is hidden in normal use (mock label and designed states remain); diagnostics before the router page was opened once explains that clearly in Arabic. |
 
 ## What is not in this repository
 

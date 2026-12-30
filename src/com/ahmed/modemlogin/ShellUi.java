@@ -203,6 +203,7 @@ public final class ShellUi {
 
         root.addView(header(), matchWrap());
         root.addView(stateBar(), matchWrap());
+        stateBar.setVisibility(View.GONE); // demo switcher: hidden unless explicitly shown
 
         staleBanner = staleBanner();
         staleBanner.setVisibility(View.GONE);

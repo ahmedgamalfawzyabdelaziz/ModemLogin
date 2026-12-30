@@ -20,6 +20,7 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.animation.DecelerateInterpolator;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceResponse;
 import android.webkit.DownloadListener;
 import android.webkit.WebSettings;
@@ -53,8 +54,7 @@ import java.util.zip.GZIPInputStream;
  */
 public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
-    /** Set once the current document is painted and shown, so it happens once per page. */
-    private boolean pageShown;
+    private final RouterUiState routerState = new RouterUiState();
 
     private static final String HOST = "192.168.1.1";
     private static final String LOCAL = "http://127.0.0.1:";
@@ -118,7 +118,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private ShellUi shell;
     private View shellRoot;
     private boolean routerOpen;
-    private boolean starting;
+    private boolean autofillPending;
+    private boolean diagBusy;
+    private int diagGeneration;
     private boolean sheetOpen;
     private boolean tlsFailedOnce;
     private String bcError;
@@ -138,6 +140,12 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         policy = new LoginPolicy(prefs.postRefusals());
         store = new CredentialStore(this);
         buildUi();
+        if (b != null) {
+            int page = b.getInt("shellPage", 0);
+            if (page >= 0 && page < ShellUi.Page.values().length)
+                shell.selectPage(ShellUi.Page.values()[page]);
+            if (b.getBoolean("routerOpen", false)) openRouterPage();
+        }
         // Phase 1: the five-page shell is the front door. The router connection starts only
         // when the user opens the original router page from Home or Router Settings.
     }
@@ -177,7 +185,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
-                pageShown = false;
+                routerState.pageStarted();
                 credRetried = false;
             }
 
@@ -194,7 +202,12 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             @Override
             public void onReceivedHttpError(WebView v, WebResourceRequest r, WebResourceResponse e) {
                 int code = e.getStatusCode();
-                if (r.isForMainFrame() && code >= 400 && code != 502 && code != 400) showError(R.string.err_generic);
+                if (r.isForMainFrame() && code >= 400) showError(R.string.err_generic);
+            }
+
+            @Override
+            public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                if (r.isForMainFrame() && e.getErrorCode() != -3 /* ERROR_ABORTED: navigation replaced */) showError(R.string.err_network);
             }
 
             @Override
@@ -295,6 +308,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             public void onOpenLegacySettings() { openSheet(); }
             public void onDiagnostics() { showDiagnostics(); }
         });
+        shell.setStateBarVisible(false); // demo state switcher must not trap the user
         shellRoot = shell.root();
         root.addView(shellRoot, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -417,6 +431,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
                 prefs.setAutoLogin(on);
                 note.setVisibility(View.INVISIBLE);
+                if (on && routerOpen && routerState.isShown()) autofill();
             }
         });
         autoRow.addView(autoSwitch);
@@ -705,11 +720,11 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
     private void showPage() {
-        if (pageShown || isFinishing()) return;
-        pageShown = true;
+        if (isFinishing() || !routerState.pageFinished()) return;
         hideSplash();
-        if (web != null) web.setVisibility(View.VISIBLE);
-        autofill();
+        errorCard.setVisibility(View.GONE);
+        if (web != null) web.setVisibility(routerOpen ? View.VISIBLE : View.INVISIBLE);
+        if (routerOpen) { autofillPending = false; autofill(); } else autofillPending = true;
         AppLog.i("app", "page shown");
         checkPackOnce();
     }
@@ -1336,6 +1351,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         if (sheetOpen) return;
         sheetOpen = true;
         refreshSheet();
+        scrim.animate().withEndAction(null).cancel();
+        panel.animate().withEndAction(null).cancel();
         sheetRoot.setVisibility(View.VISIBLE);
         scrim.setAlpha(0f);
         scrim.animate().alpha(1f).setDuration(SHEET_ANIM_MS).start();
@@ -1400,6 +1417,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             store.save(u, p);
             passField.setText("");
             showNote(R.string.saved_ok);
+            if (routerOpen && routerState.isShown()) autofill();
         } catch (Exception e) {
             showNote(R.string.save_failed);
         }
@@ -1447,11 +1465,28 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private void openRouterPage() {
         routerOpen = true;
         if (shellRoot != null) shellRoot.setVisibility(View.GONE);
-        if (pageShown) {
-            hideSplash();
-            web.setVisibility(View.VISIBLE);
-        } else if (!starting) {
-            startWork();
+        switch (routerState.open()) {
+            case SHOW_PAGE:
+                hideSplash();
+                errorCard.setVisibility(View.GONE);
+                web.setVisibility(View.VISIBLE);
+                if (autofillPending) { autofillPending = false; autofill(); }
+                break;
+            case SHOW_LOADING:
+                // Re-entering during load/login only resumes the view; it must not reload
+                // the page or consume another automatic-login attempt.
+                errorCard.setVisibility(View.GONE);
+                web.setVisibility(View.INVISIBLE);
+                showSplash();
+                break;
+            case SHOW_ERROR:
+                failedState(true);
+                if (routerState.errorRes() != 0) errorText.setText(routerState.errorRes());
+                break;
+            case START:
+            default:
+                startWork();
+                break;
         }
     }
 
@@ -1464,8 +1499,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
     private void startWork() {
-        if (starting) return;
-        starting = true;
+        if (routerState.isStarting() || routerState.isLoading()) return;
+        routerState.startBegan();
         routerOpen = true;
         if (shellRoot != null) shellRoot.setVisibility(View.GONE);
         failedState(false);
@@ -1485,7 +1520,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                                 saveDownload(name, mime, body);
                             }
                         });
+                        if (isDestroyed()) return;
                         port = p.start();
+                        if (isDestroyed()) { p.stop(); return; }
                         proxy = p;
                         // The proxy requires this per-process secret; only this app's WebView gets it.
                         CookieManager.getInstance().setCookie(LOCAL + port + "/",
@@ -1511,7 +1548,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                             + proxy.currentSpec());
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            starting = false;
+                            routerState.startFinished();
                             if (isFinishing() || isDestroyed()) return;
                             connect.setStage(html == null ? ConnectView.FAILED : ConnectView.CONNECTED);
                             updateStrip();
@@ -1530,7 +1567,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                     });
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            starting = false;
+                            routerState.startFinished();
                             if (isFinishing() || isDestroyed()) return;
                             showError(R.string.err_generic);
                         }
@@ -1541,6 +1578,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
     private void retryNow() {
+        if (routerState.isStarting() || routerState.isLoading()) return; // never corrupt an in-flight load
+        routerState.retryBegan();
         LegacyTlsProxy p = proxy;
         // Judge the start that is ending before its state is dropped, then start over: a reconnect is a
         // fresh start, and the counter that stops the app trying twice in one start must not carry over.
@@ -1557,8 +1596,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
     private void showSplash() {
+        splash.animate().withEndAction(null).cancel();
         splash.setVisibility(View.VISIBLE);
-        splash.animate().cancel();
         splash.setAlpha(1f);
         if (prefs.connectAnim()) {
             AppLog.i("anim", "connect screen started");
@@ -1596,15 +1635,21 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
     private void showError(int res) {
+        routerState.failed(res);
+        if (!routerOpen) return;
         failedState(true);
         errorText.setText(res);
     }
 
     @Override
-    public void onProxyError(final int kind) {
+    public void onProxyError(int kind) { onProxyError(kind, true); }
+
+    @Override
+    public void onProxyError(final int kind, final boolean documentRequest) {
+        if (!documentRequest) return; // a failed subresource must not fail the document
         runOnUiThread(new Runnable() {
             public void run() {
-                if (web.getVisibility() == View.VISIBLE) return;
+                if (routerState.isShown() && !routerState.isLoading()) return; // background errors must not trap a shown page
                 if (kind == LegacyTlsProxy.ERR_TLS) tlsFailedOnce = true;
                 showError(kind == LegacyTlsProxy.ERR_NO_NETWORK || kind == LegacyTlsProxy.ERR_UNREACHABLE
                         || kind == LegacyTlsProxy.ERR_TIMEOUT ? R.string.err_network
@@ -1622,7 +1667,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                     public void onClick(DialogInterface d, int w) {
                         closeSheet();
                         if (proxy != null) proxy.setPlainMode(true);
-                        startWork();
+                        if (!routerState.isStarting() && !routerState.isLoading()) startWork();
                     }
                 }).show();
     }
@@ -1822,6 +1867,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
     private void showDiagnostics() {
         diagOverlay.setVisibility(View.VISIBLE);
+        if (diagBusy) return;
+        diagBusy = true;
+        final int generation = ++diagGeneration;
         diagText.setText(R.string.diag_running);
         final LegacyTlsProxy p = proxy;
         new Thread(new Runnable() {
@@ -1833,13 +1881,16 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 head.append("الهدف: ").append(HOST).append('\n');
                 final String prefix = head.toString();
                 if (p == null) {
-                    final String out = prefix + getString(R.string.err_generic);
-                    runOnUiThread(new Runnable() { public void run() { diagText.setText(out); } });
+                    final String out = prefix + getString(R.string.diag_no_router_yet);
+                    runOnUiThread(new Runnable() { public void run() {
+                        if (generation == diagGeneration) diagText.setText(out);
+                        diagBusy = false;
+                    } });
                     return;
                 }
                 String report = p.diagnose(new TlsProbe.Progress() {
                     public void step(final String text) {
-                        runOnUiThread(new Runnable() { public void run() { diagText.setText(prefix + text); } });
+                        runOnUiThread(new Runnable() { public void run() { if (generation == diagGeneration) diagText.setText(prefix + text); } });
                     }
                 });
                 TlsProbe.Selection sel = p.getSelection();
@@ -1847,6 +1898,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 final String out = prefix + "\n" + report;
                 runOnUiThread(new Runnable() {
                     public void run() {
+                        diagBusy = false;
+                        if (generation != diagGeneration) return;
                         diagText.setText(out);
                         String spec = p.currentSpec();
                         if (spec != null) prefs.setSelection(spec);
@@ -1870,7 +1923,18 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         }
         if (sheetOpen) { closeSheet(); return; }
         if (routerOpen) { closeRouterPage(); return; }
+        if (shell != null && shell.state() == ShellUi.State.LOADING) {
+            shell.setState(ShellUi.State.CONTENT);
+            return;
+        }
         super.onBackPressed();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putBoolean("routerOpen", routerOpen);
+        if (shell != null) out.putInt("shellPage", shell.currentPage().ordinal());
     }
 
     @Override
