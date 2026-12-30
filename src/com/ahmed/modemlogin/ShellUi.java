@@ -149,9 +149,13 @@ public final class ShellUi {
     private void replacePage(Page page, LinearLayout body) {
         ScrollView scroll = pageViews[page.ordinal()];
         if (scroll == null) return;
+        final int scrollY = scroll.getScrollY();
         scroll.removeAllViews();
         scroll.addView(body, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (scrollY > 0) scroll.post(new Runnable() {
+            @Override public void run() { scroll.scrollTo(0, scrollY); }
+        });
     }
 
     /** Convenience for a fire-and-forget shell with no page/state control. */
@@ -432,10 +436,14 @@ public final class ShellUi {
             barLp.bottomMargin = dp(10);
             hero.addView(bar, barLp);
             Long days = quota.daysToRenewal(System.currentTimeMillis());
+            boolean renewalPast = quota.renewalAtMs != null
+                    && quota.renewalAtMs <= System.currentTimeMillis();
             hero.addView(text(days == null ? "تاريخ التجديد: غير متاح"
+                            : renewalPast ? "تاريخ التجديد المسجل عدى؛ محتاج قراءة رسمية جديدة"
                             : "التجديد بعد " + ltr(String.valueOf(days)) + " يوم",
                     14, p.heroDim, false), matchWrap());
-            hero.addView(text("آخر قراءة رسمية: " + dateText(quota.atMs),
+            hero.addView(text("آخر قراءة رسمية: " + dateText(quota.atMs)
+                            + (isStale(quota.atMs) ? " (قديمة — مش قراءة حالية)" : ""),
                     14, p.heroDim, false), matchWrap());
             if (data.forecast != null) {
                 boolean beforeRenewal = quota.renewalAtMs == null
@@ -478,6 +486,7 @@ public final class ShellUi {
         page.addView(router, spaced());
         Button discover = ghostButton(data.busy ? "جارٍ الاكتشاف…" : "اكتشاف بيانات الراوتر قراءة فقط");
         discover.setEnabled(!data.busy);
+        discover.setAlpha(data.busy ? 0.55f : 1f);
         discover.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (listener != null) listener.onDiscoverRouter();
@@ -547,6 +556,7 @@ public final class ShellUi {
 
         Button discover = primaryButton(data.busy ? "جارٍ الاكتشاف…" : "اكتشاف قراءة فقط");
         discover.setEnabled(!data.busy);
+        discover.setAlpha(data.busy ? 0.55f : 1f);
         discover.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (listener != null) listener.onDiscoverRouter();
@@ -574,13 +584,13 @@ public final class ShellUi {
         checks.addView(statusRow("أسماء النطاقات DNS", "ناجح (تجريبي)", p.ok, p.okBg),
                 matchWrap());
         checks.addView(statusRow("الإنترنت", "بطيء (تجريبي)", p.warn, p.warnBg), matchWrap());
-        checks.addView(valueRow("زمن الاستجابة للراوتر", "8 ms"), matchWrap());
+        checks.addView(valueRow("زمن الاستجابة للراوتر (تجريبي)", "8 ms"), matchWrap());
         page.addView(checks, spaced());
 
         Button run = primaryButton("تشغيل التشخيص");
         run.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                diagNote.setText("أُرسل طلب التشخيص (" + MOCK_LABEL + ").");
+                diagNote.setText("بدأ التشخيص الحقيقي؛ النتائج في الطبقة اللي فوق.");
                 if (listener != null) listener.onDiagnostics();
             }
         });
@@ -629,6 +639,7 @@ public final class ShellUi {
     private LinearLayout accountPage() {
         LinearLayout page = pageBody(Page.ACCOUNT,
                 "ربط WE الرسمي والبيانات المحلية.");
+        if (data.message != null) page.addView(noteCard(data.message), spaced());
 
         LinearLayout account = card();
         account.addView(cardTitle("حساب WE"), matchWrap());
@@ -662,7 +673,7 @@ public final class ShellUi {
 
         Button export = ghostButton("تصدير اللقطات منقّحة");
         export.setEnabled(data.snapshotCount > 0 && !data.busy);
-        export.setAlpha(data.snapshotCount > 0 ? 1f : 0.55f);
+        export.setAlpha(data.snapshotCount > 0 && !data.busy ? 1f : 0.55f);
         export.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (listener != null) listener.onExportSnapshots();
@@ -671,7 +682,7 @@ public final class ShellUi {
         page.addView(export, spaced());
         Button delete = ghostButton("حذف كل اللقطات");
         delete.setEnabled(data.snapshotCount > 0 && !data.busy);
-        delete.setAlpha(data.snapshotCount > 0 ? 1f : 0.55f);
+        delete.setAlpha(data.snapshotCount > 0 && !data.busy ? 1f : 0.55f);
         delete.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (listener != null) listener.onDeleteSnapshots();

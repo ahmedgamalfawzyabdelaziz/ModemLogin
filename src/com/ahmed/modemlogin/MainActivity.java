@@ -60,8 +60,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private static final String LOCAL = "http://127.0.0.1:";
     private static final int SHEET_ANIM_MS = 220;
 
-    private volatile LegacyTlsProxy proxy;
-    private volatile int port;
+    private static volatile LegacyTlsProxy proxy;
+    private static volatile int port;
+    private static MainActivity current;
     private Prefs prefs;
     private CredentialStore store;
 
@@ -122,10 +123,12 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private static boolean discoveryBusy;
     private static int discoveryGeneration;
     private static int deleteGeneration;
-    private String discoveryMessage;
+    private static String discoveryMessage;
     private boolean routerOpen;
     private boolean autofillPending;
     private boolean diagBusy;
+    private boolean shareBusy;
+    private boolean pageShareBusy;
     private int diagGeneration;
     private boolean sheetOpen;
     private boolean tlsFailedOnce;
@@ -137,6 +140,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        current = this;
+        if (proxy != null) { proxy.setListener(this); bindFileListener(proxy); }
         density = getResources().getDisplayMetrics().density;
         AppLog.init(new File(getFilesDir(), "modem.log"));
         clearSharedLogs();
@@ -159,7 +164,14 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             int page = b.getInt("shellPage", 0);
             if (page >= 0 && page < ShellUi.Page.values().length)
                 shell.selectPage(ShellUi.Page.values()[page]);
+            tlsFailedOnce = b.getBoolean("tlsFailedOnce", false);
+            autoTries = b.getInt("autoTries", 0);
+            autoTriedUrl = b.getString("autoTriedUrl");
+            autoCapped = b.getBoolean("autoCapped", false);
             if (b.getBoolean("routerOpen", false)) openRouterPage();
+            if (b.getBoolean("sheetOpen", false)) openSheet();
+            if (b.getBoolean("diagOpen", false)) diagOverlay.setVisibility(View.VISIBLE);
+            if (b.getBoolean("logOpen", false)) showLog();
         }
         // The five-page shell is the front door. The router connection starts only when the
         // user opens the original router page; discovery reuses that signed-in session.
@@ -217,7 +229,14 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             @Override
             public void onReceivedHttpError(WebView v, WebResourceRequest r, WebResourceResponse e) {
                 int code = e.getStatusCode();
-                if (r.isForMainFrame() && code >= 400) showError(R.string.err_generic);
+                if (!r.isForMainFrame() || code < 400) return;
+                if (routerState.isShown() && !routerState.isLoading()) {
+                    Toast.makeText(MainActivity.this,
+                            "الصفحة دي ردت بخطأ " + code + "؛ الصفحة الحالية لسه قدامك.",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                showError(R.string.err_generic);
             }
 
             @Override
@@ -227,7 +246,11 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
-                return !"127.0.0.1".equals(r.getUrl().getHost());
+                if ("127.0.0.1".equals(r.getUrl().getHost())) return false;
+                Toast.makeText(MainActivity.this,
+                        "الرابط ده بره صفحة الراوتر، فمش هيتفتح من هنا.",
+                        Toast.LENGTH_SHORT).show();
+                return true;
             }
         });
         root.addView(web, new FrameLayout.LayoutParams(
@@ -306,7 +329,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         // the gear
         final GearView gear = new GearView(this);
         gear.setInk(col(R.color.gear));
-        gear.setAlpha(0.45f);
+        gear.setAlpha(0.75f);
+        gear.setContentDescription("إعدادات التطبيق");
+        gear.setClickable(true);
+        gear.setFocusable(true);
         gear.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { openSheet(); }
         });
@@ -494,21 +520,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         panel.addView(packInfo);
 
         panel.addView(row(R.string.clear_cache, new View.OnClickListener() {
-            public void onClick(View v) {
-                LegacyTlsProxy p = proxy;
-                long freed = p == null ? 0 : p.clearCaches();
-                if (p != null) seedPackIfNeeded(p); // the pack lives in the APK, so it comes back
-                boolean wasSkipping = policy != null && policy.skipping();
-                if (policy != null) policy.reset();
-                prefs.setPostRefusals(0); // clearing the cache is always a way back to the known-good path
-                if (wasSkipping)
-                    AppLog.i("login", "the cache was cleared: the app's own login is tried first again");
-                updateCacheInfo();
-                String mb = String.format(java.util.Locale.US, "%.1f", freed / (1024.0 * 1024.0));
-                Toast.makeText(MainActivity.this, getString(R.string.cache_cleared, mb), Toast.LENGTH_SHORT).show();
-                AppLog.i("cache", "user cleared the cache: " + freed + " bytes");
-            }
+            public void onClick(View v) { confirmClearCache(); }
         }));
+
 
         note = new TextView(this);
         note.setTextSize(13);
@@ -575,6 +589,31 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
+private void confirmClearCache() {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.clear_cache)
+                .setMessage("الكاش المحلي هيتمسح، ومسار الدخول هيرجع للطريقة المعروفة. تكمل؟")
+                .setNegativeButton(R.string.dlg_no, null)
+                .setPositiveButton(R.string.act_clear, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { clearCacheNow(); }
+                }).show();
+    }
+
+    private void clearCacheNow() {
+                LegacyTlsProxy p = proxy;
+                long freed = p == null ? 0 : p.clearCaches();
+                if (p != null) seedPackIfNeeded(p); // the pack lives in the APK, so it comes back
+                boolean wasSkipping = policy != null && policy.skipping();
+                if (policy != null) policy.reset();
+                prefs.setPostRefusals(0); // clearing the cache is always a way back to the known-good path
+                if (wasSkipping)
+                    AppLog.i("login", "the cache was cleared: the app's own login is tried first again");
+                updateCacheInfo();
+                String mb = String.format(java.util.Locale.US, "%.1f", freed / (1024.0 * 1024.0));
+                Toast.makeText(MainActivity.this, getString(R.string.cache_cleared, mb), Toast.LENGTH_SHORT).show();
+                AppLog.i("cache", "user cleared the cache: " + freed + " bytes");
+    }
+
     private void buildStrip() {
         strip = new StatusStrip(this);
         strip.setOnRefresh(new Runnable() {
@@ -619,7 +658,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         label.setTextSize(15);
         label.setTextColor(col(R.color.text));
         row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Switch sw = new Switch(this);
+        final Switch sw = new Switch(this);
+        label.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { sw.setChecked(!sw.isChecked()); }
+        });
         sw.setChecked(value);
         sw.setThumbTintList(android.content.res.ColorStateList.valueOf(col(R.color.accent)));
         sw.setOnCheckedChangeListener(l);
@@ -825,7 +867,11 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     /** Fallback for a download the proxy did not hand over: fetch it through the loopback proxy and
      *  save it the same way. Skipped when the proxy saved this same name a moment ago. */
     private void fetchDownload(final String url, final String mime, final String disposition) {
-        if (lastSavedName != null && System.currentTimeMillis() - lastSavedAt < 5000) {
+        String wanted = disposition != null && disposition.toLowerCase(java.util.Locale.ROOT).contains("filename")
+                ? disposition.replaceAll("(?i).*filename\\*?\\s*=\\s*\"?", "").replaceAll("\".*", "").trim()
+                : (url == null ? null : url.substring(url.lastIndexOf('/') + 1));
+        if (wanted != null && wanted.equals(lastSavedName)
+                && System.currentTimeMillis() - lastSavedAt < 5000) {
             AppLog.i("download", "already saved by the proxy: " + lastSavedName);
             return;
         }
@@ -866,6 +912,18 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     // ------------------------------------------------------------------ speed test
 
     private void runSpeedTest() {
+        if (speedBusy) return;
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.act_speed)
+                .setMessage("فحص السرعة بينزّل بيانات حقيقية لحد حوالي 25 ميجا، "
+                        + "وهيتحسب من باقتك. تكمل؟")
+                .setNegativeButton(R.string.dlg_no, null)
+                .setPositiveButton("قياس", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { runSpeedTestNow(); }
+                }).show();
+    }
+
+    private void runSpeedTestNow() {
         if (speedBusy) return;
         speedBusy = true;
         speedCard.setVisibility(View.VISIBLE);
@@ -955,7 +1013,17 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     // ------------------------------------------------------------------ read-only settings audit
 
     private void runSettingsAudit() {
-        if (auditBusy) return;
+        if (auditBusy || discoveryBusy) return;
+        if (proxy == null) {
+            auditCard.removeAllViews();
+            auditCard.setVisibility(View.VISIBLE);
+            auditCard.addView(readOnlyLine());
+            TextView t = cardLine();
+            t.setTextColor(col(R.color.text_dim));
+            t.setText(R.string.diag_no_router_yet);
+            auditCard.addView(t);
+            return;
+        }
         auditBusy = true;
         auditRow.setAlpha(0.5f);
         auditCard.removeAllViews();
@@ -1078,6 +1146,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private EditText field(int hint, boolean password) {
         EditText e = new EditText(this);
         e.setHint(hint);
+        e.setContentDescription(getString(hint));
         e.setTextSize(15);
         e.setSingleLine(true);
         e.setTextColor(col(R.color.text));
@@ -1258,7 +1327,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         // The whole run, not just the tail that happens to still be in the buffer.
         String text = AppLog.fullText();
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("log", text));
+        if (cm == null) { Toast.makeText(this, R.string.share_failed, Toast.LENGTH_SHORT).show(); return; }
+        cm.setPrimaryClip(ClipData.newPlainText("log", text));
         Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show();
     }
 
@@ -1267,6 +1337,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
      * leaves the phone as a file instead of a paste that gets cut off.
      */
     private void shareLog() {
+        if (shareBusy) return;
+        shareBusy = true;
         try {
             java.io.File dir = new java.io.File(getCacheDir(), LogFileProvider.DIR);
             dir.mkdirs();
@@ -1290,7 +1362,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         } catch (Throwable t) {
             AppLog.e("log", "share failed", t);
             Toast.makeText(this, R.string.share_failed, Toast.LENGTH_SHORT).show();
-        }
+        } finally { shareBusy = false; }
     }
 
     /**
@@ -1299,11 +1371,13 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
      * session token leaves the phone.
      */
     private void sharePageFiles() {
+        if (pageShareBusy) return;
         final LegacyTlsProxy p = proxy;
         if (p == null) {
             Toast.makeText(this, R.string.page_files_empty, Toast.LENGTH_SHORT).show();
             return;
         }
+        pageShareBusy = true;
         Toast.makeText(this, R.string.page_files_working, Toast.LENGTH_SHORT).show();
         new Thread(new Runnable() {
             public void run() {
@@ -1322,6 +1396,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 if (summary == null) {
                     runOnUiThread(new Runnable() {
                         public void run() {
+                            pageShareBusy = false;
                             Toast.makeText(MainActivity.this, R.string.page_files_empty, Toast.LENGTH_SHORT).show();
                         }
                     });
@@ -1341,7 +1416,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                         } catch (Throwable t) {
                             AppLog.e("pages", "share failed", t);
                             Toast.makeText(MainActivity.this, R.string.share_failed, Toast.LENGTH_SHORT).show();
-                        }
+                        } finally { pageShareBusy = false; }
                     }
                 });
             }
@@ -1356,6 +1431,16 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
     private void clearLog() {
+        new AlertDialog.Builder(this)
+                .setTitle("مسح السجل؟")
+                .setMessage("السجل المحلي هيتمسح ومش هيترجع.")
+                .setNegativeButton(R.string.dlg_no, null)
+                .setPositiveButton(R.string.act_clear, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { clearLogNow(); }
+                }).show();
+    }
+
+    private void clearLogNow() {
         AppLog.clear();
         AppLog.i("app", "log cleared by hand");
         showLog();
@@ -1364,7 +1449,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
     private void copyDiagnostics() {
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("diagnose", diagText.getText().toString()));
+        if (cm == null) { Toast.makeText(this, R.string.share_failed, Toast.LENGTH_SHORT).show(); return; }
+        cm.setPrimaryClip(ClipData.newPlainText("diagnose", diagText.getText().toString()));
         Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show();
     }
 
@@ -1435,7 +1521,12 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private void saveLogin() {
         String u = userField.getText().toString().trim();
         String p = passField.getText().toString();
-        if (p.length() == 0) { showNote(R.string.need_pass); return; }
+        if (u.length() == 0) { showNote(R.string.need_user); return; }
+        if (p.length() == 0) {
+            // A second tap right after a successful save must not turn success into a warning.
+            if (note.getVisibility() != View.VISIBLE) showNote(R.string.need_pass);
+            return;
+        }
         try {
             store.save(u, p);
             passField.setText("");
@@ -1447,6 +1538,16 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
     private void forgetLogin() {
+        new AlertDialog.Builder(this)
+                .setTitle("نسيان بيانات الدخول؟")
+                .setMessage("اسم المستخدم وكلمة المرور المحفوظين هيتمسحوا من الهاتف.")
+                .setNegativeButton(R.string.dlg_no, null)
+                .setPositiveButton(R.string.act_forget, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { forgetLoginNow(); }
+                }).show();
+    }
+
+    private void forgetLoginNow() {
         store.forget();
         userField.setText("admin");
         passField.setText("");
@@ -1521,6 +1622,15 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         if (shellRoot != null) shellRoot.setVisibility(View.VISIBLE);
     }
 
+    private void bindFileListener(LegacyTlsProxy p) {
+        p.setFileListener(new LegacyTlsProxy.FileListener() {
+            public void onFile(final String name, final String mime, final byte[] body) {
+                MainActivity target = current != null ? current : MainActivity.this;
+                target.saveDownload(name, mime, body);
+            }
+        });
+    }
+
     private void startWork() {
         if (routerState.isStarting() || routerState.isLoading()) return;
         routerState.startBegan();
@@ -1538,11 +1648,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                         // The whole point of this build: what one run paid for, the next run keeps.
                         p.setDiskCache(new DiskCache(new java.io.File(getCacheDir(), "http")));
                         seedPackIfNeeded(p);
-                        p.setFileListener(new LegacyTlsProxy.FileListener() {
-                            public void onFile(final String name, final String mime, final byte[] body) {
-                                saveDownload(name, mime, body);
-                            }
-                        });
+                        bindFileListener(p);
                         if (isDestroyed()) return;
                         port = p.start();
                         if (isDestroyed()) { p.stop(); return; }
@@ -1601,6 +1707,11 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
     private void retryNow() {
+        if (discoveryBusy) {
+            Toast.makeText(this, "الاكتشاف شغال دلوقتي؛ استنى لما يخلص قبل إعادة الاتصال.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         if (routerState.isStarting() || routerState.isLoading()) return; // never corrupt an in-flight load
         routerState.retryBegan();
         LegacyTlsProxy p = proxy;
@@ -1670,11 +1781,12 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     @Override
     public void onProxyError(final int kind, final boolean documentRequest) {
         if (!documentRequest) return; // a failed subresource must not fail the document
-        runOnUiThread(new Runnable() {
+        final MainActivity target = current != null ? current : this;
+        target.runOnUiThread(new Runnable() {
             public void run() {
-                if (routerState.isShown() && !routerState.isLoading()) return; // background errors must not trap a shown page
-                if (kind == LegacyTlsProxy.ERR_TLS) tlsFailedOnce = true;
-                showError(kind == LegacyTlsProxy.ERR_NO_NETWORK || kind == LegacyTlsProxy.ERR_UNREACHABLE
+                if (target.routerState.isShown() && !target.routerState.isLoading()) return; // background errors must not trap a shown page
+                if (kind == LegacyTlsProxy.ERR_TLS) target.tlsFailedOnce = true;
+                target.showError(kind == LegacyTlsProxy.ERR_NO_NETWORK || kind == LegacyTlsProxy.ERR_UNREACHABLE
                         || kind == LegacyTlsProxy.ERR_TIMEOUT ? R.string.err_network
                         : kind == LegacyTlsProxy.ERR_TLS ? R.string.err_secure : R.string.err_generic);
             }
@@ -1691,6 +1803,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                         closeSheet();
                         if (proxy != null) proxy.setPlainMode(true);
                         if (!routerState.isStarting() && !routerState.isLoading()) startWork();
+                        else Toast.makeText(MainActivity.this,
+                                "الاتصال غير المشفر هيتطبق في المحاولة الجاية.",
+                                Toast.LENGTH_LONG).show();
                     }
                 }).show();
     }
@@ -1890,7 +2005,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
     private void showDiagnostics() {
         diagOverlay.setVisibility(View.VISIBLE);
-        if (diagBusy) return;
+        if (diagBusy || discoveryBusy) {
+            if (discoveryBusy) diagText.setText("الاكتشاف شغال دلوقتي؛ استنى لما يخلص وبعدين شغّل التشخيص.");
+            return;
+        }
         diagBusy = true;
         final int generation = ++diagGeneration;
         diagText.setText(R.string.diag_running);
@@ -1946,7 +2064,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
      * instead of guessing.
      */
     private void discoverRouterData() {
-        if (discoveryBusy) return;
+        if (discoveryBusy || auditBusy || diagBusy) return;
         final LegacyTlsProxy p = proxy;
         if (p == null || !p.loggedIn() || routerState.isStarting() || routerState.isLoading()
                 || routerState.isFailed()) {
@@ -1985,12 +2103,13 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                         + " dsl=" + (result.dsl != null)
                         + " devices=" + (result.devices == null ? 0 : result.devices.devices.size())
                         + " sessionDropped=" + result.sessionDropped);
-                runOnUiThread(new Runnable() {
+                final MainActivity target = current != null ? current : MainActivity.this;
+                target.runOnUiThread(new Runnable() {
                     public void run() {
                         if (generation != discoveryGeneration) return;
                         discoveryBusy = false;
                         discoveryMessage = message;
-                        refreshShellData();
+                        target.refreshShellData();
                     }
                 });
             }
@@ -2042,6 +2161,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             return;
         }
         if (sheetOpen) { closeSheet(); return; }
+        if (routerOpen && web != null && routerState.isShown() && web.canGoBack()) {
+            web.goBack();
+            return;
+        }
         if (routerOpen) { closeRouterPage(); return; }
         if (shell != null && shell.state() == ShellUi.State.LOADING) {
             shell.setState(ShellUi.State.CONTENT);
@@ -2054,13 +2177,29 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putBoolean("routerOpen", routerOpen);
+        out.putBoolean("sheetOpen", sheetOpen);
+        out.putBoolean("diagOpen", diagOverlay != null && diagOverlay.getVisibility() == View.VISIBLE);
+        out.putBoolean("logOpen", logOverlay != null && logOverlay.getVisibility() == View.VISIBLE);
+        out.putBoolean("tlsFailedOnce", tlsFailedOnce);
+        out.putInt("autoTries", autoTries);
+        out.putString("autoTriedUrl", autoTriedUrl);
+        out.putBoolean("autoCapped", autoCapped);
         if (shell != null) out.putInt("shellPage", shell.currentPage().ordinal());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        current = this;
+        refreshShellData();
     }
 
     @Override
     protected void onDestroy() {
         checkSkipOutcome(); // the first click of a start that never got in says so in the log
-        if (proxy != null) proxy.stop();
+        if (current == this) current = null;
+        // Recreation (theme/font) keeps the signed-in proxy session; a real finish stops it.
+        if (!isChangingConfigurations() && proxy != null) { proxy.stop(); proxy = null; }
         if (web != null) web.destroy();
         super.onDestroy();
     }

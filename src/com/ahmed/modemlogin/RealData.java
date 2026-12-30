@@ -340,8 +340,14 @@ final class RealData {
 
         synchronized boolean deleteAll() {
             // File first: if deletion fails, memory and UI must keep telling the truth.
-            if (file != null && file.exists() && !file.delete()) return false;
+            // The corrupt backup and temp file carry the same data, so they go too.
+            if (file != null) {
+                File[] all = { file, new File(file.getPath() + ".corrupt"),
+                        new File(file.getPath() + ".tmp") };
+                for (File f : all) if (f.exists() && !f.delete()) return false;
+            }
             quotas.clear(); dsls.clear(); deviceLists.clear();
+            corruptLines = 0; corruptBackedUp = false;
             return true;
         }
 
@@ -354,24 +360,11 @@ final class RealData {
         }
 
         synchronized DslSnapshot latestDsl() {
-            if (dsls.isEmpty()) return null;
-            List<DslSnapshot> sorted = new ArrayList<DslSnapshot>(dsls);
-            Collections.sort(sorted, new Comparator<DslSnapshot>() {
-                public int compare(DslSnapshot a, DslSnapshot b) {
-                    return a.atMs < b.atMs ? -1 : a.atMs == b.atMs ? 0 : 1;
-                }
-            });
-            DslSnapshot merged = sorted.get(0);
-            for (int i = 1; i < sorted.size(); i++) merged = merge(merged, sorted.get(i));
-            // merge() keeps the first non-null, so re-merge newest-first per field:
-            DslSnapshot newest = sorted.get(sorted.size() - 1);
-            return new DslSnapshot(newest.atMs, newest.source,
-                    latestField(sorted, 0), latestField(sorted, 1), latestField(sorted, 2),
-                    latestField(sorted, 3), latestField(sorted, 4), latestField(sorted, 5),
-                    latestField(sorted, 6), latestField(sorted, 7),
-                    latestLongField(sorted, 0), latestLongField(sorted, 1),
-                    latestLongField(sorted, 2), latestLongField(sorted, 3),
-                    latestLongField(sorted, 4));
+            // Newest snapshot only: merging fields across times would present values
+            // read hours apart as one current reading.
+            DslSnapshot best = null;
+            for (DslSnapshot d : dsls) if (best == null || d.atMs >= best.atMs) best = d;
+            return best;
         }
 
         synchronized DeviceSnapshot latestDevices() {

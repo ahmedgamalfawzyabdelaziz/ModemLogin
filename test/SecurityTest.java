@@ -136,7 +136,7 @@ public class SecurityTest {
         check(!LegacyTlsProxy.isDocumentRequest("GET", "/api/status",
                         headers("Sec-Fetch-Dest", "empty", "Accept", "application/json")),
                 "XHR failure is not a page failure");
-        check(main.contains("ERROR_ABORTED") && main.contains("code >= 400"),
+        check(main.contains("ERROR_ABORTED") && main.contains("code < 400") && main.contains("الصفحة الحالية لسه قدامك"),
                 "aborted navigation ignored, main-frame HTTP failure shows retry");
         check(main.contains("never corrupt an in-flight load"),
                 "reconnect during load does not reset proxy/counters");
@@ -167,6 +167,32 @@ public class SecurityTest {
                 "snapshot export/delete are explicit actions with confirmation");
         check(shell.contains("تسجيل دخول WE لاحقًا") && shell.contains("موافقة منفصلة"),
                 "WE login gate is explicit and disabled until approved");
+
+        // Release gate (every button): recreation, back history, speed warning, confirms.
+        check(main.contains("private static MainActivity current")
+                        && main.contains("target.refreshShellData()")
+                        && main.contains("isChangingConfigurations()"),
+                "recreation during discovery/router does not freeze buttons or kill session");
+        check(main.contains("web.canGoBack()") && main.contains("web.goBack()"),
+                "back navigates router page history before closing it");
+        check(main.contains("هيتحسب من باقتك") && main.contains("runSpeedTestNow"),
+                "speed test warns about quota before measuring");
+        check(main.contains("confirmClearCache") && main.contains("forgetLoginNow")
+                        && main.contains("clearLogNow") && main.contains("R.string.need_user"),
+                "destructive sheet/log actions confirm; empty username rejected");
+        check(shell.contains("data.message != null") && shell.contains("قديمة — مش قراءة حالية")
+                        && shell.contains("scroll.scrollTo(0, scrollY)"),
+                "account shows message, stale quota labelled, scroll preserved");
+        check(main.contains("discoveryBusy || auditBusy || diagBusy")
+                        && main.contains("الاكتشاف شغال دلوقتي"),
+                "discovery/audit/diagnostics/reconnect are mutually exclusive");
+
+        check(main.contains("finally { shareBusy = false; }")
+                        && main.contains("finally { pageShareBusy = false; }"),
+                "share buttons reset their busy guard after every use");
+
+        check(main.contains("proxy.setListener(this)") && main.contains("bindFileListener(proxy)"),
+                "proxy listeners rebind to the live activity after recreation");
 
         System.out.println(bad == 0 ? "ALL SECURITY TESTS PASSED" : bad + " FAILED");
         if (bad != 0) System.exit(1);

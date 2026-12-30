@@ -25,6 +25,7 @@
     <string name="saved_ok">تم الحفظ على هذا الهاتف</string>
     <string name="forgotten_ok">تم حذف البيانات المحفوظة</string>
     <string name="need_pass">اكتب كلمة المرور أولاً</string>
+    <string name="need_user">اكتب اسم المستخدم أولاً</string>
     <string name="save_failed">تعذر الحفظ</string>
     <string name="has_saved">توجد بيانات محفوظة</string>
 

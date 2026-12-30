@@ -141,7 +141,10 @@ public class LegacyTlsProxy {
     private final String host;
     private final int tlsPort;
     private final int plainPort;
-    private final Listener listener;
+    private volatile Listener listener;
+
+    /** Rebind after activity recreation so errors reach the live screen, not a destroyed one. */
+    public void setListener(Listener l) { listener = l; }
     private final List<TlsConnector> connectors;
     private final Pattern absUrl;
 

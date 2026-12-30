@@ -16,6 +16,7 @@ name: Build ModemLogin (signed, no pagepack)
 "on":
   push:
     branches: [phase1-foundation-ui]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -169,3 +170,64 @@ jobs:
             build/build-info.txt
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: test-and-build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ModemLogin-no-pagepack-${{ github.sha }}
+          path: release-files
+
+      - name: Verify tag matches APK version and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd release-files
+          APK="$(sed -n 's/^apk=//p' build/build-info.txt)"
+          APK="$(basename "$APK")"
+          VERSION="$(sed -n 's/^versionName=//p' build/build-info.txt)"
+          TAG="${GITHUB_REF_NAME}"
+          [ -f "$APK" ] || { echo "::error::APK $APK not in artifact"; exit 1; }
+          [ "$VERSION" = "${TAG#v}-no-pagepack" ] || {
+            echo "::error::tag $TAG does not match APK version $VERSION"; exit 1; }
+          sha256sum -c "$APK.sha256"
+          SHA="$(cut -d' ' -f1 "$APK.sha256")"
+          CERT="$(keytool -printcert -jarfile "$APK" | sed -n 's/.*SHA256: //p' | head -1)"
+          [ -n "$CERT" ] || { echo "::error::certificate fingerprint not found"; exit 1; }
+          cat > notes.md <<EOF
+          ## ModemLogin $VERSION
+
+          نسخة مرحلة البيانات الحقيقية قراءة فقط، بعد مراجعة عدائية مستقلة لكل زر واختبار ضيق وتشغيلي.
+
+          ### ما يعمل
+          - صفحة الراوتر الأصلية عبر البروكسي المحلي المصادق، مع دخول تلقائي مقيد بنموذج الدخول المؤكد.
+          - خمس صفحات عربية RTL فاتح/داكن: الرئيسية، الخط الأرضي، التشخيص، إعدادات الراوتر، الحساب.
+          - اكتشاف بيانات الراوتر قراءة فقط بطلبات GET بعد تسجيل دخولك بنفسك، وsnapshots محلية 24 شهرًا مع تصدير منقّح وحذف.
+          - إصلاحات بوابة الإصدار: إعادة الإنشاء أثناء الاكتشاف لا تجمّد الأزرار، الرجوع يتنقل في تاريخ صفحة الراوتر، فحص السرعة يحذّر من استهلاك الباقة، والأفعال المدمّرة بتأكيد.
+
+          ### حدود صريحة
+          - باقة WE غير موصولة بعد، وزر تسجيل WE معطّل حتى تسجّل دخولك بنفسك في البوابة الرسمية وتوافق على فحصها قراءة فقط.
+          - حقول DSL والأجهزة اكتشاف قراءة فقط وغير مثبتة على راوترك بعد؛ غير المقروء يظهر «غير متاح» من غير أرقام مخترعة.
+          - لا تغيير أي إعداد راوتر ولا حظر أجهزة ولا تغيير Wi-Fi/DNS في هذه النسخة.
+          - البناء no-pagepack: صفحة الراوتر تتحمل وتتخزن مؤقتًا من الراوتر نفسه.
+
+          ### التثبيت
+          - أول تثبيت بعد 4.1 يتطلب إلغاء تثبيت 4.1 أولًا لأن مفتاح التوقيع تغيّر، وبيانات الدخول المحفوظة هتضيع وتتدخل من جديد.
+          - SHA-256: \`$SHA\`
+          - بصمة شهادة التوقيع SHA-256: \`$CERT\`
+          EOF
+          gh release create "$TAG" "$APK" "$APK.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ModemLogin $TAG" \
+            --notes-file notes.md \
+            --verify-tag

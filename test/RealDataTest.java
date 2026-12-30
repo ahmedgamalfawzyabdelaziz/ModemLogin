@@ -249,6 +249,25 @@ public class RealDataTest {
         check("session drop discards partial data", partial.sessionDropped
                 && partial.dsl == null && partial.devices == null, "discarded");
 
+        // Release gate: delete removes backup/tmp too; latest DSL is newest only.
+        java.io.File delFile = new File(dir, "delete-all.tsv");
+        RealData.SnapshotStore delStore = new RealData.SnapshotStore(delFile);
+        delStore.addDsl(dsl, now);
+        new File(delFile.getPath() + ".corrupt").createNewFile();
+        new File(delFile.getPath() + ".tmp").createNewFile();
+        check("delete all removes main, corrupt backup and tmp",
+                delStore.deleteAll() && !delFile.exists()
+                        && !new File(delFile.getPath() + ".corrupt").exists()
+                        && !new File(delFile.getPath() + ".tmp").exists(), "gone");
+        RealData.SnapshotStore mergeStore = new RealData.SnapshotStore(new File(dir, "merge.tsv"));
+        mergeStore.addDsl(new RealData.DslSnapshot(now - 86400000L, RealData.Source.ROUTER_PAGE,
+                null, null, null, null, 9.0, null, null, null, null, null, null, null, null), now);
+        mergeStore.addDsl(new RealData.DslSnapshot(now, RealData.Source.ROUTER_PAGE,
+                30000.0, null, null, null, null, null, null, null, null, null, null, null, null), now);
+        check("latest DSL does not merge fields across times",
+                mergeStore.latestDsl().downKbps == 30000.0
+                        && mergeStore.latestDsl().snrDownDb == null, "newest only");
+
         System.out.println(bad == 0 ? "ALL REAL DATA TESTS PASSED" : bad + " FAILED");
         if (bad != 0) System.exit(1);
     }
