@@ -24,6 +24,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.DownloadListener;
 import android.webkit.WebSettings;
 import android.webkit.ValueCallback;
+import android.webkit.CookieManager;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
@@ -114,6 +115,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private ScrollView logScroll;
     private TextView diagText;
 
+    private ShellUi shell;
+    private View shellRoot;
+    private boolean routerOpen;
     private boolean starting;
     private boolean sheetOpen;
     private boolean tlsFailedOnce;
@@ -134,7 +138,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         policy = new LoginPolicy(prefs.postRefusals());
         store = new CredentialStore(this);
         buildUi();
-        startWork();
+        // Phase 1: the five-page shell is the front door. The router connection starts only
+        // when the user opens the original router page from Home or Router Settings.
     }
 
     private int dp(float v) { return Math.round(v * density); }
@@ -277,13 +282,22 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         gear.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { openSheet(); }
         });
-        FrameLayout.LayoutParams glp = new FrameLayout.LayoutParams(dp(44), dp(44),
+        FrameLayout.LayoutParams glp = new FrameLayout.LayoutParams(dp(48), dp(48),
                 Gravity.BOTTOM | Gravity.END);
         glp.rightMargin = dp(12);
         glp.bottomMargin = dp(12);
         root.addView(gear, glp);
 
         buildStrip();
+
+        shell = ShellUi.create(this, new ShellUi.Listener() {
+            public void onOpenRouterPage() { openRouterPage(); }
+            public void onOpenLegacySettings() { openSheet(); }
+            public void onDiagnostics() { showDiagnostics(); }
+        });
+        shellRoot = shell.root();
+        root.addView(shellRoot, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         buildSheet();
         buildDiagnostics();
@@ -292,6 +306,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                 web.setPadding(0, insets.getSystemWindowInsetTop(), 0, 0);
+                if (shellRoot != null) shellRoot.setPadding(0, insets.getSystemWindowInsetTop(),
+                        0, insets.getSystemWindowInsetBottom());
                 return insets;
             }
         });
@@ -778,7 +794,12 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         new Thread(new Runnable() {
             public void run() {
                 try {
+                    if (url == null || !url.startsWith(LOCAL + port + "/")) {
+                        AppLog.w("download", "refused a download outside the loopback proxy");
+                        return;
+                    }
                     HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                    if (proxy != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, proxy.authSecret());
                     c.setConnectTimeout(8000);
                     c.setReadTimeout(20000);
                     int code = c.getResponseCode();
@@ -1422,9 +1443,31 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         }
     }
 
+    /** Opens the original router page surface; starts the existing flow on first use. */
+    private void openRouterPage() {
+        routerOpen = true;
+        if (shellRoot != null) shellRoot.setVisibility(View.GONE);
+        if (pageShown) {
+            hideSplash();
+            web.setVisibility(View.VISIBLE);
+        } else if (!starting) {
+            startWork();
+        }
+    }
+
+    private void closeRouterPage() {
+        routerOpen = false;
+        hideSplash();
+        web.setVisibility(View.INVISIBLE);
+        errorCard.setVisibility(View.GONE);
+        if (shellRoot != null) shellRoot.setVisibility(View.VISIBLE);
+    }
+
     private void startWork() {
         if (starting) return;
         starting = true;
+        routerOpen = true;
+        if (shellRoot != null) shellRoot.setVisibility(View.GONE);
         failedState(false);
         showSplash();
         new Thread(new Runnable() {
@@ -1444,6 +1487,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                         });
                         port = p.start();
                         proxy = p;
+                        // The proxy requires this per-process secret; only this app's WebView gets it.
+                        CookieManager.getInstance().setCookie(LOCAL + port + "/",
+                                LegacyTlsProxy.AUTH_COOKIE + "=" + p.authSecret() + "; Path=/; HttpOnly");
                     }
                     proxy.prewarm();
                     // No prefetch before login: there is no session yet and the page the modem
@@ -1452,7 +1498,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                     if (spec != null) prefs.setSelection(spec);
                     proxy.beginPage();
                     long t0 = System.currentTimeMillis();
-                    final String html = fetch(LOCAL + port + "/");
+                    final String html = fetch(LOCAL + port + "/", proxy.authSecret());
                     // A page can come from the disk cache with the modem switched off, so the
                     // connection state is the live handshake, never the fact that HTML arrived.
                     connected = html != null && proxy.currentSpec() != null;
@@ -1582,7 +1628,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
     /** Fetches the first page through the proxy so the WebView can show it complete. Null on any doubt. */
-    private static String fetch(String url) {
+    private static String fetch(String url, String authSecret) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
@@ -1590,6 +1636,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             c.setReadTimeout(9000);
             c.setInstanceFollowRedirects(true);
             c.setRequestProperty("Accept-Encoding", "identity");
+            if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
             if (c.getResponseCode() != 200) return null;
             InputStream in = c.getInputStream();
             if ("gzip".equalsIgnoreCase(c.getContentEncoding())) in = new GZIPInputStream(in);
@@ -1653,7 +1700,6 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         // Fixed once per start, so a refusal counted now cannot change this start's own path.
         policy.beginRun();
         final String shownPath = url.split("\\?", 2)[0]; // never the query: a login attempt carries the password in it
-        boolean clickMode = false;
         if (auto) {
             if (shownPath.equals(autoTriedUrl)) autoTries++; else { autoTriedUrl = shownPath; autoTries = 1; }
             if (autoTries > AUTO_LOGIN_MAX) {
@@ -1664,76 +1710,37 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 // comes back as the login page even with a fresh token and the session cookie in hand
                 // (19:33:51 and 19:34:20), while the page's own submit goes through. There is nothing
                 // worth trying first, and nothing left to skip.
-                clickMode = true;
                 AppLog.i("login", "auto login attempt " + autoTries + " of " + AUTO_LOGIN_MAX + " on "
                         + shownPath + ": the click, nothing posted by the app");
             }
         }
+        // Confirmed login form only: Frm_Username + Frm_Password in the same form, and the click
+        // target inside that form. A password field elsewhere (change-password, Wi-Fi) is never
+        // filled or clicked.
         final String script = "(function(u,p,auto){"
                 + "function q(s){try{return document.querySelector(s);}catch(e){return null;}}"
-                + "function setv(e,v){if(!e)return;var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');"
+                + "function setv(e,v){var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');"
                 + "if(d&&d.set)d.set.call(e,v);else e.value=v;"
                 + "e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}"
                 + "window.__ml_state='start';window.__ml_posted=false;"
-                + "var pw=document.getElementById('Frm_Password')||q('input[name=Frm_Password]')||q('input[type=password]')"
-                + "||document.getElementById('password')||q('input[name=password]');"
-                + "if(!pw){window.__ml_state='nofield';return 'nofield';}"
-                + "var us=document.getElementById('Frm_Username')||q('input[name=Frm_Username]')"
-                + "||document.getElementById('username')||q('input[name=username]');"
-                + "setv(us,u);setv(pw,p);"
+                + "var pw=document.getElementById('Frm_Password')||q('input[name=Frm_Password]');"
+                + "var us=document.getElementById('Frm_Username')||q('input[name=Frm_Username]');"
+                + "if(!pw||!us||!pw.form||pw.form!==us.form){window.__ml_state='nofield';return 'nofield';}"
                 + "var f=pw.form;"
-                + "function tf(){return q('input[id*=oken i]')||q('input[name*=oken i]');}"
-                + "function nm(e){if(!e)return 'none';return (e.id||e.name||e.tagName||'?');}"
-                + "function tinfo(){var t=tf();if(!t)return 'none';return (t.id||t.name||'?')"
-                + "+':len'+(t.value?t.value.length:0)+':inform'+(f&&f.contains&&f.contains(t)?'yes':'no');}"
-                // Names only, and whether each of the three is non-empty. No value ever leaves the page.
-                + "function names(){try{var o=[],e=f.elements||[];for(var i=0;i<e.length;i++){var n=e[i].name||e[i].id;"
-                + "if(n&&o.indexOf(n)<0)o.push(n);}return o.join(',');}catch(e){return '?';}}"
-                + "function state(){try{var t=tf();return 'u:'+(us&&us.value?'yes':'no')+' p:'+(pw&&pw.value?'yes':'no')"
-                + "+' t:'+(t&&t.value?'yes':'no');}catch(e){return '?';}}"
-                + "function post(f2){try{f2.method='post';}catch(e){}"
-                + "try{f2.submit();window.__ml_posted=true;window.__ml_state='posted:plen='+(pw&&pw.value?pw.value.length:0);}"
-                + "catch(e){try{if(f2.requestSubmit){f2.requestSubmit();window.__ml_posted=true;window.__ml_state='posted';}"
-                + "else{window.__ml_state='submit-failed:'+((e&&e.name)||'?');}}"
-                + "catch(e2){window.__ml_state='submit-failed:'+((e2&&e2.name)||'?');}}}"
-                + "function tok(b){b=(b||'').trim();var m=b.match(/(?:login)?token\\s*=\\s*[\"']([^\"']{1,512})[\"']/i);"
-                + "if(m)return m[1];var x=b.match(/>([^<>]{1,128})</);"
-                + "if(x&&x[1].trim())return x[1].trim();"
-                + "var i=b.indexOf(String.fromCharCode(34)),j=b.lastIndexOf(String.fromCharCode(34));"
-                + "return i>=0&&j>i?b.substring(i+1,j):b;}"
-                + "function login(f2){var done=false;"
-                + "function fin(tok){if(done)return;done=true;var t=tf();"
-                + "if(t&&tok){try{t.value=tok;window.__ml_state='token-ok';}catch(e){window.__ml_state='token-set-failed';}}"
-                + "else if(!tok){window.__ml_state='token-none';}"
-                + "post(f2);}"
-                + "try{var x=new XMLHttpRequest();"
-                + "x.open('GET','/function_module/login_module/login_page/logintoken_lua.lua',true);"
-                + "x.onreadystatechange=function(){if(x.readyState===4){fin(tok(x.responseText||''));}};"
-                + "x.send();"
-                // A cold cache puts the token request behind twenty static files on the one serial
-                // connection, and a token-less POST is refused by this firmware anyway. Wait for the
-                // token, and when the page has a token field never post without it.
-                + "setTimeout(function(){if(done)return;if(tf()){window.__ml_state='token-timeout';}"
-                + "else{fin(null);}},8000);}catch(e){if(tf()){window.__ml_state='token-request-failed';}else{fin(null);}}}"
-                + "if(!auto||!f){window.__ml_state=auto?'noform':'filled';return auto?'noform':'filled';}"
-                + "if(auto==='click'){var sel2=['input[type=submit]','button[type=submit]','#loginBtn',"
-                + "'input[name*=ogin i]','button[name*=ogin i]','input[type=button]','button','a[onclick]'];"
-                // The click has to land after the page is ready for it: on this firmware the control's own
-                // handler is what fetches the token and posts, and a click before that handler is bound does
-                // nothing at all. So poll for a handler on the form or the control, and for an inline onclick,
-                // and click as soon as one is there, with a two second cap so a page that binds some other way
-                // is never left unclicked. Then, if the page's own flow shows no sign of having started, click
-                // once more about a second and a half later. A started flow shows itself by filling the token
-                // field, so that case is left alone rather than posted twice.
-                + "function ctl(){var el2=null;for(var k=0;k<sel2.length&&!el2;k++){try{var c2=document.querySelectorAll(sel2[k]);"
-                + "for(var m=0;m<c2.length;m++){var q2=c2[m];var ty2=(q2.type||'').toLowerCase();"
-                + "if(ty2==='hidden'||q2.disabled)continue;el2=q2;break;}}catch(e){}}return el2;}"
-                + "function bound(){try{var e2=ctl();var oc=e2&&(e2.onclick||(e2.getAttribute&&e2.getAttribute('onclick')));"
+                + "setv(us,u);setv(pw,p);"
+                + "function tf(){try{return f.querySelector('input[id*=oken i],input[name*=oken i]');}catch(e){return null;}}"
+                + "if(!auto){window.__ml_state='filled';return 'filled';}"
+                + "var sel=['input[type=submit]','button[type=submit]','#loginBtn',"
+                + "'input[name*=ogin i]','button[name*=ogin i]'];"
+                + "function ctl(){for(var k=0;k<sel.length;k++){try{var c=f.querySelectorAll(sel[k]);"
+                + "for(var m=0;m<c.length;m++){var e=c[m];var ty=(e.type||'').toLowerCase();"
+                + "if(ty==='hidden'||e.disabled)continue;return e;}}catch(e){}}return null;}"
+                + "function bound(){try{var e=ctl();var oc=e&&(e.onclick||(e.getAttribute&&e.getAttribute('onclick')));"
                 + "if(oc)return true;var jq=window.jQuery;if(!jq||!jq._data)return false;"
-                + "var a1=jq._data(f,'events'),a2=e2?jq._data(e2,'events'):null;"
+                + "var a1=jq._data(f,'events'),a2=e?jq._data(e,'events'):null;"
                 + "return !!((a1&&a1.submit&&a1.submit.length)||(a2&&a2.click&&a2.click.length));}catch(e){return false;}}"
-                + "function clk(){try{if(!document.body||!document.body.contains(pw))return;var el2=ctl();"
-                + "if(el2){el2.click();window.__ml_state='clicked';}else{f.submit();window.__ml_state='clicked-submit';}}"
+                + "function clk(){try{if(!document.body||!document.body.contains(pw))return;var e=ctl();"
+                + "if(e){e.click();window.__ml_state='clicked';}else{f.submit();window.__ml_state='clicked-submit';}}"
                 + "catch(e){window.__ml_state='click-failed';}}"
                 + "var where0=location.href,waited=0,after=0,clicked1=false;"
                 + "function tick(){try{"
@@ -1745,37 +1752,12 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + "window.__ml_state='clicked-again';return;}"
                 + "after+=100;setTimeout(tick,100);}catch(e){window.__ml_state='click-failed';}}"
                 + "setTimeout(tick,100);"
-                + "return 'click mode, nothing posted by the app';}"
-                // One line, no credentials and no query: what the form is, and the field names it carries.
-                + "var info='method='+(f.method||'get')+' action='+(f.getAttribute('action')||'none')"
-                + "+' token field '+(tf()?'yes':'no')+' fields='+names()+' filled='+state()"
-                + "+' chose='+nm(us)+'/'+nm(pw)+' plen='+(pw&&pw.value?pw.value.length:0)"
-                + "+' token='+tinfo();"
-                + "var el=null;"
-                + "var sel=['input[type=submit]','button[type=submit]','#loginBtn',"
-                + "'input[name*=ogin i]','button[name*=ogin i]','input[type=button]','button','a[onclick]'];"
-                + "for(var i=0;i<sel.length&&!el;i++){try{var cs=document.querySelectorAll(sel[i]);"
-                + "for(var j=0;j<cs.length;j++){var t=cs[j];var ty=(t.type||'').toLowerCase();"
-                + "if(ty==='hidden'||t.disabled)continue;el=t;break;}}catch(e){}}"
-                + "var where=location.href;"
-                + "setTimeout(function(){"
-                // The token and the POST are the primary path. The page's own control is kept for the
-                // case where the firmware does navigate, and never fires once a POST has gone out.
-                + "try{login(f);}catch(e){window.__ml_state='login-threw';}"
-                + "setTimeout(function(){try{if(window.__ml_posted)return;"
-                + "if(location.href===where&&document.body&&document.body.contains(pw)){"
-                + "if(el){el.click();window.__ml_state='clicked';}"
-                + "else if(f.requestSubmit){f.requestSubmit();window.__ml_posted=true;window.__ml_state='posted';}"
-                + "else{f.submit();window.__ml_posted=true;window.__ml_state='posted';}}"
-                + "else if(window.__ml_state==='start'){window.__ml_state='idle';}}catch(e){}},9500);"
-                + "},90);"
-                + "return info+' control='+(el?'found':'none');"
-                + "})(" + js(c[0]) + "," + js(c[1]) + ","
-                + (auto ? (clickMode ? "'click'" : "true") : "false") + ");";
+                + "return 'click mode, confirmed login form';"
+                + "})(" + js(c[0]) + "," + js(c[1]) + "," + (auto ? "true" : "false") + ");";
         final boolean wasAuto = auto;
         final boolean cappedNow = autoCapped;
         final int tries = autoTries;
-        final boolean clickedFirst = clickMode && autoTries == 1;
+        final boolean clickedFirst = auto && autoTries == 1;
         ValueCallback<String> after = new ValueCallback<String>() {
             public void onReceiveValue(String v) {
                 String shown = v == null ? "?" : v.replace("\"", "");
@@ -1887,6 +1869,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             return;
         }
         if (sheetOpen) { closeSheet(); return; }
+        if (routerOpen) { closeRouterPage(); return; }
         super.onBackPressed();
     }
 

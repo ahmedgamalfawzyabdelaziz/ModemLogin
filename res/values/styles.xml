@@ -7,4 +7,15 @@
         <item name="android:navigationBarColor">@color/bg</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
+
+    <!-- Theme for the new shell (ShellUi), light. Not applied yet; the coordinator switches
+         the activity to it when the shell is wired in. Night variant in values-night. -->
+    <style name="shell_theme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/shell_bg</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@color/shell_navy</item>
+        <item name="android:navigationBarColor">@color/shell_surface</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
 </resources>

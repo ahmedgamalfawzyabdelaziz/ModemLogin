@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Theme for the new shell (ShellUi), dark. Not applied yet; the coordinator switches
+         the activity to @style/shell_theme when the shell is wired in, and Android picks
+         this variant automatically in night mode. AppTheme is not overridden, so the
+         current screen is unchanged. -->
+    <style name="shell_theme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/shell_bg</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@color/shell_navy</item>
+        <item name="android:navigationBarColor">@color/shell_surface</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

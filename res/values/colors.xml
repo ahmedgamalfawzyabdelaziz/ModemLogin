@@ -4,12 +4,40 @@
     <color name="card">#FFFFFFFF</color>
     <color name="text">#FF16161A</color>
     <color name="text_dim">#FF6B6B72</color>
-    <color name="accent">#FF6A216E</color>
+    <color name="accent">#FF00695C</color>
     <color name="accent_ink">#FFFFFFFF</color>
     <color name="divider">#FFECECEF</color>
     <color name="scrim">#66000000</color>
     <color name="field">#FFF5F4F2</color>
-    <color name="gear">#FF1F1F24</color>
+    <color name="gear">#FF0B2A4A</color>
     <color name="ok">#FF2E7D4F</color>
     <color name="bad">#FFC0322B</color>
+
+    <!-- New shell (ShellUi) palette, light. Mirrors ShellUi.Palette.light(); keep in sync.
+         Night values live in values-night/colors.xml under the same names. -->
+    <color name="shell_bg">#FFF4F7F9</color>
+    <color name="shell_surface">#FFFFFFFF</color>
+    <color name="shell_surface_alt">#FFE9F2F5</color>
+    <color name="shell_text">#FF102A43</color>
+    <color name="shell_text_dim">#FF42566B</color>
+    <color name="shell_border">#FFC7D6DF</color>
+    <color name="shell_teal">#FF00695C</color>
+    <color name="shell_teal_pressed">#FF004D40</color>
+    <color name="shell_on_teal">#FFFFFFFF</color>
+    <color name="shell_teal_text">#FF00695C</color>
+    <color name="shell_navy">#FF0B2A4A</color>
+    <color name="shell_on_navy">#FFFFFFFF</color>
+    <color name="shell_navy_dim">#FFB9CFE2</color>
+    <color name="shell_hero_teal">#FF00796B</color>
+    <color name="shell_hero_dim">#FFE3F0F8</color>
+    <color name="shell_ok">#FF1B6B3A</color>
+    <color name="shell_ok_bg">#FFE1F1E6</color>
+    <color name="shell_warn">#FF7A5200</color>
+    <color name="shell_warn_bg">#FFFFF0D2</color>
+    <color name="shell_bad">#FFB3261E</color>
+    <color name="shell_bad_bg">#FFFBE9E7</color>
+    <color name="shell_info">#FF0B4F8A</color>
+    <color name="shell_info_bg">#FFE0EDF9</color>
+    <color name="shell_chip_bg">#FFE9F2F5</color>
+    <color name="shell_selected_nav_bg">#FFDDF0EC</color>
 </resources>
