@@ -203,6 +203,16 @@ public class SecurityTest {
         // read-only discovery. The bar must always offer a labelled exit above the page,
         // splash and error card, and its discovery shortcut must close to the shell (where
         // feedback is visible) only when a signed-in, settled page makes discovery safe.
+        check(shell.contains("تصدير التشخيص") && shell.contains("onExportDiagnostics")
+                        && shell.contains("حذف سجل آخر اكتشاف")
+                        && main.contains("exportDiagnostics()")
+                        && main.contains("confirmDeleteDiagnostics()")
+                        && main.contains("DiagnosticsExport.TraceStore"),
+                "diagnostics export/delete are explicit shell actions");
+        check(main.contains("FLAG_GRANT_READ_URI_PERMISSION")
+                        && main.contains("setClipData(ClipData.newUri")
+                        && main.contains("clearOldSharedFiles"),
+                "shared diagnostics file grants read and is not deleted under the target");
         check(main.contains("رجوع للوحة") && main.contains("buildRouterBar()")
                         && main.contains("routerBar.setVisibility(routerOpen ? View.VISIBLE : View.GONE)")
                         && main.contains("back.setMinHeight(dp(48))")

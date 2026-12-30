@@ -807,9 +807,10 @@ final class RealData {
                         String value = lines[j].trim();
                         if (value.length() == 0) continue;
                         // Empty value cell: the next line is the next label, not a value.
-                        return isKnownDslLabel(value) ? null : value;
+                        // A repeated label later in the page may still carry the real value.
+                        if (!isKnownDslLabel(value)) return value;
+                        break;
                     }
-                    return null;
                 }
                 if (low.startsWith(wanted) && line.length() > label.length()) {
                     char next = line.charAt(label.length());
@@ -1097,8 +1098,10 @@ final class RealData {
         if (name == null) return false;
         String low = name.toLowerCase(Locale.ROOT);
         return low.contains("token") || low.contains("password") || low.contains("passwd")
-                || low.contains("psk") || low.contains("secret") || low.contains("wpa_key")
-                || low.contains("wpakey") || low.contains("private");
+                || low.contains("passphrase") || low.contains("psk") || low.contains("secret")
+                || low.contains("wpa_key") || low.contains("wpakey") || low.contains("wlan_key")
+                || low.contains("auth") || low.contains("credential") || low.contains("private")
+                || low.contains("serial") || low.contains("pin");
     }
 
     private static String attrValue(String tag, String attr) {
@@ -1193,54 +1196,213 @@ final class RealData {
         boolean cancelled();
     }
 
+    static final class PageTrace {
+        int index;
+        String page = "unknown";
+        String friendly = "unknown";
+        String source = "unknown";
+        String label = "unknown";
+        int depth;
+        int score;
+        String outcome = "not_started";
+        int httpStatus;
+        String contentType = "unknown";
+        long elapsedMs = -1;
+        int bodyBytes = -1;
+        boolean loginDocument;
+        boolean sessionError;
+        int dslLabels;
+        int dslFields;
+        boolean dslDownPresent;
+        int inputValues;
+        int scriptValues;
+        int clientBlocks;
+        int devicesParsed;
+        int linkCandidates;
+        int safeLinks;
+        int rejectedLinks;
+        int duplicateLinks;
+        int queuedLinks;
+        String reason = "unknown";
+    }
+
     static final class Discovery {
         DslSnapshot dsl;
         DeviceSnapshot devices;
         final List<String> readPages = new ArrayList<String>();
         final List<String> unreadPages = new ArrayList<String>();
+        final List<PageTrace> trace = new ArrayList<PageTrace>();
         boolean sessionDropped;
         boolean cancelled;
         int timedOutPages;
+        int visitedSeen;
+        int visitedQueued;
+        int visitedRejected;
+        long startedAtMs;
+        long finishedAtMs;
+        String stopReason = "unknown";
+        String summary = "unknown";
         String message;
+
+        String traceText() {
+            StringBuilder out = new StringBuilder();
+            out.append(DiagnosticsExport.TRACE_HEADER).append('\n');
+            out.append("startedAtMs=").append(startedAtMs)
+                    .append(" finishedAtMs=").append(finishedAtMs)
+                    .append(" durationMs=").append(Math.max(0, finishedAtMs - startedAtMs))
+                    .append('\n');
+            out.append("visitedSeen=").append(visitedSeen)
+                    .append(" visitedQueued=").append(visitedQueued)
+                    .append(" visitedRejected=").append(visitedRejected)
+                    .append(" attempted=").append(trace.size())
+                    .append(" read=").append(readPages.size())
+                    .append(" unread=").append(unreadPages.size())
+                    .append(" timedOut=").append(timedOutPages)
+                    .append(" cancelled=").append(cancelled)
+                    .append(" sessionDropped=").append(sessionDropped)
+                    .append('\n');
+            out.append("resultDsl=").append(dsl != null)
+                    .append(" resultDslDown=").append(dsl != null && dsl.downKbps != null)
+                    .append(" resultDevices=")
+                    .append(devices == null ? 0 : devices.devices.size()).append('\n');
+            out.append("stopReason=").append(stopReason).append('\n');
+            out.append("summary=").append(summary).append('\n');
+            for (PageTrace p : trace) {
+                out.append("page[").append(p.index).append("] name=").append(p.page)
+                        .append(" friendly=").append(p.friendly)
+                        .append(" source=").append(p.source)
+                        .append(" label=").append(p.label)
+                        .append(" depth=").append(p.depth)
+                        .append(" score=").append(p.score)
+                        .append(" outcome=").append(p.outcome)
+                        .append(" http=").append(p.httpStatus)
+                        .append(" contentType=").append(p.contentType)
+                        .append(" elapsedMs=").append(p.elapsedMs)
+                        .append(" bodyBytes=").append(p.bodyBytes)
+                        .append(" login=").append(p.loginDocument)
+                        .append(" sessionError=").append(p.sessionError)
+                        .append(" dslLabels=").append(p.dslLabels)
+                        .append(" dslFields=").append(p.dslFields)
+                        .append(" dslDown=").append(p.dslDownPresent)
+                        .append(" inputValues=").append(p.inputValues)
+                        .append(" scriptValues=").append(p.scriptValues)
+                        .append(" clientBlocks=").append(p.clientBlocks)
+                        .append(" devicesParsed=").append(p.devicesParsed)
+                        .append(" linkCandidates=").append(p.linkCandidates)
+                        .append(" safeLinks=").append(p.safeLinks)
+                        .append(" rejectedLinks=").append(p.rejectedLinks)
+                        .append(" duplicateLinks=").append(p.duplicateLinks)
+                        .append(" queuedLinks=").append(p.queuedLinks)
+                        .append(" reason=").append(p.reason)
+                        .append('\n');
+            }
+            return DiagnosticsExport.redact(out.toString());
+        }
     }
 
     static Discovery discover(PageReader reader, List<String> visited, long nowMs) {
         return discover(reader, visited, nowMs, 15000L, null, null);
     }
 
+    /** A traceable discovery attempt that was blocked before any page could be read. */
+    static Discovery notStartedDiscovery(String reason, String message, long nowMs) {
+        Discovery result = new Discovery();
+        result.startedAtMs = nowMs;
+        result.finishedAtMs = System.currentTimeMillis();
+        result.stopReason = reason == null ? "not_started" : reason;
+        result.summary = "discovery did not start: " + result.stopReason;
+        result.message = message;
+        return result;
+    }
+
+    private static final class QueueEntry {
+        final String path;
+        final int depth;
+        final int score;
+        final String source;
+        final String label;
+        QueueEntry(String path, int depth, int score, String source, String label) {
+            this.path = path;
+            this.depth = depth;
+            this.score = score;
+            this.source = source;
+            this.label = label;
+        }
+    }
+
+    private static final class LinkScan {
+        final List<QueueEntry> links = new ArrayList<QueueEntry>();
+        int candidates;
+        int rejected;
+        int duplicates;
+    }
+
     /**
      * GET-only discovery over a strict allowlist, prioritised so DSL/client pages come first:
-     * pages the user actually visited, then the home page's status links (href or onclick
+     * pages the user actually visited, then status links (href, frame, GET form, or script
      * literals), to depth three and at most twelve pages, stopping as soon as both DSL and
      * devices are read. Each page has a hard deadline and the whole run can be cancelled, so
      * one slow firmware page cannot hang discovery; a timed-out read is abandoned without
      * touching the signed-in session (discovery reads never write cookies back).
+     *
+     * <p>Every attempted page leaves a redacted trace entry: basename only, no query/pid, no
+     * body, and counts that distinguish a menu/shell page from a content page whose values the
+     * parser could not extract.
      */
     static Discovery discover(final PageReader reader, List<String> visited, long nowMs,
                               long pageTimeoutMs, DiscoveryProgress progress,
                               CancelFlag cancel) {
         Discovery result = new Discovery();
+        result.startedAtMs = nowMs;
         if (reader == null) {
-            result.message = "لسه ما اتصلتش بالراوتر. افتح صفحة الراوتر وسجّل الدخول الأول.";
+            result.stopReason = "not_connected";
+            result.summary = "discovery did not start because there is no signed-in router session";
+            result.message = "لسه ما اتصلتش بالراوتر. افتح صفحة الراوتر وسجّل الدخول الأول، "
+                    + "وبعدين شغّل الاكتشاف. تقدر تصدّر التشخيص من صفحة التشخيص.";
+            result.finishedAtMs = System.currentTimeMillis();
             return result;
         }
-        List<String[]> queue = new ArrayList<String[]>(); // path, depth, score
+        List<QueueEntry> queue = new ArrayList<QueueEntry>();
         Set<String> queued = new LinkedHashSet<String>();
         if (visited != null) {
+            result.visitedSeen = visited.size();
+            List<QueueEntry> visitedEntries = new ArrayList<QueueEntry>();
+            Set<String> visitedSeen = new LinkedHashSet<String>();
             for (String path : visited) {
-                String safe = safeStatusPath(path, "");
-                if (safe != null) enqueue(queue, queued, safe, 1, 100 + statusScore(safe, ""));
+                String safe = safeVisitedPath(path);
+                if (safe != null && visitedSeen.add(safe)) {
+                    visitedEntries.add(new QueueEntry(safe, 1,
+                            100 + statusScore(safe, ""), "visited", "visited page"));
+                } else {
+                    result.visitedRejected++;
+                }
+            }
+            Collections.sort(visitedEntries, new Comparator<QueueEntry>() {
+                public int compare(QueueEntry a, QueueEntry b) { return b.score - a.score; }
+            });
+            // Cap visited pages so home/fallback/discovered content can never be starved.
+            for (QueueEntry entry : visitedEntries) {
+                if (result.visitedQueued >= 8) {
+                    result.visitedRejected++;
+                    continue;
+                }
+                if (enqueue(queue, queued, entry.path, entry.depth, entry.score,
+                        entry.source, entry.label)) result.visitedQueued++;
+                else result.visitedRejected++;
             }
         }
-        enqueue(queue, queued, "/", 0, 90);
+        enqueue(queue, queued, "/", 0, 90, "home", "router home");
         // Documented fallbacks last, so they can never starve the real status pages.
-        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=status_wan_t.gch", 1, 5);
-        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_dhcp_t.gch", 1, 4);
-        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_wlan_statistics_t.gch", 1, 3);
+        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=status_wan_t.gch", 1, 5,
+                "fallback", "documented fallback");
+        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_dhcp_t.gch", 1, 4,
+                "fallback", "documented fallback");
+        enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_wlan_statistics_t.gch", 1, 3,
+                "fallback", "documented fallback");
         Map<String, LanDevice> devices = new LinkedHashMap<String, LanDevice>();
         DslSnapshot bestDsl = null;
         java.util.concurrent.ExecutorService exec =
-                java.util.concurrent.Executors.newSingleThreadExecutor(
+                java.util.concurrent.Executors.newCachedThreadPool(
                         new java.util.concurrent.ThreadFactory() {
                             public Thread newThread(Runnable r) {
                                 Thread t = new Thread(r, "discovery-read");
@@ -1251,88 +1413,332 @@ final class RealData {
         int done = 0;
         try {
             while (!queue.isEmpty() && done < 12) {
-                if (cancel != null && cancel.cancelled()) { result.cancelled = true; break; }
-                Collections.sort(queue, new Comparator<String[]>() {
-                    public int compare(String[] a, String[] b) {
-                        return Integer.parseInt(b[2]) - Integer.parseInt(a[2]);
-                    }
+                if (cancel != null && cancel.cancelled()) {
+                    result.cancelled = true;
+                    result.stopReason = "cancelled_between_pages";
+                    break;
+                }
+                Collections.sort(queue, new Comparator<QueueEntry>() {
+                    public int compare(QueueEntry a, QueueEntry b) { return b.score - a.score; }
                 });
-                String[] entry = queue.remove(0);
-                final String path = entry[0];
-                int depth = Integer.parseInt(entry[1]);
-                if (progress != null) progress.onPage(friendlyPageName(path), done, queue.size() + 1);
+                QueueEntry entry = queue.remove(0);
+                final String path = entry.path;
+                PageTrace trace = new PageTrace();
+                trace.index = done + 1;
+                trace.page = tracePageName(path);
+                trace.friendly = friendlyPageName(path);
+                trace.source = entry.source;
+                trace.label = safeTraceLabel(entry.label);
+                trace.depth = entry.depth;
+                trace.score = entry.score;
+                result.trace.add(trace);
+                if (progress != null) progress.onPage(trace.friendly, done, queue.size() + 1);
                 LegacyTlsProxy.Page page = null;
+                long pageStarted = System.currentTimeMillis();
+                final java.util.concurrent.atomic.AtomicBoolean readStarted =
+                        new java.util.concurrent.atomic.AtomicBoolean();
                 java.util.concurrent.Future<LegacyTlsProxy.Page> future =
                         exec.submit(new java.util.concurrent.Callable<LegacyTlsProxy.Page>() {
-                            public LegacyTlsProxy.Page call() { return reader.read(path); }
+                            public LegacyTlsProxy.Page call() {
+                                readStarted.set(true);
+                                return reader.read(path);
+                            }
                         });
                 try {
                     page = future.get(Math.max(1L, pageTimeoutMs),
                             java.util.concurrent.TimeUnit.MILLISECONDS);
+                    trace.elapsedMs = System.currentTimeMillis() - pageStarted;
                 } catch (java.util.concurrent.TimeoutException e) {
                     future.cancel(true);
+                    trace.elapsedMs = System.currentTimeMillis() - pageStarted;
+                    trace.outcome = readStarted.get() ? "timeout" : "timeout_waiting";
+                    trace.reason = readStarted.get()
+                            ? "page exceeded the per-page deadline and was skipped"
+                            : "page never started before the deadline (an earlier read was stuck)";
                     result.timedOutPages++;
                     result.unreadPages.add(shortName(path));
                     done++;
                     continue;
                 } catch (Exception e) {
+                    trace.elapsedMs = System.currentTimeMillis() - pageStarted;
+                    trace.outcome = "reader_error";
+                    trace.reason = "reader failed with " + e.getClass().getSimpleName();
                     result.unreadPages.add(shortName(path));
                     done++;
                     continue;
                 }
                 done++;
-                if (page == null || !page.ok() || page.body == null || hasSessionError(page.body)) {
+                if (page != null) {
+                    trace.httpStatus = page.status;
+                    trace.contentType = page.contentType == null ? "unknown" : page.contentType;
+                    trace.bodyBytes = page.body == null ? -1 : page.body.length();
+                    trace.loginDocument = page.body != null && isLoginDocument(page.body);
+                    trace.sessionError = page.body != null && hasSessionError(page.body);
+                }
+                if (page == null || !page.ok() || page.body == null || trace.sessionError) {
+                    trace.outcome = page == null ? "no_response"
+                            : trace.sessionError ? "session_error" : "unreadable";
+                    trace.reason = unreadableReason(page, trace);
                     result.unreadPages.add(shortName(path));
                     continue;
                 }
-                if (isLoginDocument(page.body)) {
+                if (trace.loginDocument) {
+                    trace.outcome = "login_document";
+                    trace.reason = "router returned the confirmed login document; session dropped";
                     result.sessionDropped = true;
+                    result.stopReason = "session_dropped";
                     result.unreadPages.add(shortName(path));
                     break;
                 }
+                trace.outcome = "read";
                 result.readPages.add(shortName(path));
+                inspectPage(page.body, trace);
                 DslSnapshot parsed = parseDslHtml(page.body, nowMs, Source.ROUTER_PAGE);
+                trace.dslFields = parsed.fieldCount();
+                trace.dslDownPresent = parsed.downKbps != null;
                 if (parsed.hasAny() && (bestDsl == null
-                        || parsed.fieldCount() > bestDsl.fieldCount())) bestDsl = parsed;
-                for (LanDevice device : parseDevicesHtml(page.body))
-                    devices.put(device.key(), device);
-                if (bestDsl != null && bestDsl.downKbps != null && !devices.isEmpty()) break;
-                if (depth < 3) {
-                    for (String linked : linkedStatusPages(page.body)) {
-                        if (queue.size() + done >= 12) break;
-                        enqueue(queue, queued, linked, depth + 1, statusScore(linked, ""));
-                    }
+                        || dslScore(parsed) > dslScore(bestDsl))) bestDsl = parsed;
+                List<LanDevice> parsedDevices = parseDevicesHtml(page.body);
+                trace.devicesParsed = parsedDevices.size();
+                for (LanDevice device : parsedDevices) devices.put(device.key(), device);
+                trace.reason = pageReason(trace);
+                if (bestDsl != null && bestDsl.downKbps != null && !devices.isEmpty()) {
+                    result.stopReason = "dsl_and_devices_read";
+                    break;
                 }
+                if (entry.depth < 3) {
+                    LinkScan scan = linkedStatusPages(page.body);
+                    trace.linkCandidates = scan.candidates;
+                    trace.safeLinks = scan.links.size();
+                    trace.rejectedLinks = scan.rejected;
+                    trace.duplicateLinks = scan.duplicates;
+                    for (QueueEntry linked : scan.links) {
+                        if (queue.size() + done >= 12) {
+                            trace.reason += "; page cap reached before all safe links queued";
+                            break;
+                        }
+                        if (enqueue(queue, queued, linked.path, entry.depth + 1, linked.score,
+                                linked.source, linked.label)) trace.queuedLinks++;
+                        else trace.duplicateLinks++;
+                    }
+                } else {
+                    trace.reason += "; depth limit reached, links not followed";
+                }
+            }
+            if (result.stopReason.equals("unknown")) {
+                result.stopReason = done >= 12 && !queue.isEmpty()
+                        ? "page_cap_reached" : "queue_exhausted";
             }
         } finally {
             exec.shutdownNow();
         }
+        result.finishedAtMs = System.currentTimeMillis();
         if (result.sessionDropped) {
             result.dsl = null;
             result.devices = null;
-            result.message = "جلسة الراوتر مش مسجّلة أو انتهت أثناء القراءة، فما اتحفظش أي بيانات جزئية. افتح صفحة الراوتر وسجّل الدخول، وبعدين جرّب الاكتشاف تاني.";
+            result.summary = discoverySummary(result, bestDsl, devices.size());
+            result.message = "جلسة الراوتر مش مسجّلة أو انتهت أثناء القراءة، فما اتحفظش أي "
+                    + "بيانات جزئية. افتح صفحة الراوتر وسجّل الدخول، وبعدين جرّب الاكتشاف تاني. "
+                    + "سجل آخر اكتشاف محفوظ وتقدر تصدّره من صفحة التشخيص.";
             return result;
         }
         result.dsl = bestDsl;
         if (!devices.isEmpty())
             result.devices = new DeviceSnapshot(nowMs, Source.ROUTER_PAGE,
                     new ArrayList<LanDevice>(devices.values()));
+        result.summary = discoverySummary(result, bestDsl, devices.size());
         String slow = result.timedOutPages > 0
                 ? " وفي " + result.timedOutPages + " صفحة عدّت مهلتها واتخطّت." : "";
+        String counts = " جرّب " + result.trace.size() + " صفحة واتقرأ منها "
+                + result.readPages.size() + ".";
         if (result.cancelled) {
-            result.message = "اتلغى الاكتشاف؛ اللي اتقرأ قبل الإلغاء بس هو اللي اتحفظ." + slow;
+            result.message = "اتلغى الاكتشاف؛ اللي اتقرأ قبل الإلغاء بس هو اللي اتحفظ."
+                    + counts + slow + " تقدر تصدّر التشخيص من صفحة التشخيص.";
         } else if (result.dsl != null && result.devices != null) {
-            result.message = "اتقرأت بيانات الخط والأجهزة الحقيقية من صفحات الراوتر قراءة فقط." + slow;
+            result.message = "اتقرأت بيانات الخط والأجهزة الحقيقية من صفحات الراوتر قراءة فقط."
+                    + counts + slow;
         } else if (result.dsl != null) {
-            result.message = "اتقرأت بيانات الخط الحقيقية، لكن قائمة الأجهزة لسه غير متاحة من صفحات الراوتر." + slow;
+            result.message = "اتقرأت بيانات الخط الحقيقية، لكن قائمة الأجهزة لسه غير متاحة "
+                    + "من صفحات الراوتر." + counts + slow
+                    + " صدّر التشخيص من صفحة التشخيص لو عايز نعرف الصفحات اللي اتجربت.";
         } else if (result.devices != null) {
-            result.message = "اتقرأت قائمة الأجهزة الحقيقية، لكن بيانات الخط لسه غير متاحة من صفحات الراوتر." + slow;
-        } else if (!result.readPages.isEmpty()) {
-            result.message = "اتقرأت صفحات الراوتر، لكن مفيش حقول DSL أو أجهزة معروفة فيها لسه؛ القيم غير متاحة ومش هنخمّنها." + slow;
+            result.message = "اتقرأت قائمة الأجهزة الحقيقية، لكن بيانات الخط لسه غير متاحة "
+                    + "من صفحات الراوتر." + counts + slow
+                    + " صدّر التشخيص من صفحة التشخيص لو عايز نعرف الصفحات اللي اتجربت.";
         } else {
-            result.message = "ما اتقرأتش أي صفحة من الراوتر. تأكد إنك على واي فاي البيت ومسجّل الدخول." + slow;
+            result.message = "ما طلعتش قراءة من الاكتشاف." + counts + " "
+                    + arabicFailureReason(result) + slow
+                    + " دوس «تصدير التشخيص» في صفحة التشخيص وابعت الملف، "
+                    + "وفيه كل صفحة اتجربت وسبب رفضها من غير بيانات حساسة.";
         }
         return result;
+    }
+
+    private static int dslScore(DslSnapshot dsl) {
+        return (dsl.downKbps != null ? 1000 : 0) + (dsl.upKbps != null ? 100 : 0)
+                + dsl.fieldCount();
+    }
+
+    private static String unreadableReason(LegacyTlsProxy.Page page, PageTrace trace) {
+        if (page == null) return "reader returned no page";
+        if (trace.sessionError) return "router returned a session error document";
+        if (page.status != 0 && page.status != 200) return "HTTP " + page.status;
+        if (page.body == null || page.body.length() == 0) return "empty response body";
+        String why = page.why == null ? "" : page.why.toLowerCase(Locale.ROOT);
+        if (why.contains("not html")) return "response was not HTML";
+        if (why.contains("empty")) return "empty response body";
+        if (page.status == 0) return "network/TLS read failed before an HTTP response";
+        return "page was not accepted as readable HTML";
+    }
+
+    private static void inspectPage(String html, PageTrace trace) {
+        String text = visibleText(html).toLowerCase(Locale.ROOT);
+        String[] labels = {"link status", "modulation type", "actual rate(up/down)",
+                "actual rate (up/down)", "attainable rate(up/down)",
+                "attainable rate (up/down)", "noise margin(up/down)", "noise margin (up/down)",
+                "line attenuation(up/down)", "line attenuation (up/down)",
+                "output power(up/down)", "output power (up/down)", "data path",
+                "interleave depth(up/down)", "interleave depth (up/down)",
+                "interleave delay(up/down)", "interleave delay (up/down)",
+                "inp(up/down)", "inp (up/down)", "profile", "showtime start", "linkencap",
+                "crc errors(up/down)", "crc errors (up/down)", "fec errors(up/down)",
+                "fec errors (up/down)", "dsl link information"};
+        Set<String> found = new LinkedHashSet<String>();
+        for (String label : labels) if (text.contains(label)) found.add(label);
+        // Up/Down spelling variants are one firmware label, not two.
+        trace.dslLabels = found.size();
+        trace.scriptValues = scriptValues(html).size();
+        Matcher inputs = Pattern.compile("(?is)<input\\b[^>]*>").matcher(html);
+        while (inputs.find()) {
+            String tag = inputs.group();
+            String type = attrValue(tag, "type");
+            if (type != null && (type.equalsIgnoreCase("hidden")
+                    || type.equalsIgnoreCase("password") || type.equalsIgnoreCase("button")
+                    || type.equalsIgnoreCase("submit") || type.equalsIgnoreCase("checkbox")
+                    || type.equalsIgnoreCase("radio") || type.equalsIgnoreCase("file"))) continue;
+            if (isSecretName(attrValue(tag, "id")) || isSecretName(attrValue(tag, "name")))
+                continue;
+            String value = attrValue(tag, "value");
+            if (value != null && value.trim().length() > 0) trace.inputValues++;
+        }
+        Matcher clients = Pattern.compile("(?im)^\\s*client[- ]?[0-9]+\\s*$")
+                .matcher(visibleText(html));
+        while (clients.find()) trace.clientBlocks++;
+    }
+
+    private static String pageReason(PageTrace trace) {
+        if (trace.dslFields > 0 && trace.devicesParsed > 0)
+            return "DSL fields and devices parsed";
+        if (trace.dslFields > 0)
+            return trace.dslDownPresent ? "DSL fields parsed; no devices on this page"
+                    : "partial DSL identity parsed but downstream rate missing/rejected";
+        if (trace.devicesParsed > 0) return "devices parsed; no DSL fields on this page";
+        if (trace.dslLabels > 0)
+            return "DSL labels present but no usable values extracted (inputValues="
+                    + trace.inputValues + ", scriptValues=" + trace.scriptValues + ")";
+        if (trace.clientBlocks > 0)
+            return "client blocks present but no usable device identity extracted";
+        return "readable page with no known DSL labels or client blocks (menu/shell/fallback page)";
+    }
+
+    private static String discoverySummary(Discovery result, DslSnapshot bestDsl, int deviceCount) {
+        int read = 0, timeouts = 0, http = 0, network = 0, session = 0;
+        int labelPages = 0, maxLabels = 0, maxFields = 0, blocks = 0, safeLinks = 0;
+        int inputValues = 0, scriptValues = 0;
+        for (PageTrace p : result.trace) {
+            if ("read".equals(p.outcome)) read++;
+            if ("timeout".equals(p.outcome)) timeouts++;
+            if (p.httpStatus != 0 && p.httpStatus != 200) http++;
+            if ("no_response".equals(p.outcome) || "reader_error".equals(p.outcome)
+                    || (p.httpStatus == 0 && "unreadable".equals(p.outcome))) network++;
+            if (p.loginDocument || p.sessionError) session++;
+            if (p.dslLabels > 0) labelPages++;
+            maxLabels = Math.max(maxLabels, p.dslLabels);
+            maxFields = Math.max(maxFields, p.dslFields);
+            blocks += p.clientBlocks;
+            safeLinks += p.safeLinks;
+            inputValues += p.inputValues;
+            scriptValues += p.scriptValues;
+        }
+        String base = "attempted=" + result.trace.size() + " read=" + read
+                + " timeouts=" + timeouts + " httpFailures=" + http
+                + " networkFailures=" + network + " sessionFailures=" + session
+                + " dslLabelPages=" + labelPages + " maxDslLabels=" + maxLabels
+                + " maxDslFields=" + maxFields + " clientBlocks=" + blocks
+                + " safeLinksFound=" + safeLinks + " inputValues=" + inputValues
+                + " scriptValues=" + scriptValues + "; ";
+        if (result.sessionDropped) return base + "session dropped, partial data discarded";
+        if (result.cancelled) return base + "cancelled before the queue finished";
+        if (bestDsl != null && bestDsl.downKbps != null && deviceCount > 0)
+            return base + "DSL and devices read";
+        if (bestDsl != null && deviceCount == 0)
+            return base + "DSL read but no usable device list found";
+        if (bestDsl == null && deviceCount > 0)
+            return base + "devices read but no usable DSL fields found";
+        if (result.trace.isEmpty()) return base + "no page was attempted";
+        if (read == 0 && timeouts == result.trace.size())
+            return base + "every attempted page timed out";
+        if (read == 0)
+            return base + "no attempted page returned readable HTML";
+        if (labelPages == 0 && blocks == 0)
+            return base + "readable pages were menu/shell/fallback pages: no DSL labels or "
+                    + "client blocks, so content pages were not reached or not exposed as safe links";
+        if (labelPages > 0 && maxFields == 0)
+            return base + "DSL labels were reached but their values were empty or in a form "
+                    + "the parser did not extract";
+        if (blocks > 0 && deviceCount == 0)
+            return base + "client blocks were reached but no usable device identity was extracted";
+        return base + "pages were read but neither a complete DSL reading nor devices resulted";
+    }
+
+    private static String arabicFailureReason(Discovery result) {
+        String summary = result.summary == null ? "" : result.summary;
+        if (summary.contains("every attempted page timed out"))
+            return "كل الصفحات اللي اتجربت عدّت مهلتها.";
+        if (summary.contains("no attempted page returned readable HTML"))
+            return "ولا صفحة رجعت HTML قابل للقراءة؛ التفاصيل في ملف التشخيص.";
+        if (summary.contains("menu/shell/fallback"))
+            return "الصفحات اللي اتقرأت كانت قوائم أو صفحات بديلة، ومفيهاش تسميات DSL "
+                    + "ولا كتل أجهزة، يعني صفحات المحتوى ما اتوصلتش كروابط آمنة.";
+        if (summary.contains("DSL labels were reached"))
+            return "وصلنا لتسميات DSL لكن قيمها فاضية أو بصيغة لسه مش بتتستخرج.";
+        if (summary.contains("client blocks were reached"))
+            return "وصلنا لكتل أجهزة لكن من غير هوية جهاز قابلة للاستخدام.";
+        return "السبب المحدد لكل صفحة محفوظ في سجل آخر اكتشاف.";
+    }
+
+    private static String tracePageName(String path) {
+        if (path == null || "/".equals(path)) return "/";
+        String name = shortName(path);
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (slash >= 0) name = name.substring(slash + 1);
+        int query = name.indexOf('?');
+        if (query >= 0) name = name.substring(0, query);
+        return name.matches("[A-Za-z0-9_.-]{1,80}") ? name : "[page name omitted]";
+    }
+
+    private static String safeTraceLabel(String label) {
+        if (label == null || label.trim().length() == 0) return "unknown";
+        String clean = label.trim().replaceAll("\\s+", " ");
+        String low = clean.toLowerCase(Locale.ROOT);
+        String[] safe = {"internet", "local network", "dsl", "wlan", "lan", "wan", "dhcp",
+                "status", "client", "clients", "home", "visited page", "router home",
+                "documented fallback", "frame", "form", "script link", "link",
+                "الإنترنت", "الشبكة المحلية", "الخط", "الأجهزة", "الحالة", "الرئيسية"};
+        for (String word : safe) {
+            if (low.equals(word)) return clean;
+        }
+        // Menu labels made only of known navigation words are useful; anything else could be a
+        // device/SSID/account name and is omitted rather than guessed safe.
+        String[] words = low.split("[^a-z0-9]+");
+        boolean allSafe = words.length > 0;
+        for (String word : words) {
+            if (word.length() == 0) continue;
+            boolean ok = false;
+            for (String safeWord : safe) if (word.equals(safeWord)) ok = true;
+            if (!ok) allSafe = false;
+        }
+        return allSafe && clean.length() <= 48 ? clean : "[label omitted]";
     }
 
     private static String friendlyPageName(String path) {
@@ -1346,10 +1752,11 @@ final class RealData {
         return "صفحة حالة الراوتر";
     }
 
-    private static void enqueue(List<String[]> queue, Set<String> queued, String path, int depth,
-                                int score) {
-        if (path != null && queued.add(path))
-            queue.add(new String[]{path, String.valueOf(depth), String.valueOf(score)});
+    private static boolean enqueue(List<QueueEntry> queue, Set<String> queued, String path,
+                                   int depth, int score, String source, String label) {
+        if (path == null || !queued.add(path)) return false;
+        queue.add(new QueueEntry(path, depth, score, source, label));
+        return true;
     }
 
     private static boolean hasSessionError(String body) {
@@ -1357,20 +1764,51 @@ final class RealData {
                 .matcher(body).find();
     }
 
-    private static List<String> linkedStatusPages(String html) {
-        List<String[]> scored = new ArrayList<String[]>();
-        Matcher m = Pattern.compile(
-                "(?is)<a\\b[^>]*href\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))[^>]*>(.*?)</a>")
-                .matcher(html);
+    private static LinkScan linkedStatusPages(String html) {
+        LinkScan scan = new LinkScan();
         Set<String> seen = new LinkedHashSet<String>();
-        while (m.find()) {
-            String href = m.group(1) != null ? m.group(1)
-                    : m.group(2) != null ? m.group(2) : m.group(3);
+        Matcher anchors = Pattern.compile(
+                "(?is)<a\\b([^>]*)>(.*?)</a>").matcher(html);
+        while (anchors.find()) {
+            String attrs = anchors.group(1);
+            String href = attrValue(attrs, "href");
             if (href == null) continue;
-            String label = visibleText(m.group(4)).trim();
-            String safe = safeStatusPath(href.trim().replace("&amp;", "&"), label);
-            if (safe == null || !seen.add(safe)) continue;
-            scored.add(new String[]{safe, String.valueOf(statusScore(safe, label))});
+            scan.candidates++;
+            String label = visibleText(anchors.group(2)).trim();
+            if (label.length() == 0) label = attrValue(attrs, "title");
+            if (label == null || label.length() == 0) label = attrValue(attrs, "aria-label");
+            addLink(scan, seen, href, label == null ? "link" : label, "href");
+        }
+        Matcher frames = Pattern.compile("(?is)<(?:frame|iframe)\\b[^>]*>").matcher(html);
+        while (frames.find()) {
+            String src = attrValue(frames.group(), "src");
+            if (src == null) continue;
+            scan.candidates++;
+            String label = attrValue(frames.group(), "title");
+            if (label == null) label = attrValue(frames.group(), "name");
+            addLink(scan, seen, src, label == null ? "frame" : label, "frame");
+        }
+        Matcher forms = Pattern.compile("(?is)<form\\b[^>]*>").matcher(html);
+        while (forms.find()) {
+            String tag = forms.group();
+            String method = attrValue(tag, "method");
+            if (method != null && !method.equalsIgnoreCase("get")) continue;
+            String action = attrValue(tag, "action");
+            if (action == null) continue;
+            scan.candidates++;
+            addLink(scan, seen, action, "form", "form");
+        }
+        Matcher meta = Pattern.compile("(?is)<meta\\b[^>]*>").matcher(html);
+        while (meta.find()) {
+            String tag = meta.group();
+            String equiv = attrValue(tag, "http-equiv");
+            String content = attrValue(tag, "content");
+            if (equiv == null || !equiv.equalsIgnoreCase("refresh") || content == null) continue;
+            Matcher url = Pattern.compile("(?is)url\\s*=\\s*([^;]+)$").matcher(content.trim());
+            if (!url.find()) continue;
+            scan.candidates++;
+            addLink(scan, seen, url.group(1).trim().replaceAll("^['\"]|['\"]$", ""),
+                    "status", "meta-refresh");
         }
         Matcher js = Pattern.compile(
                 "(?is)['\"]([^'\"]*(?:getpage\\.(?:gch|lua)|[A-Za-z0-9_\\-]+\\.(?:gch|lua))[^'\"]*)['\"]")
@@ -1378,21 +1816,40 @@ final class RealData {
         while (js.find()) {
             String href = js.group(1).trim().replace("&amp;", "&");
             String nameLow = href.toLowerCase(Locale.ROOT);
-            // Script literals get the strictest gate: status/client/dsl page names only.
+            // Script literals get a strict gate: navigation/status page names only. This now
+            // includes the menu names themselves (internet/local/wlan/lan/wan/dhcp), which the
+            // old status/client/dsl-only gate silently dropped before the content page.
             if (!(nameLow.contains("status") || nameLow.contains("client")
-                    || nameLow.contains("dsl"))) continue;
-            String safe = safeStatusPath(href, "");
-            if (safe == null || !seen.add(safe)) continue;
-            scored.add(new String[]{safe, String.valueOf(statusScore(safe, ""))});
-        }
-        Collections.sort(scored, new Comparator<String[]>() {
-            public int compare(String[] a, String[] b) {
-                return Integer.parseInt(b[1]) - Integer.parseInt(a[1]);
+                    || nameLow.contains("dsl") || nameLow.contains("internet")
+                    || nameLow.contains("local") || nameLow.contains("wlan")
+                    || nameLow.contains("lan") || nameLow.contains("wan")
+                    || nameLow.contains("dhcp"))) {
+                scan.candidates++;
+                scan.rejected++;
+                continue;
             }
+            scan.candidates++;
+            addLink(scan, seen, href, "script link", "script");
+        }
+        Collections.sort(scan.links, new Comparator<QueueEntry>() {
+            public int compare(QueueEntry a, QueueEntry b) { return b.score - a.score; }
         });
-        List<String> out = new ArrayList<String>();
-        for (String[] entry : scored) out.add(entry[0]);
-        return out;
+        return scan;
+    }
+
+    private static void addLink(LinkScan scan, Set<String> seen, String href, String label,
+                                String source) {
+        String safe = safeStatusPath(href == null ? null : href.trim().replace("&amp;", "&"),
+                label);
+        if (safe == null) {
+            scan.rejected++;
+            return;
+        }
+        if (!seen.add(safe)) {
+            scan.duplicates++;
+            return;
+        }
+        scan.links.add(new QueueEntry(safe, 0, statusScore(safe, label), source, label));
     }
 
     private static int statusScore(String path, String label) {
@@ -1413,6 +1870,21 @@ final class RealData {
      * read-only status page.
      */
     static String safeStatusPath(String href, String label) {
+        return safePagePath(href, label, false);
+    }
+
+    /**
+     * A page the user actually opened in this signed-in session may have an opaque firmware
+     * name (no status/dsl/client word). Re-reading that exact GET page is still read-only, so
+     * visited pages get this one relaxation; action/config names and every extra query
+     * parameter are still rejected/dropped. Links discovered in page content do not get it.
+     */
+    static String safeVisitedPath(String href) {
+        String safe = safeStatusPath(href, "");
+        return safe != null ? safe : safePagePath(href, "", true);
+    }
+
+    private static String safePagePath(String href, String label, boolean allowOpaqueVisited) {
         if (href == null) return null;
         String value = href.trim();
         String low = value.toLowerCase(Locale.ROOT);
@@ -1425,7 +1897,7 @@ final class RealData {
                 || hay.contains("dsl") || hay.contains("wlan") || hay.contains("client")
                 || hay.contains("status") || hay.contains("_lan") || hay.contains("lan_")
                 || hay.contains("dhcp") || hay.contains("wan");
-        if (!status) return null;
+        if (!status && !allowOpaqueVisited) return null;
         String path = value.split("#", 2)[0];
         String query = "";
         int q = path.indexOf('?');

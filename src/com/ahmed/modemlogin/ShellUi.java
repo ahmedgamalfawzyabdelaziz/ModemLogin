@@ -72,6 +72,12 @@ public final class ShellUi {
         /** Share the redacted snapshot export. */
         default void onExportSnapshots() { }
 
+        /** Share a redacted diagnostics .txt chosen by the user; never uploaded. */
+        default void onExportDiagnostics() { }
+
+        /** Delete the locally saved last-discovery trace (coordinator confirms first). */
+        default void onDeleteDiagnostics() { }
+
         /** Delete all local snapshots (the coordinator confirms first). */
         default void onDeleteSnapshots() { }
 
@@ -108,6 +114,7 @@ public final class ShellUi {
     private LinearLayout staleBanner;
     private FrameLayout overlay;
     private TextView diagNote;
+    private boolean diagnosticsTraceExists;
 
     private RealData.View data;
     private UpdateManager.View updateView;
@@ -250,6 +257,9 @@ public final class ShellUi {
         }
         replacePage(Page.HOME, homePage());
         replacePage(Page.LANDLINE, landlinePage());
+        String note = diagNote == null ? null : String.valueOf(diagNote.getText());
+        replacePage(Page.DIAGNOSTICS, diagnosticsPage());
+        if (note != null && diagNote != null) diagNote.setText(note);
         replacePage(Page.ACCOUNT, accountPage());
         selectPage(currentPage);
     }
@@ -702,6 +712,10 @@ public final class ShellUi {
         return page;
     }
 
+    public void setDiagnosticsTraceExists(boolean exists) {
+        diagnosticsTraceExists = exists;
+    }
+
     private LinearLayout diagnosticsPage() {
         LinearLayout page = pageBody(Page.DIAGNOSTICS,
                 "فحوصات الاتصال — النتائج المعروضة تجريبية حتى يُربط الفحص الحقيقي.");
@@ -716,6 +730,10 @@ public final class ShellUi {
         checks.addView(valueRow("زمن الاستجابة للراوتر (تجريبي)", "8 ms"), matchWrap());
         page.addView(checks, spaced());
 
+        if (data.message != null) page.addView(noteCard(data.message), spaced());
+        if (data.busy) page.addView(busyWave(data.message != null ? data.message
+                : "جارٍ اكتشاف بيانات الراوتر قراءة فقط…"), spaced());
+
         Button run = primaryButton("تشغيل التشخيص");
         run.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -724,6 +742,34 @@ public final class ShellUi {
             }
         });
         page.addView(run, spaced());
+
+        LinearLayout exportCard = card();
+        exportCard.addView(cardTitle("تصدير التشخيص"), matchWrap());
+        exportCard.addView(valueRow("سجل آخر اكتشاف",
+                diagnosticsTraceExists ? "محفوظ محليًا" : "لسه ما اتعملش اكتشاف"), matchWrap());
+        exportCard.addView(note("الملف نصي .txt ومنقّح: إصدار التطبيق وحالة TLS والكاش "
+                + "وكل صفحة جرّبها الاكتشاف وسبب نتيجتها، من غير كلمات مرور أو توكنات "
+                + "أو كوكيز أو MAC كاملة أو IP أجهزة أو أسماء أجهزة أو SSID. "
+                + "مفيش رفع تلقائي؛ انت بتختار تبعته لمين."), matchWrap());
+        page.addView(exportCard, spaced());
+
+        Button export = primaryButton("تصدير التشخيص");
+        export.setContentDescription("تصدير ملف تشخيص نصي منقّح ومشاركته باختيارك");
+        export.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onExportDiagnostics();
+            }
+        });
+        page.addView(export, spaced());
+        Button deleteTrace = ghostButton("حذف سجل آخر اكتشاف");
+        deleteTrace.setEnabled(diagnosticsTraceExists && !data.busy);
+        deleteTrace.setAlpha(diagnosticsTraceExists && !data.busy ? 1f : 0.55f);
+        deleteTrace.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onDeleteDiagnostics();
+            }
+        });
+        page.addView(deleteTrace, spaced());
         diagNote = note("لا يتم تنفيذ أي إصلاح تلقائي من هذه الصفحة.");
         page.addView(diagNote, spaced());
         return page;
@@ -812,6 +858,14 @@ public final class ShellUi {
             }
         });
         page.addView(export, spaced());
+        Button exportDiagnostics = ghostButton("تصدير التشخيص");
+        exportDiagnostics.setContentDescription("تصدير ملف تشخيص نصي منقّح ومشاركته باختيارك");
+        exportDiagnostics.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onExportDiagnostics();
+            }
+        });
+        page.addView(exportDiagnostics, spaced());
         Button delete = ghostButton("حذف كل اللقطات");
         delete.setEnabled(data.snapshotCount > 0 && !data.busy);
         delete.setAlpha(data.snapshotCount > 0 && !data.busy ? 1f : 0.55f);

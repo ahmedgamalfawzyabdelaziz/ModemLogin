@@ -53,10 +53,10 @@ never appear in the log.
 - Phase 2 read-only foundation: quota/DSL/device snapshot models with explicit unknowns, local
   24-month snapshot history with redacted export and delete, quota calculations and exhaustion
   forecast from real snapshots only, and GET-only router discovery through the session the user
-  already signed in to. Discovery only reads an explicit allowlist: the home page, status pages
-  already documented in this codebase, and status-like pages linked by an actual href from that
-  home page. Visited pages are never replayed, because a visited path may be an action;
-  unrecognised fields stay
+  already signed in to. Discovery only reads an explicit allowlist: capped pages the user
+  actually visited (action/config names rejected, query extras dropped), the home page,
+  documented fallbacks, and status-like pages linked by href/frame/GET-form/script literals.
+  Redirects are revalidated, unrecognised fields stay
   unavailable. No WE endpoint is guessed: official quota wiring waits for the user to sign in
   personally and approve inspecting the official portal.
 - The original router page, unchanged in purpose, behind a «صفحة الراوتر» button on Home and
@@ -70,7 +70,7 @@ never appear in the log.
 - A speed test that runs only when tapped, a network check (router, DNS, internet), and a settings
   check that reads the router's own pages and suggests improvements. The settings check never
   changes anything on the router.
-- A redacted, shareable log includes the build line `start version 4.3.7-no-pagepack (42)`, so you can identify the installed build.
+- A redacted, shareable log includes the build line `start version 4.3.8-no-pagepack (43)`, so you can identify the installed build.
 - Modem file responses are captured and saved locally. On Android 10 and later they go to Downloads; on earlier versions they go to the app-specific Downloads folder.
 - In-app update on the Account page: a throttled check on open plus an always-available
   «التحقق من التحديثات» button against the public GitHub Releases of this repository (no token).
@@ -79,6 +79,13 @@ never appear in the log.
   package name and newer versionCode all verify; the system installer then opens on tap.
   That adds `android.permission.REQUEST_INSTALL_PACKAGES`; Android still asks the user to
   allow unknown-sources installs for this app before the first update install.
+- Diagnostics export on the Diagnostics and Account pages: a user-triggered redacted `.txt`
+  (build/Android/device, TLS/cache/performance state, and the last discovery trace with every
+  attempted page basename, HTTP/content-type category, timing, label/value/client counts, and
+  rejection reason). Only the last trace is kept locally (capped, replaceable, deletable); no
+  passwords, tokens, cookies, full MACs, device IPs, IPv6 addresses, device names, SSIDs,
+  PPPoE usernames, line numbers, query strings, or signed URLs are included, and nothing is
+  uploaded automatically.
 - Permissions: `INTERNET` and `REQUEST_INSTALL_PACKAGES`. No storage permission, location, or accounts.
 
 ## How it fits together
@@ -93,7 +100,8 @@ DiskCache               static files on disk, served without touching the router
 PagePack                the 40 static files inside the APK
 CredentialStore         user name and password, AES/GCM under an Android Keystore key
 SettingsAudit           reads the router's status pages, suggests, never writes
-RealData                read-only snapshots, conservative parsers, GET-only discovery
+RealData                read-only snapshots, conservative parsers, GET-only discovery + trace
+DiagnosticsExport       redacted diagnostics .txt and capped last-discovery trace store
 UpdaterCore             GitHub Releases parsing, allowlisted https download/resume, SHA-256
 UpdateManager           update state machine, archive verification, installer handoff
 AppLog                  redacted log, shareable from the menu
@@ -242,6 +250,7 @@ no cookie values.
 | 4.1 | Captures modem file responses and saves them instead of letting the WebView drop them. |
 | 4.2 | Phase 1 foundation: five-page Arabic RTL shell with labelled mock data (light/dark, teal/navy), original router page behind a button; loopback proxy now requires a per-process session secret, autofill/click limited to the confirmed login form, session cookies never cached, connection pool keyed by TLS identity; frozen build (never generates a signing key, no-pagepack labelled) with CI workflow and a portable test runner. New signing key: installing 4.2 over 4.1 requires uninstalling first, which clears the saved login. |
 | 4.2.1 | Narrow experience fixes before first install: router-page failure now reopens on a clear retry card instead of a blank WebView; leaving/re-entering during load or login resumes without reloading or consuming an auto-login attempt; the demo state switcher is hidden in normal use (mock label and designed states remain); diagnostics before the router page was opened once explains that clearly in Arabic. |
+| 4.3.8 | Diagnostics export (.txt, redacted, user-shared only) from Diagnostics/Account, capped local last-discovery trace with per-page outcome/reason counts, specific discovery failure messages, frame/meta/GET-form/script menu-link following, opaque visited-page re-reads, redirect revalidation, and discovery-local cookie rotation without overwriting the live session. |
 | 4.3.7 | DSL/client discovery reads firmware input-value and script-filled (Transfer_meaning) cells, never accepts a known label as a value, drops pre-fix shifted snapshots, follows onclick status menus to depth three with DSL/client priority, a 15 s per-page deadline, progress text and cancel; wavy progress has no track line under the wave. |
 | 4.3.6 | Read-only discovery follows safe Internet/Local Network status links to depth two and parses the firmware DSL Link Information Up/Down pairs and WLAN/LAN Client-N blocks (IPv6 presence only, MAC masked in display/export); wavy teal progress for update download percent and indeterminate checks/discovery/router loading, respecting reduced motion. |
 | 4.3.5 | In-app update button on the Account page with percent/speed download, cancel/resume, and SHA-256 + pinned-certificate + package + versionCode verification before the system installer opens on tap. |

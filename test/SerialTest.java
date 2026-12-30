@@ -27,6 +27,10 @@ public class SerialTest {
         check("no warm-up: nothing opened before the first request", warm[0] == 0,
                 "handshakes=" + warm[0]);
 
+        // Warm the JIT/TLS path first: comparing a cold sequential batch with a warm parallel
+        // batch makes serial work look parallel on a fast loopback mock.
+        for (int i = 0; i < 3; i++) p.readPage("/index.html?w=" + i);
+
         // three different pages, so the in-memory cache cannot answer any of them
         String[] paths = { "/index.html?s=1", "/index.html?s=2", "/index.html?s=3" };
         long t0 = System.currentTimeMillis();
@@ -35,7 +39,7 @@ public class SerialTest {
         long tSeq = System.currentTimeMillis() - t0;
         int[] afterSeq = p.perfCounters();
         check("three pages read one after another", ok == paths.length, "ok=" + ok + " in " + tSeq + " ms");
-        check("one handshake per page, no reuse", afterSeq[0] == paths.length,
+        check("one handshake per page, no reuse", afterSeq[0] == paths.length * 2,
                 "handshakes=" + afterSeq[0]);
 
         // the same three, asked for at the same moment: serial means they queue, not overlap

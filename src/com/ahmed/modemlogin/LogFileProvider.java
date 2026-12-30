@@ -3,6 +3,8 @@ package com.ahmed.modemlogin;
 import android.content.ContentProvider;
 import android.content.ContentValues;
 import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.provider.OpenableColumns;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 
@@ -33,8 +35,17 @@ public class LogFileProvider extends ContentProvider {
                 || !name.endsWith(".txt")) {
             throw new FileNotFoundException("not a log file");
         }
+        if (!"r".equals(mode)) throw new FileNotFoundException("read only");
         File dir = new File(getContext().getCacheDir(), DIR);
         File f = new File(dir, name);
+        try {
+            String dirPath = dir.getCanonicalPath();
+            String filePath = f.getCanonicalPath();
+            if (!filePath.startsWith(dirPath + File.separator))
+                throw new FileNotFoundException("not a log file");
+        } catch (java.io.IOException e) {
+            throw new FileNotFoundException("not a log file");
+        }
         return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
@@ -43,7 +54,16 @@ public class LogFileProvider extends ContentProvider {
 
     @Override
     public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs,
-            String sortOrder) { return null; }
+            String sortOrder) {
+        String name = uri.getLastPathSegment();
+        if (name == null || name.indexOf('/') >= 0 || name.indexOf("..") >= 0
+                || !name.endsWith(".txt")) return null;
+        File f = new File(new File(getContext().getCacheDir(), DIR), name);
+        MatrixCursor cursor = new MatrixCursor(
+                new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});
+        cursor.addRow(new Object[]{name, f.isFile() ? f.length() : 0L});
+        return cursor;
+    }
 
     @Override
     public Uri insert(Uri uri, ContentValues values) { return null; }

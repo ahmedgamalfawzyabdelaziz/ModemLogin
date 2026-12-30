@@ -135,6 +135,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private long lastRouterCloseAt;
     // Process-wide: recreation must not create a second store/discovery racing the first.
     private static RealData.SnapshotStore snapshots;
+    private static DiagnosticsExport.TraceStore diagnosticsTrace;
+    private static boolean diagnosticsExportBusy;
     private static boolean discoveryBusy;
     private static int discoveryGeneration;
     private static int deleteGeneration;
@@ -168,6 +170,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         prefs = new Prefs(this);
         policy = new LoginPolicy(prefs.postRefusals());
         store = new CredentialStore(this);
+        if (diagnosticsTrace == null)
+            diagnosticsTrace = new DiagnosticsExport.TraceStore(
+                    new File(getFilesDir(), "last-discovery.txt"));
         if (snapshots == null) {
             snapshots = new RealData.SnapshotStore(new File(getFilesDir(), "snapshots.tsv"));
             snapshots.load(System.currentTimeMillis());
@@ -404,6 +409,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             public void onDiagnostics() { showDiagnostics(); }
             public void onDiscoverRouter() { discoverRouterData(); }
             public void onExportSnapshots() { exportSnapshots(); }
+            public void onExportDiagnostics() { exportDiagnostics(); }
+            public void onDeleteDiagnostics() { confirmDeleteDiagnostics(); }
             public void onDeleteSnapshots() { confirmDeleteSnapshots(); }
             public void onUpdatePrimary() { updatePrimary(); }
             public void onUpdateSecondary() {
@@ -414,6 +421,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                     discoverRouterData();
             }
         }, snapshots.view(discoveryMessage, discoveryBusy));
+        shell.setDiagnosticsTraceExists(diagnosticsTrace != null && diagnosticsTrace.exists());
         shell.setMockAutoResolve(false); // real states only; no fake refresh resolution
         shell.setStateBarVisible(false); // demo state switcher must not trap the user
         shellRoot = shell.root();
@@ -1490,11 +1498,11 @@ private void confirmClearCache() {
         try {
             java.io.File dir = new java.io.File(getCacheDir(), LogFileProvider.DIR);
             dir.mkdirs();
-            java.io.File[] stale = dir.listFiles();
-            if (stale != null) for (java.io.File f : stale) f.delete();
+            clearOldSharedFiles(dir);
+            long nowMs = System.currentTimeMillis();
             String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
-                    .format(new java.util.Date());
-            String name = "modem-log-" + stamp + ".txt";
+                    .format(new java.util.Date(nowMs));
+            String name = "modem-log-" + stamp + "-" + (nowMs % 100000) + ".txt";
             byte[] data = AppLog.fullText().getBytes("UTF-8");
             java.io.File out = new java.io.File(dir, name);
             java.io.FileOutputStream fo = new java.io.FileOutputStream(out);
@@ -1504,6 +1512,7 @@ private void confirmClearCache() {
             i.setType("text/plain");
             i.putExtra(Intent.EXTRA_STREAM, u);
             i.putExtra(Intent.EXTRA_SUBJECT, name);
+            i.setClipData(ClipData.newUri(getContentResolver(), name, u));
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             AppLog.i("log", "share: " + data.length + " bytes as " + name);
             startActivity(Intent.createChooser(i, getString(R.string.share_log)));
@@ -1559,6 +1568,7 @@ private void confirmClearCache() {
                             i.setType("text/plain");
                             i.putExtra(Intent.EXTRA_STREAM, u);
                             i.putExtra(Intent.EXTRA_SUBJECT, name);
+                            i.setClipData(ClipData.newUri(getContentResolver(), name, u));
                             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                             startActivity(Intent.createChooser(i, getString(R.string.share_page_files)));
                         } catch (Throwable t) {
@@ -1571,11 +1581,12 @@ private void confirmClearCache() {
         }).start();
     }
 
-    /** A shared log left over from an earlier run is dead weight in the cache. */
+    /**
+     * Only day-old shared files are dead weight. Deleting every share file on recreation could
+     * pull a .txt from under a share target that has not read it yet.
+     */
     private void clearSharedLogs() {
-        java.io.File dir = new java.io.File(getCacheDir(), LogFileProvider.DIR);
-        java.io.File[] stale = dir.listFiles();
-        if (stale != null) for (java.io.File f : stale) f.delete();
+        clearOldSharedFiles(new java.io.File(getCacheDir(), LogFileProvider.DIR));
     }
 
     private void clearLog() {
@@ -2227,8 +2238,15 @@ private void confirmClearCache() {
     // ------------------------------------------------------------------ phase 2 real data
 
     private void refreshShellData() {
+        if (shell != null) shell.setDiagnosticsTraceExists(
+                diagnosticsTrace != null && diagnosticsTrace.exists());
         if (shell != null && snapshots != null)
             shell.updateData(snapshots.view(discoveryMessage, discoveryBusy));
+    }
+
+    private void saveDiscoveryTrace(RealData.Discovery result) {
+        if (diagnosticsTrace != null && result != null)
+            diagnosticsTrace.save(result.traceText());
     }
 
     /**
@@ -2246,7 +2264,10 @@ private void confirmClearCache() {
             return;
         }
         if (auditBusy || diagBusy) {
-            discoveryMessage = "في فحص شغال دلوقتي؛ استنى لما يخلص وبعدين شغّل الاكتشاف.";
+            discoveryMessage = "في فحص شغال دلوقتي؛ استنى لما يخلص وبعدين شغّل الاكتشاف. "
+                    + "تقدر تصدّر التشخيص من صفحة التشخيص.";
+            saveDiscoveryTrace(RealData.notStartedDiscovery("another_check_busy",
+                    discoveryMessage, System.currentTimeMillis()));
             refreshShellData();
             refreshRouterBar();
             return;
@@ -2255,14 +2276,18 @@ private void confirmClearCache() {
         if (p == null || !p.loggedIn() || routerState.isStarting() || routerState.isLoading()
                 || routerState.isFailed()) {
             discoveryMessage = p == null || !p.loggedIn()
-                    ? "لسه ما اتصلتش بالراوتر أو ما سجّلتش الدخول. افتح صفحة الراوتر وسجّل الدخول الأول، وبعدين ارجع وشغّل الاكتشاف."
-                    : "صفحة الراوتر لسه بتحمّل أو بتسجّل الدخول. استنى لما تفتح، وبعدين شغّل الاكتشاف.";
+                    ? "لسه ما اتصلتش بالراوتر أو ما سجّلتش الدخول. افتح صفحة الراوتر وسجّل الدخول الأول، وبعدين ارجع وشغّل الاكتشاف. تقدر تصدّر التشخيص من صفحة التشخيص."
+                    : "صفحة الراوتر لسه بتحمّل أو بتسجّل الدخول. استنى لما تفتح، وبعدين شغّل الاكتشاف. تقدر تصدّر التشخيص من صفحة التشخيص.";
+            saveDiscoveryTrace(RealData.notStartedDiscovery(
+                    p == null || !p.loggedIn() ? "not_signed_in" : "router_page_loading",
+                    discoveryMessage, System.currentTimeMillis()));
             refreshShellData();
             refreshRouterBar();
             return;
         }
         discoveryBusy = true;
         discoveryCancel.set(false);
+        p.beginDiscovery();
         final int generation = ++discoveryGeneration;
         final int deletesAtStart = deleteGeneration;
         discoveryMessage = "جارٍ قراءة صفحات الراوتر قراءة فقط…";
@@ -2304,13 +2329,19 @@ private void confirmClearCache() {
                     if (result.devices != null)
                         saved = snapshots.addDevices(result.devices, now) && saved;
                 }
-                final String message = saved ? result.message
+                boolean traceSaved = diagnosticsTrace == null
+                        || diagnosticsTrace.save(result.traceText());
+                String finalMessage = saved ? result.message
                         : result.message + " لكن حفظ اللقطة محليًا فشل.";
-                AppLog.i("discovery", "read=" + result.readPages.size()
+                if (!traceSaved) finalMessage += " وحفظ سجل التشخيص محليًا فشل.";
+                final String message = finalMessage;
+                AppLog.i("discovery", "attempted=" + result.trace.size()
+                        + " read=" + result.readPages.size()
                         + " unread=" + result.unreadPages.size()
                         + " dsl=" + (result.dsl != null)
                         + " devices=" + (result.devices == null ? 0 : result.devices.devices.size())
-                        + " sessionDropped=" + result.sessionDropped);
+                        + " sessionDropped=" + result.sessionDropped
+                        + " stop=" + result.stopReason);
                 final MainActivity target = current != null ? current : MainActivity.this;
                 target.runOnUiThread(new Runnable() {
                     public void run() {
@@ -2339,6 +2370,97 @@ private void confirmClearCache() {
         } catch (Exception e) {
             Toast.makeText(this, R.string.share_failed, Toast.LENGTH_SHORT).show();
         }
+    }
+
+    /**
+     * User-triggered diagnostics export: a redacted .txt in private cache handed to Android's
+     * share sheet. Nothing is uploaded, and the file is never deleted from under a share target
+     * that may read it late; only day-old share files are cleaned up.
+     */
+    private void exportDiagnostics() {
+        if (diagnosticsExportBusy) return;
+        diagnosticsExportBusy = true;
+        try {
+            DiagnosticsExport.Info info = new DiagnosticsExport.Info();
+            info.exportedAtMs = System.currentTimeMillis();
+            info.appVersion = versionName();
+            info.appCode = versionCode();
+            info.androidRelease = Build.VERSION.RELEASE;
+            info.androidApi = Build.VERSION.SDK_INT;
+            info.deviceMaker = Build.MANUFACTURER;
+            info.deviceModel = Build.MODEL;
+            info.bcState = bcError != null ? "not loaded"
+                    : bcVersion != null ? "loaded, " + bcVersion : "not started yet";
+            info.routerTarget = HOST;
+            LegacyTlsProxy p = proxy;
+            info.proxyStarted = p != null;
+            info.routerLoggedIn = p != null && p.loggedIn();
+            TlsProbe.Selection selection = p == null ? null : p.getSelection();
+            info.tlsSelection = selection == null ? "not selected yet" : selection.describe();
+            info.performance = p == null ? null : p.perfReport();
+            info.snapshotCount = snapshots == null ? 0 : snapshots.count();
+            info.latestDslAt = snapshots == null || snapshots.latestDsl() == null ? null
+                    : String.valueOf(snapshots.latestDsl().atMs);
+            info.latestDevicesAt = snapshots == null || snapshots.latestDevices() == null ? null
+                    : String.valueOf(snapshots.latestDevices().atMs);
+            info.lastDiscoveryTrace = diagnosticsTrace == null ? null : diagnosticsTrace.load();
+
+            String text = DiagnosticsExport.build(info);
+            java.io.File dir = new java.io.File(getCacheDir(), LogFileProvider.DIR);
+            dir.mkdirs();
+            clearOldSharedFiles(dir);
+            String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                    .format(new java.util.Date(info.exportedAtMs));
+            String name = "modemlogin-diagnostics-" + stamp + "-"
+                    + (info.exportedAtMs % 100000) + ".txt";
+            java.io.File out = new java.io.File(dir, name);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(out);
+            try { fo.write(text.getBytes("UTF-8")); } finally { fo.close(); }
+            Uri uri = LogFileProvider.uriFor(name);
+            Intent intent = new Intent(Intent.ACTION_SEND);
+            intent.setType("text/plain");
+            intent.putExtra(Intent.EXTRA_STREAM, uri);
+            intent.putExtra(Intent.EXTRA_SUBJECT, name);
+            intent.setClipData(ClipData.newUri(getContentResolver(), name, uri));
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            AppLog.i("diagnostics", "export: " + text.length() + " chars as " + name);
+            startActivity(Intent.createChooser(intent, "تصدير التشخيص"));
+        } catch (Throwable t) {
+            AppLog.e("diagnostics", "export failed", t);
+            Toast.makeText(this, R.string.share_failed, Toast.LENGTH_SHORT).show();
+        } finally {
+            diagnosticsExportBusy = false;
+        }
+    }
+
+    private void confirmDeleteDiagnostics() {
+        if (diagnosticsTrace == null || !diagnosticsTrace.exists()) {
+            Toast.makeText(this, "مفيش سجل اكتشاف محفوظ.", Toast.LENGTH_SHORT).show();
+            refreshShellData();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("حذف سجل آخر اكتشاف؟")
+                .setMessage("هيتمسح سجل آخر اكتشاف المحفوظ محليًا بس. "
+                        + "اللقطات وإعدادات الراوتر وبيانات الدخول مش هتتأثر.")
+                .setPositiveButton("حذف", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        boolean deleted = diagnosticsTrace.delete();
+                        discoveryMessage = deleted ? "اتمسح سجل آخر اكتشاف."
+                                : "حذف سجل آخر اكتشاف فشل؛ السجل لسه محفوظ.";
+                        refreshShellData();
+                    }
+                })
+                .setNegativeButton("إلغاء", null)
+                .show();
+    }
+
+    private static void clearOldSharedFiles(java.io.File dir) {
+        java.io.File[] stale = dir.listFiles();
+        if (stale == null) return;
+        long cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L;
+        for (java.io.File f : stale)
+            if (f.isFile() && f.lastModified() < cutoff) f.delete();
     }
 
     private void confirmDeleteSnapshots() {

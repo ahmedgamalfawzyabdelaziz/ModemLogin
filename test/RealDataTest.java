@@ -505,6 +505,75 @@ public class RealDataTest {
                         && "Up".equals(RealData.parseDslHtml(secretPage, now,
                                 RealData.Source.ROUTER_PAGE).linkStatus), "excluded");
 
+
+        // Diagnostics-era discovery: frame/meta/form/script menu links reach content pages;
+        // action links stay rejected and opaque visited pages are re-read GET-only.
+        final List<String> requested5 = new ArrayList<String>();
+        RealData.Discovery linked = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                requested5.add(path);
+                if ("/".equals(path)) return page(
+                        "<iframe src='/getpage.gch?pid=2001&nextpage=menu_internet_t.gch'></iframe>"
+                        + "<meta http-equiv='refresh' content='0; url=/getpage.gch?pid=2002&nextpage=menu_local_t.gch'>"
+                        + "<form method='get' action='/getpage.gch?pid=9&nextpage=status_reboot_t.gch'></form>"
+                        + "<script>go('/getpage.gch?pid=2003&nextpage=menu_wlan_t.gch')</script>");
+                if (path.contains("menu_internet")) return page(
+                        "<a href='/getpage.gch?pid=3001&nextpage=status_dsl_link_t.gch'>DSL</a>");
+                if (path.contains("menu_local") || path.contains("menu_wlan")) return page(
+                        "<a href='/getpage.gch?pid=3002&nextpage=status_wlan_client_t.gch'>WLAN Client Status</a>");
+                if (path.contains("status_dsl_link")) return page(firmwareDsl);
+                if (path.contains("status_wlan_client")) return page(clientBlocks);
+                return new LegacyTlsProxy.Page(404, "missing", "HTTP 404", false);
+            }
+        }, Arrays.asList("/getpage.gch?pid=777&nextpage=opaque_visited_t.gch&token=secret"), now);
+        check("frame/meta/script menu links discovered", linked.dsl != null
+                && linked.dsl.downKbps == 24000.0 && linked.devices != null
+                && !requested5.toString().contains("reboot"), requested5.toString());
+        check("opaque visited page re-read without query extras",
+                requested5.toString().contains("pid=777")
+                && !requested5.toString().contains("token=secret"), requested5.toString());
+        check("trace records link scan counts", linked.trace.get(1).linkCandidates >= 4
+                && linked.trace.get(1).safeLinks >= 3
+                && linked.trace.get(1).rejectedLinks >= 1, linked.traceText());
+
+        // Labels reached but values empty: summary must say that, not generic no-reading.
+        String labelsNoValues = "<table><tr><td>Link Status</td><td></td></tr>"
+                + "<tr><td>Modulation Type</td><td></td></tr>"
+                + "<tr><td>Actual Rate(Up/Down)</td><td></td></tr></table>";
+        RealData.Discovery noValues = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                if ("/".equals(path)) return page(
+                        "<a href='/getpage.gch?pid=3001&nextpage=status_dsl_link_t.gch'>DSL</a>");
+                if (path.contains("status_dsl_link")) return page(labelsNoValues);
+                return new LegacyTlsProxy.Page(404, "missing", "HTTP 404", false);
+            }
+        }, null, now);
+        check("labels without values diagnosed specifically",
+                noValues.summary.contains("DSL labels were reached")
+                && noValues.message.contains("تسميات DSL"), noValues.summary);
+
+        // Repeated label: an empty first occurrence must not hide the real second value.
+        RealData.DslSnapshot repeated = RealData.parseDslHtml(
+                "<table><tr><td>Link Status</td><td></td></tr>"
+                + "<tr><td>Modulation Type</td><td></td></tr>"
+                + "<tr><td>Link Status</td><td>Up</td></tr>"
+                + "<tr><td>Actual Rate(Up/Down)</td><td>3000/24000 kbps</td></tr></table>",
+                now, RealData.Source.ROUTER_PAGE);
+        check("repeated DSL label finds later value", "Up".equals(repeated.linkStatus)
+                && repeated.downKbps == 24000.0, repeated.linkStatus + "/" + repeated.downKbps);
+
+        // Many visited pages cannot starve home/fallbacks beyond the 12-page cap.
+        List<String> manyVisited = new ArrayList<String>();
+        for (int i = 0; i < 20; i++)
+            manyVisited.add("/getpage.gch?pid=" + (4000 + i)
+                    + "&nextpage=status_page_" + i + "_t.gch");
+        RealData.Discovery capped = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) { return page("<html>menu</html>"); }
+        }, manyVisited, now);
+        check("visited pages capped and home attempted", capped.visitedQueued == 8
+                && capped.trace.size() == 12
+                && capped.traceText().contains("name=/"), capped.summary);
+
         // Wavy progress geometry: 0/50/100, indeterminate sentinel, wave bounds.
         check("wavy 0/50/100 clamp", WavyProgressMath.clampFraction(0f) == 0f
                 && WavyProgressMath.clampFraction(0.5f) == 0.5f

@@ -270,6 +270,9 @@ public class LegacyTlsProxy {
 
     // ---- the modem paths this session actually opened, for the read-only audit
     private final LinkedHashSet<String> visitedPages = new LinkedHashSet<String>();
+    /** Discovery-local cookie jar: follows SID rotation without overwriting the live session. */
+    private final java.util.Map<String, String> discoveryCookies =
+            new LinkedHashMap<String, String>();
 
     public LegacyTlsProxy(String host, int tlsPort, int plainPort, List<TlsConnector> connectors, Listener listener) {
         this.host = host;
@@ -373,14 +376,21 @@ public class LegacyTlsProxy {
         final String body;
         final String why;
         final boolean ok;
+        /** Redacted content-type category only (html/text/other/unknown), never raw parameters. */
+        final String contentType;
         /** The cookies this response set, name to value. The login page is what hands the session out. */
         final Map<String, String> cookies;
         Page(int status, String body, String why, boolean ok) {
-            this(status, body, why, ok, null);
+            this(status, body, why, ok, null, "unknown");
         }
         Page(int status, String body, String why, boolean ok, Map<String, String> cookies) {
+            this(status, body, why, ok, cookies, "unknown");
+        }
+        Page(int status, String body, String why, boolean ok, Map<String, String> cookies,
+             String contentType) {
             this.status = status; this.body = body; this.why = why; this.ok = ok;
             this.cookies = cookies;
+            this.contentType = contentType == null ? "unknown" : contentType;
         }
         boolean ok() { return ok; }
     }
@@ -404,6 +414,14 @@ public class LegacyTlsProxy {
      */
     public Page readPageDiscovery(String path) {
         return readPage(path, true, true);
+    }
+
+    /** Starts a discovery run from the live session cookies, then tracks rotation locally. */
+    public void beginDiscovery() {
+        synchronized (discoveryCookies) {
+            discoveryCookies.clear();
+            synchronized (sessionCookies) { discoveryCookies.putAll(sessionCookies); }
+        }
     }
 
     /**
@@ -434,16 +452,29 @@ public class LegacyTlsProxy {
                 int eq = nv.indexOf('=');
                 if (eq > 0) set.put(nv.substring(0, eq).trim(), nv.substring(eq + 1).trim());
             }
-            if (r.status != 200) return new Page(r.status, body, "HTTP " + r.status, false, set);
-            if (body == null) return new Page(r.status, null, "empty body", false, set);
             String ct = r.header("Content-Type");
+            String category = contentTypeCategory(ct);
+            if (r.status != 200)
+                return new Page(r.status, body, "HTTP " + r.status, false, set, category);
+            if (body == null)
+                return new Page(r.status, null, "empty body", false, set, category);
             if (ct != null && ct.toLowerCase(Locale.ROOT).indexOf("html") < 0)
-                return new Page(r.status, body, "not html (" + ct + ")", false, set);
-            return new Page(r.status, body, null, true, set);
+                return new Page(r.status, body, "not html", false, set, category);
+            return new Page(r.status, body, null, true, set, category);
         } catch (Exception e) {
             String m = e.getMessage();
             return new Page(0, null, e.getClass().getSimpleName() + (m == null ? "" : ": " + m), false);
         }
+    }
+
+    private static String contentTypeCategory(String ct) {
+        if (ct == null || ct.trim().length() == 0) return "unknown";
+        String low = ct.toLowerCase(Locale.ROOT);
+        if (low.contains("html")) return "html";
+        if (low.startsWith("text/")) return "text";
+        if (low.contains("json")) return "json";
+        if (low.contains("xml")) return "xml";
+        return "other";
     }
 
     public int start() throws IOException {
@@ -831,7 +862,14 @@ public class LegacyTlsProxy {
         Set<String> seen = new HashSet<String>();
         List<String> cookiesOut = new ArrayList<String>();
         Map<String, String> jar;
-        if (withSession) {
+        if (withSession && preserveSession) {
+            synchronized (discoveryCookies) {
+                if (discoveryCookies.isEmpty()) {
+                    synchronized (sessionCookies) { discoveryCookies.putAll(sessionCookies); }
+                }
+                jar = new LinkedHashMap<String, String>(discoveryCookies);
+            }
+        } else if (withSession) {
             synchronized (sessionCookies) {
                 jar = new LinkedHashMap<String, String>(sessionCookies);
             }
@@ -841,7 +879,7 @@ public class LegacyTlsProxy {
         for (int hop = 0; ; hop++) {
             String key = (tls ? "https" : "http") + "://" + host + ":" + port + " " + method + " " + path;
             if (!seen.add(key) || hop > MAX_HOPS) throw new ProxyException(ERR_LOOP, null);
-            Resp r = once(tls, port, method, path, headers, body, jar, pooled);
+            Resp r = once(tls, port, method, path, headers, body, jar, pooled, preserveSession);
             boolean redirect = r.status >= 300 && r.status < 400 && r.status != 304 && r.header("Location") != null;
             StringBuilder setNames = new StringBuilder();
             for (String[] h : r.headers) {
@@ -861,6 +899,12 @@ public class LegacyTlsProxy {
             // start hands the modem's session out, which is the question the 3.7 log could not answer.
             if (setNames.length() > 0)
                 AppLog.i("jar", "modem set " + setNames + " on " + method + " " + path);
+            if (withSession && preserveSession) {
+                synchronized (discoveryCookies) {
+                    discoveryCookies.clear();
+                    discoveryCookies.putAll(jar);
+                }
+            }
             if (!redirect) {
                 // A sessionless read learns nothing: its cookies are not the session's.
                 if (withSession && !preserveSession) sessionCookies.putAll(jar);
@@ -888,12 +932,19 @@ public class LegacyTlsProxy {
                 String base = path.split("[?#]", 2)[0];
                 path = base.substring(0, base.lastIndexOf('/') + 1) + loc;
             }
+            if (preserveSession && !"/".equals(path)
+                    && RealData.safeVisitedPath(path) == null) {
+                // Discovery is read-only end to end: a safe first page may not redirect the
+                // signed-in session into an action/config page.
+                throw new ProxyException(ERR_OTHER, null);
+            }
             if (r.status != 307 && r.status != 308) { method = "GET"; body = new byte[0]; }
         }
     }
 
     private Resp once(boolean tls, int port, String method, String path, List<String[]> headers, byte[] body,
-                      Map<String, String> jar, boolean pooled) throws ProxyException {
+                      Map<String, String> jar, boolean pooled, boolean keepCookies)
+            throws ProxyException {
         boolean idempotent = method.equals("GET") || method.equals("HEAD");
         ProxyException first = null;
         Map<String, String> tryJar = jar;
@@ -905,7 +956,8 @@ public class LegacyTlsProxy {
                 return ok;
             } catch (ProxyException e) {
                 if (attempt == 0 && idempotent) {
-                    if ((tryJar != null && !tryJar.isEmpty()) || hasCookieHeader(tryHeaders)) {
+                    if (!keepCookies
+                            && ((tryJar != null && !tryJar.isEmpty()) || hasCookieHeader(tryHeaders))) {
                         // A stale cookie is the one thing the app can change without touching the
                         // modem: the same request without cookies is the next thing worth trying.
                         AppLog.w("pool", "request failed with cookies, one retry without them: " + reasonOf(e));
