@@ -2018,9 +2018,11 @@ final class RealData {
         for (Map<String, String> client : indexedClients.values()) {
             String mac = client.get("mac"), ip = client.get("ip");
             String name = client.get("name"), ssid = client.get("ssid");
-            if (!((mac != null && MAC.matcher(mac).find())
-                    || (ip != null && IPV4.matcher(ip).find()
-                            && (name != null || ssid != null)))) continue;
+            boolean hasMac = mac != null && MAC.matcher(mac).find();
+            boolean hasIp = ip != null && IPV4.matcher(ip).find()
+                    && !"192.168.1.1".equals(ip);
+            if (!((hasMac && (hasIp || name != null))
+                    || (hasIp && (name != null || ssid != null)))) continue;
             clientNo++;
             StringBuilder block = new StringBuilder();
             block.append("WLAN Client Status\nClient-").append(clientNo).append('\n');

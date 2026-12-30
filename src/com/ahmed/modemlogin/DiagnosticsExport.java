@@ -171,7 +171,8 @@ final class DiagnosticsExport {
                 else if (Character.isLetter(c)) alpha = true;
             }
             boolean knownSuite = v.startsWith("TLS_") || v.startsWith("SSL_")
-                    || v.matches("(?i)(http[0-9]+|session|discovery|dsl|we|router)[a-z0-9_]*");
+                    || v.matches("(?i)http[0-9]+_[a-z0-9_]*")
+                    || v.matches("(?i)(session_error|discovery)_[a-z0-9_]*");
             token.appendReplacement(cleaned, java.util.regex.Matcher.quoteReplacement(
                     digit && alpha && !knownSuite ? "[token omitted]" : v));
         }

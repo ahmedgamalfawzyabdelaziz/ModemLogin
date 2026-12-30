@@ -2353,6 +2353,11 @@ private void confirmClearCache() {
                 + "var x=c.querySelectorAll('script,iframe,object,embed,link');"
                 + "for(var k=0;k<x.length;k++)x[k].remove();"
                 + "return c.outerHTML.slice(0,400000);}catch(e){return '';}})()";
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            public void run() {
+                if (!done[0]) { done[0] = true; startDiscovery(p, null); }
+            }
+        }, 3000);
         try {
             web.evaluateJavascript(script, new ValueCallback<String>() {
                 public void onReceiveValue(String value) {

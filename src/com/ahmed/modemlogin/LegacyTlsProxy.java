@@ -536,15 +536,18 @@ public class LegacyTlsProxy {
 
     private String withSessionToken(String path) {
         String name = sessionTokenName, value = sessionTokenValue;
-        if (path == null || "/".equals(path) || name == null || value == null
-                || path.toLowerCase(Locale.ROOT).contains(name.toLowerCase(Locale.ROOT) + "="))
-            return path;
+        if (path == null || "/".equals(path) || name == null || value == null) return path;
+        // Replace a stale token parameter with the fresh captured one; appending a
+        // second copy would replay the old value the router already rejected.
+        java.util.regex.Matcher m = Pattern.compile("(?i)([?&])"
+                + Pattern.quote(name) + "=[^&]*").matcher(path);
+        if (m.find()) return m.replaceFirst("$1" + name + "=" + urlEncode(value));
         return path + (path.indexOf('?') >= 0 ? "&" : "?") + name + "=" + urlEncode(value);
     }
 
     private void captureSessionToken(String text) {
         if (text == null) return;
-        Matcher m = Pattern.compile("(?i)([A-Za-z0-9_]*session_?token|_token|csrf_?token)"
+        Matcher m = Pattern.compile("(?i)([A-Za-z0-9_]*session_?token)"
                 + "(?:\\s*=\\s*[\"']?|\\s+value\\s*=\\s*[\"']|\"\\s*:\\s*\")"
                 + "([A-Za-z0-9._~%+\\-/=]{4,512})").matcher(text);
         if (m.find()) {
@@ -553,7 +556,7 @@ public class LegacyTlsProxy {
             return;
         }
         Matcher input = Pattern.compile("(?is)<input\\b[^>]*(?:name|id)\\s*=\\s*"
-                + "[\"']([A-Za-z0-9_]*session_?token|_token|csrf_?token)[\"'][^>]*>").matcher(text);
+                + "[\"']([A-Za-z0-9_]*session_?token)[\"'][^>]*>").matcher(text);
         if (input.find()) {
             Matcher value = Pattern.compile("(?is)\\bvalue\\s*=\\s*[\"']([^\"']{4,512})[\"']")
                     .matcher(input.group());
