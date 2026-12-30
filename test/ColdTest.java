@@ -12,10 +12,12 @@ import java.util.*;
 public class ColdTest {
     static int bad;
     static int port;
+    static String authSecret;
     static List<Integer> errs = new ArrayList<Integer>();
 
     static String get(String path, String cookie) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
         c.setInstanceFollowRedirects(false);
         if (cookie != null) c.setRequestProperty("Cookie", cookie);
         int code = c.getResponseCode();
@@ -40,7 +42,7 @@ public class ColdTest {
             public void onProxyError(int kind) { errs.add(kind); }
         });
         p.setDiskCache(new DiskCache(dir));
-        port = p.start();
+        port = p.start(); authSecret = p.authSecret();
 
         String[] assets = new String[20];
         assets[0] = "/css/a.css";
@@ -89,6 +91,7 @@ public class ColdTest {
         check("export carries headers", text.contains("header Content-Type: text/css"), "content types present");
         System.out.println(bad == 0 ? "ALL COLD TESTS PASSED" : bad + " FAILED");
         p.stop();
+        if (bad != 0) System.exit(1);
     }
 
     static void deleteTree(File f) {

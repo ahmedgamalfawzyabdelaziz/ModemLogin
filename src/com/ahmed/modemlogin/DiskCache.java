@@ -81,6 +81,30 @@ public final class DiskCache {
     }
 
     /** A stored entry, or null. Reading it marks it as recently used, for the eviction order. */
+    static boolean hasSensitiveHeader(List<String[]> headers) {
+        if (headers == null) return false;
+        for (String[] h : headers) {
+            if (h[0] == null) continue;
+            String n = h[0].toLowerCase(java.util.Locale.ROOT);
+            if (n.equals("set-cookie") || n.equals("cookie") || n.equals("authorization")
+                    || n.equals("proxy-authorization")) return true;
+        }
+        return false;
+    }
+
+    static List<String[]> sanitizeHeaders(List<String[]> headers) {
+        List<String[]> out = new ArrayList<String[]>();
+        if (headers == null) return out;
+        for (String[] h : headers) {
+            if (h[0] == null) continue;
+            String n = h[0].toLowerCase(java.util.Locale.ROOT);
+            if (n.equals("set-cookie") || n.equals("cookie") || n.equals("authorization")
+                    || n.equals("proxy-authorization")) continue;
+            out.add(h);
+        }
+        return out;
+    }
+
     public Entry get(String key) {
         if (!enabled()) return null;
         File f = fileFor(key);
@@ -112,6 +136,11 @@ public final class DiskCache {
             return null;
         }
         if (!key.equals(e.key)) return null;
+        if (hasSensitiveHeader(e.headers)) { // an old entry may carry a session cookie: drop only it
+            f.delete();
+            scan();
+            return null;
+        }
         f.setLastModified(System.currentTimeMillis());
         return e;
     }
@@ -125,6 +154,7 @@ public final class DiskCache {
         for (File f : fs) {
             if (!f.getName().endsWith(".c")) continue;
             Entry e = readFile(f);
+            if (e != null && hasSensitiveHeader(e.headers)) { f.delete(); continue; }
             if (e != null) out.add(e);
         }
         return out;
@@ -174,6 +204,7 @@ public final class DiskCache {
     /** Stores one response. Silently does nothing when it is too big or the disk refuses. */
     public void put(String key, String statusLine, int status, List<String[]> headers, byte[] body) {
         if (!enabled() || body == null || body.length > MAX_ITEM) return;
+        headers = sanitizeHeaders(headers);
         File f = fileFor(key);
         File tmp = new File(dir, f.getName() + ".tmp");
         boolean existed = f.isFile();

@@ -12,9 +12,11 @@ import java.util.*;
 public class PackTest {
     static int bad;
     static int port;
+    static String authSecret;
 
     static String req(String path) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
         c.setInstanceFollowRedirects(false);
         int code = c.getResponseCode();
         InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
@@ -63,7 +65,7 @@ public class PackTest {
         deleteTree(d1);
         d1.mkdirs();
         LegacyTlsProxy p1 = proxyOn(up, d1);
-        port = p1.start();
+        port = p1.start(); authSecret = p1.authSecret();
         String page = req("/");
         check("cold session: the page is the login form",
                 page.startsWith("200") && page.contains("Frm_Password"), cut(page));
@@ -91,7 +93,7 @@ public class PackTest {
         deleteTree(d2);
         d2.mkdirs();
         LegacyTlsProxy p2 = proxyOn(up, d2);
-        port = p2.start();
+        port = p2.start(); authSecret = p2.authSecret();
         String seeded = p2.seedPack(entries, "pack-A");
         check("the pack seeded the cache", seeded != null && seeded.startsWith("4 of 4 files"), String.valueOf(seeded));
         check("the pack id is recorded", "pack-A".equals(p2.packId()), String.valueOf(p2.packId()));
@@ -211,5 +213,6 @@ public class PackTest {
 
         p2.stop();
         System.out.println(bad == 0 ? "ALL PAGE PACK TESTS PASSED" : bad + " FAILED");
+        if (bad != 0) System.exit(1);
     }
 }

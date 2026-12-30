@@ -66,8 +66,12 @@ public final class HttpProbe {
             String[] lines = head.split("\r\n");
             String status = lines.length > 0 ? lines[0].trim() : "(لا سطر حالة)";
             String location = null;
-            for (String l : lines) if (l.toLowerCase().startsWith("location:")) location = l.substring(9).trim();
-            String preview = squash(body);
+            for (String l : lines) if (l.toLowerCase().startsWith("location:"))
+                location = l.substring(9).trim().split("[?#]", 2)[0]; // never a query: it can carry a token
+            boolean tokenEndpoint = path.toLowerCase().contains("logintoken");
+            String preview = tokenEndpoint
+                    ? "[token endpoint body redacted, " + body.length() + " chars]"
+                    : squash(body);
             if (preview.length() > 300) preview = preview.substring(0, 300) + "…";
             String low = body.toLowerCase();
             boolean form = low.contains("<form") && (low.contains("password") || low.contains("passwd"));

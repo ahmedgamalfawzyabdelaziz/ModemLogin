@@ -8,9 +8,11 @@ import java.util.*;
 public class ColdLoginTest {
     static int bad;
     static int port;
+    static String authSecret;
 
     static String req(String method, String path, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
         c.setRequestMethod(method);
         c.setInstanceFollowRedirects(false);
         if (body != null) {
@@ -43,7 +45,7 @@ public class ColdLoginTest {
                 public void onProxyError(int kind) { }
             });
             p.setDiskCache(new DiskCache(dir));
-            port = p.start();
+            port = p.start(); authSecret = p.authSecret();
 
             String page = req("GET", "/", null);
             check("round " + round + ": empty cache, the page is the login form",
@@ -77,6 +79,7 @@ public class ColdLoginTest {
             p.stop();
         }
         System.out.println(bad == 0 ? "ALL COLD LOGIN TESTS PASSED" : bad + " FAILED");
+        if (bad != 0) System.exit(1);
     }
 
     static void deleteTree(File f) {

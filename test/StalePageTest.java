@@ -15,9 +15,11 @@ import java.util.*;
 public class StalePageTest {
     static int bad;
     static int port;
+    static String authSecret;
 
     static String req(String method, String path, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
         c.setRequestMethod(method);
         c.setInstanceFollowRedirects(false);
         if (body != null) {
@@ -60,7 +62,7 @@ public class StalePageTest {
         deleteTree(dir);
         dir.mkdirs();
         LegacyTlsProxy p1 = proxyOn(up, dir);
-        port = p1.start();
+        port = p1.start(); authSecret = p1.authSecret();
 
         String login = req("GET", "/", null);
         check("logged out: the login page, and it is the document", login.contains("Frm_Password"), cut(login));
@@ -93,7 +95,7 @@ public class StalePageTest {
         // A brand new process on the same disk: the next cold start.
         p1.stop();
         LegacyTlsProxy p2 = proxyOn(up, dir);
-        port = p2.start();
+        port = p2.start(); authSecret = p2.authSecret();
         String cold = req("GET", "/", null);
         check("the next cold start opens on the login page, not a stale dashboard",
                 cold.contains("Frm_Password") && !cold.contains("WELCOME DASHBOARD"), cut(cold));
@@ -111,7 +113,7 @@ public class StalePageTest {
         d2.put("p:/", "HTTP/1.1 200 OK", 200, new ArrayList<String[]>(),
                 dashBody.toString().getBytes("ISO-8859-1"));
         LegacyTlsProxy p3 = proxyOn(up, dir2);
-        port = p3.start();
+        port = p3.start(); authSecret = p3.authSecret();
         String healed = req("GET", "/", null);
         check("a dashboard already on disk is dropped, not served",
                 healed.contains("Frm_Password") && !healed.contains("WELCOME DASHBOARD"), cut(healed));
@@ -123,5 +125,6 @@ public class StalePageTest {
         p3.stop();
 
         System.out.println(bad == 0 ? "ALL STALE PAGE TESTS PASSED" : bad + " FAILED");
+        if (bad != 0) System.exit(1);
     }
 }

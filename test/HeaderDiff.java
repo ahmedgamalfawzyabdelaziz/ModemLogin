@@ -11,6 +11,7 @@ import java.util.*;
  */
 public class HeaderDiff {
     static int port;
+    static String authSecret;
     public static void main(String[] a) throws Exception {
         int up = Integer.parseInt(a[0]);
         List<TlsConnector> cs = new ArrayList<TlsConnector>();
@@ -18,10 +19,11 @@ public class HeaderDiff {
         LegacyTlsProxy p = new LegacyTlsProxy("127.0.0.1", up, 1, cs, new LegacyTlsProxy.Listener() {
             public void onProxyError(int kind) { }
         });
-        port = p.start();
+        port = p.start(); authSecret = p.authSecret();
 
         System.out.println("== A. WebView style GET / (what Chrome sends, forwarded) ==");
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/").openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
         c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 16; 23013PC75G) AppleWebKit/537.36 "
                 + "(KHTML, like Gecko) Version/4.0 Chrome/131.0 Mobile Safari/537.36");
         c.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8");

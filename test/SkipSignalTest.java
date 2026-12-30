@@ -13,9 +13,11 @@ import java.util.*;
 public class SkipSignalTest {
     static int bad;
     static int port;
+    static String authSecret;
 
     static String req(String method, String path, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
         c.setRequestMethod(method);
         c.setInstanceFollowRedirects(false);
         if (body != null) {
@@ -47,7 +49,7 @@ public class SkipSignalTest {
             public void onProxyError(int kind) { }
         });
         p.setDiskCache(new DiskCache(dir));
-        port = p.start();
+        port = p.start(); authSecret = p.authSecret();
 
         String page = req("GET", "/", null);
         check("a fresh session starts with no login",

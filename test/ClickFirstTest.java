@@ -21,9 +21,11 @@ import java.util.*;
 public class ClickFirstTest {
     static int bad;
     static int port;
+    static String authSecret;
 
     static String req(String method, String path, String body, String cookie) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
         c.setRequestMethod(method);
         c.setInstanceFollowRedirects(false);
         if (cookie != null) c.setRequestProperty("Cookie", cookie);
@@ -86,7 +88,7 @@ public class ClickFirstTest {
         deleteTree(dir);
         dir.mkdirs();
         LegacyTlsProxy p0 = proxy(up, dir);
-        port = p0.start();
+        port = p0.start(); authSecret = p0.authSecret();
         String page = req("GET", "/", null, null);
         check("a page with no cookie is the login page and is cached",
                 isLogin(page) && cachedPage(dir), first(page));
@@ -95,7 +97,7 @@ public class ClickFirstTest {
         // 1. His skipping start: the page comes from the pack, the refresh is sessionless, and the
         //    login page's own response is what leaves the session in hand.
         LegacyTlsProxy p1 = proxy(up, dir);
-        port = p1.start();
+        port = p1.start(); authSecret = p1.authSecret();
         String cached = req("GET", "/", null, null);
         check("the page comes from our own cache", p1.pageCameFromCache("/"), "fromCache=" + p1.pageCameFromCache("/"));
         check("what the cache served is still the login page", isLogin(cached), first(cached));
@@ -132,7 +134,7 @@ public class ClickFirstTest {
         deleteTree(dir2);
         dir2.mkdirs();
         LegacyTlsProxy p2 = proxy(up, dir2);
-        port = p2.start();
+        port = p2.start(); authSecret = p2.authSecret();
         String refused = submit();
         check("with no session, the first submit is refused", isLogin(refused), first(refused));
         String landed = submit();

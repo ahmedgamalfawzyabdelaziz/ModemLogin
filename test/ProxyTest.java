@@ -3,8 +3,10 @@ import java.io.*; import java.net.*; import java.util.*;
 /** args: upstreamPort mode(bc|platform|both). Fetches a series of paths through the proxy and prints results. */
 public class ProxyTest {
   static int port;
+    static String authSecret;
   static String get(String method, String path, String body) throws Exception {
     HttpURLConnection c=(HttpURLConnection)new URL("http://127.0.0.1:"+port+path).openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
     c.setInstanceFollowRedirects(false); c.setRequestMethod(method);
     if(body!=null){c.setDoOutput(true); c.getOutputStream().write(body.getBytes());}
     int code=c.getResponseCode(); StringBuilder sb=new StringBuilder();
@@ -22,7 +24,7 @@ public class ProxyTest {
     if(!mode.equals("bc")) cs.add(new PlatformTlsConnector());
     final List<Integer> errs=new ArrayList<>();
     LegacyTlsProxy p=new LegacyTlsProxy("127.0.0.1",up,1,cs,k->{errs.add(k);System.out.println("   [listener error kind="+k+"]");});
-    port=p.start();
+    port=p.start(); authSecret = p.authSecret();
     String[][] reqs={{"GET","/index.html"},{"GET","/r1"},{"GET","/httpredir"},{"GET","/abs"},{"GET","/app.js"},{"GET","/chunkgz"},{"POST","/post"},{"GET","/307"},{"GET","/loop1"},{"GET","/offsite"}};
     for(String[] r:reqs){ try{ System.out.println(get(r[0],r[1],r[0].equals("POST")?"user=x&k=v":null)); }catch(Exception e){System.out.println(r[1]+" EXC "+e);} }
     TlsProbe.Selection s=p.getSelection();

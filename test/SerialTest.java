@@ -70,6 +70,7 @@ public class SerialTest {
 
         System.out.println(bad == 0 ? "PASS the serial connection holds" : "FAIL " + bad + " check(s)");
         p.stop();
+        if (bad != 0) System.exit(1);
     }
 
     static void check(String what, boolean ok, String detail) {

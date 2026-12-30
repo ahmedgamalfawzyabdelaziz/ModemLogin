@@ -14,9 +14,11 @@ import java.util.*;
 public class CacheGuardTest {
     static int bad;
     static int port;
+    static String authSecret;
 
     static String req(String method, String path, String body, String cookie) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
         c.setRequestMethod(method);
         c.setInstanceFollowRedirects(false);
         if (cookie != null) c.setRequestProperty("Cookie", cookie);
@@ -95,7 +97,7 @@ public class CacheGuardTest {
         deleteTree(dir);
         dir.mkdirs();
         LegacyTlsProxy p = proxy(up, dir);
-        port = p.start();
+        port = p.start(); authSecret = p.authSecret();
 
         String page = req("GET", "/", null, null);
         check("a request with no cookie caches the login page",
@@ -110,23 +112,40 @@ public class CacheGuardTest {
                 post.contains("WELCOME DASHBOARD") && post.toLowerCase(Locale.ROOT).contains("frm_password"),
                 first(post));
 
-        int before = Integer.parseInt(rootState()[0]);
-        req("GET", "/", null, null); // served from our own disk, and that starts the refresh
-        check("the page came from our own cache", p.pageCameFromCache("/"), "fromCache=" + p.pageCameFromCache("/"));
+        // After a real login the cached login page must not be served again in this run:
+        // the modem's own dashboard is the only correct answer, and fetching it must not
+        // evict the cached login page the next cold start needs.
+        String after = req("GET", "/", null, null);
+        check("after login, GET / is the modem's dashboard, not the cached login page",
+                after.contains("WELCOME DASHBOARD") && !p.pageCameFromCache("/"),
+                first(after) + " fromCache=" + p.pageCameFromCache("/"));
+        check("the dashboard fetch left the cached login page alone",
+                cachedLogin(dir), describe(dir));
+        p.stop();
 
+        // Cold start on the same cache: the login page comes from disk at once, and the
+        // background refresh asks the modem without any session cookie.
+        LegacyTlsProxy cold = proxy(up, dir);
+        port = cold.start(); authSecret = cold.authSecret();
+        int before = Integer.parseInt(rootState()[0]);
+        String coldPage = req("GET", "/", null, null);
+        check("cold start serves the login page from our own cache",
+                coldPage.contains("Frm_Password") && !coldPage.contains("WELCOME DASHBOARD")
+                        && cold.pageCameFromCache("/"),
+                first(coldPage) + " fromCache=" + cold.pageCameFromCache("/"));
         String cookie = waitForRefresh(before, 5000);
         check("the background refresh asked the modem without the session cookie",
                 cookie != null && cookie.indexOf("SESSION=on") < 0, cookie == null ? "no refresh request" : cookie);
         check("the refresh left the cached login page alone",
                 cachedLogin(dir), describe(dir));
-        p.stop();
+        cold.stop();
 
         // 2. A page the browser fetched with a session cookie is that session's page: never stored.
         File dir2 = new File("cacheguard2");
         deleteTree(dir2);
         dir2.mkdirs();
         LegacyTlsProxy p2 = proxy(up, dir2);
-        port = p2.start();
+        port = p2.start(); authSecret = p2.authSecret();
         String session = req("GET", "/", null, "SESSION=on");
         check("the modem answered the session request with the page behind the login",
                 session.contains("WELCOME DASHBOARD"), first(session));

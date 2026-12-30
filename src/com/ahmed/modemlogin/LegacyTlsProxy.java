@@ -28,6 +28,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.InflaterInputStream;
 import javax.net.ssl.SSLException;
@@ -137,6 +139,58 @@ public class LegacyTlsProxy {
     /** Cookies the modem has handed out, so a read-only page fetch is as authenticated as the page. */
     private final java.util.Map<String, String> sessionCookies = new java.util.LinkedHashMap<String, String>();
 
+    // Loopback is not a trust boundary on Android: another app can find this port. A per-process
+    // secret, known only to this app's WebView (cookie) and its own fetches (header), gates handle().
+    static final String AUTH_COOKIE = "__ml_auth";
+    static final String AUTH_HEADER = "X-ModemLogin-Auth";
+    private final String authSecret = newAuthSecret();
+
+    private static String newAuthSecret() {
+        byte[] b = new byte[24];
+        new SecureRandom().nextBytes(b);
+        StringBuilder out = new StringBuilder();
+        for (byte x : b) out.append(String.format("%02x", x & 0xff));
+        return out.toString();
+    }
+
+    /** For MainActivity only: the cookie value its WebView must present. Never logged. */
+    public String authSecret() { return authSecret; }
+
+    static boolean authorized(List<String[]> headers, String secret) {
+        if (headers == null || secret == null) return false;
+        for (String[] h : headers) {
+            if (h[0] == null || h[1] == null) continue;
+            if (h[0].equalsIgnoreCase(AUTH_HEADER) && constantTimeEquals(h[1].trim(), secret)) return true;
+            if (h[0].equalsIgnoreCase("cookie")) {
+                for (String part : h[1].split(";")) {
+                    int eq = part.indexOf('=');
+                    if (eq > 0 && part.substring(0, eq).trim().equals(AUTH_COOKIE)
+                            && constantTimeEquals(part.substring(eq + 1).trim(), secret)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        return MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** The auth cookie removed, so the secret never reaches the modem. Other cookies pass through. */
+    static String stripAuthCookie(String cookieHeader) {
+        if (cookieHeader == null) return null;
+        StringBuilder out = new StringBuilder();
+        for (String part : cookieHeader.split(";")) {
+            String t = part.trim();
+            int eq = t.indexOf('=');
+            if (eq > 0 && t.substring(0, eq).trim().equals(AUTH_COOKIE)) continue;
+            if (t.length() == 0) continue;
+            if (out.length() > 0) out.append("; ");
+            out.append(t);
+        }
+        return out.length() == 0 ? null : out.toString();
+    }
+
     /** Which paths the last serve of them came from the page cache. Read by the app's landing test. */
     private final java.util.Map<String, Boolean> pageFromCache = new java.util.concurrent.ConcurrentHashMap<String, Boolean>();
 
@@ -215,7 +269,9 @@ public class LegacyTlsProxy {
         if (ua != null && ua.length() > 0) userAgent = ua;
     }
 
-    public void setPlainMode(boolean plain) { plainMode = plain; }
+    public void setPlainMode(boolean plain) {
+        if (plainMode != plain) { plainMode = plain; clearPool(); }
+    }
     public boolean isPlainMode() { return plainMode; }
 
     /** True once a POST in this session came back as anything other than the login page. */
@@ -395,7 +451,14 @@ public class LegacyTlsProxy {
     /** An upstream connection: plain socket or TLS session over a socket. */
     private static final class Conn {
         final Socket raw; final TlsSession tls;
-        Conn(Socket raw, TlsSession tls) { this.raw = raw; this.tls = tls; }
+        final boolean tlsMode; final int port; final String identity;
+        Conn(Socket raw, TlsSession tls) { this(raw, tls, tls != null, -1, tls != null ? "tls" : "plain"); }
+        Conn(Socket raw, TlsSession tls, boolean tlsMode, int port, String identity) {
+            this.raw = raw; this.tls = tls; this.tlsMode = tlsMode; this.port = port; this.identity = identity;
+        }
+        boolean matches(boolean wantTls, int wantPort, String wantIdentity) {
+            return tlsMode == wantTls && port == wantPort && identity.equals(wantIdentity);
+        }
         InputStream in() throws IOException { return tls != null ? tls.getInputStream() : raw.getInputStream(); }
         OutputStream out() throws IOException { return tls != null ? tls.getOutputStream() : raw.getOutputStream(); }
         void close() {
@@ -425,6 +488,16 @@ public class LegacyTlsProxy {
                 try { raw.setSoTimeout(old); } catch (Exception ignored) { }
             }
         }
+    }
+
+    private static String identityOf(TlsProbe.Selection sel) {
+        return sel == null ? "tls-probe" : sel.connector.name() + "|" + sel.protocol + "|" + sel.suites + "|" + sel.bare;
+    }
+
+    private String currentIdentity(boolean tls) {
+        if (!tls) return "plain";
+        TlsProbe.Selection sel = selection;
+        return sel == null ? "tls-probe" : identityOf(sel);
     }
 
     private Conn openTls(int port) throws Exception {
@@ -464,7 +537,7 @@ public class LegacyTlsProxy {
             AppLog.i("tls", "handshake " + sel.connector.name() + " " + sel.protocol + " "
                     + sel.negotiatedSuite + (sel.bare ? " bare-hello" : " with-extensions")
                     + " " + (System.currentTimeMillis() - t0) + "ms");
-            return new Conn(raw, session);
+            return new Conn(raw, session, true, port, identityOf(sel));
         } catch (Exception e) {
             AppLog.e("tls", "handshake failed " + sel.connector.name() + " " + sel.protocol
                     + " after " + (System.currentTimeMillis() - t0) + "ms", e);
@@ -477,7 +550,7 @@ public class LegacyTlsProxy {
         Socket s = new Socket();
         s.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
         s.setSoTimeout(READ_TIMEOUT_MS);
-        return new Conn(s, null);
+        return new Conn(s, null, false, port, "plain");
     }
 
     // ---------------------------------------------------------------- one client connection
@@ -509,6 +582,11 @@ public class LegacyTlsProxy {
                 if (h[0].equalsIgnoreCase("host")) hostOk = h[1].equals(loop) || h[1].equals("localhost:" + port);
             }
             if (!hostOk) { sendStatus(cout, 400, "Bad Request"); return; } // anti DNS-rebinding
+            if (!authorized(hdrs, authSecret)) {
+                AppLog.w("proxy", "rejected a loopback request without the app session secret");
+                sendStatus(cout, 403, "Forbidden");
+                return;
+            }
 
             // request body
             byte[] body = new byte[0];
@@ -523,6 +601,12 @@ public class LegacyTlsProxy {
             List<String[]> fwd = new ArrayList<String[]>();
             for (String[] h : hdrs) {
                 String n = h[0].toLowerCase(Locale.ROOT);
+                if (n.equals(AUTH_HEADER.toLowerCase(Locale.ROOT))) continue; // never forwarded
+                if (n.equals("cookie")) {
+                    String kept = stripAuthCookie(h[1]);
+                    if (kept != null) fwd.add(new String[] { h[0], kept });
+                    continue;
+                }
                 if (n.equals("host") || n.equals("connection") || n.equals("proxy-connection") || n.equals("keep-alive")
                         || n.equals("accept-encoding") || n.equals("upgrade-insecure-requests")
                         || n.equals("content-length") || n.equals("transfer-encoding") || n.equals("expect")
@@ -651,18 +735,23 @@ public class LegacyTlsProxy {
                 if (ct != null && ct.toLowerCase(Locale.ROOT).indexOf("html") >= 0) {
                     String pp = targetPath(rl[1]);
                     synchronized (visitedPages) { visitedPages.add(pp); }
-                    if (hasCookieHeader(hdrs)) {
-                        // The browser came with a cookie, so this answer belongs to that session and is
-                        // never the login page, however much it looks like one: this firmware's page
-                        // behind the login carries a password field too.
-                        forgetPage(pp);
-                        AppLog.i("cache", "not stored " + pp + " " + r.body.length
-                                + "B: the request carried a cookie, so the page belongs to that session");
-                    } else if (looksLikeLoginPage(r)) {
+                    boolean loginPath = pp.equals("/") || pp.toLowerCase(Locale.ROOT).indexOf("login") >= 0;
+                    if (loginPath && looksLikeLoginPage(r)) {
+                        // The confirmed login form at the login path is the one page worth keeping,
+                        // even though its own response hands out the session cookie. Headers are
+                        // sanitized before disk, so no Set-Cookie is stored with it.
                         diskPut("p:" + pp, r);
                         loggedInThisRun = false; // the session is gone: the cached login page is good again
                     } else {
-                        forgetPage(pp); // the page behind the login is never cached
+                        // Anything else -- the page behind the login, a settings page with a
+                        // password field, a session answer -- is never cached as a login page.
+                        // It also does not evict the cached login page: that copy is for the
+                        // next cold start, and a live session passing through is no reason
+                        // to throw it away.
+                        if (hasCookieHeader(fwd) || !sessionCookies.isEmpty()) {
+                            AppLog.i("cache", "not stored " + pp + " " + r.body.length
+                                    + "B: the request carried a cookie, so the page belongs to that session");
+                        }
                     }
                 }
             }
@@ -822,7 +911,7 @@ public class LegacyTlsProxy {
             throw new ProxyException(ERR_OTHER, ie);
         }
         try {
-            if (allowPooled) up = borrowConn();
+            if (allowPooled) up = borrowConn(tls, port, currentIdentity(tls));
             if (up == null) {
                 try {
                     up = tls ? openTls(port) : openPlain(port);
@@ -1095,10 +1184,7 @@ public class LegacyTlsProxy {
 
     /** True when the body is the modem's login form rather than the page behind it. */
     private static boolean looksLikeLoginPage(Resp r) {
-        if (r == null || r.status != 200 || r.body == null) return false;
-        String b = new String(r.body, StandardCharsets.ISO_8859_1).toLowerCase(Locale.ROOT);
-        return b.indexOf("frm_password") >= 0 || b.indexOf("type=\"password\"") >= 0
-                || b.indexOf("type=password") >= 0;
+        return r != null && r.status == 200 && isLoginDocument(r.body);
     }
 
     /** The first 200 characters of a body, whitespace collapsed. Secrets are scrubbed on the way to the log. */
@@ -1141,11 +1227,16 @@ public class LegacyTlsProxy {
         return out;
     }
 
-    private Conn borrowConn() {
+    private Conn borrowConn(boolean tls, int port, String identity) {
         if (reuseDisabled) return null;
         synchronized (idleConns) {
             while (!idleConns.isEmpty()) {
                 Conn c = idleConns.pollFirst();
+                if (!c.matches(tls, port, identity)) {
+                    AppLog.w("pool", "discarded idle socket: connection identity changed");
+                    c.close();
+                    continue;
+                }
                 if (c.reusableNow()) {
                     synchronized (this) { reuseCount++; }
                     AppLog.i("pool", "reuse idle socket (" + (idleConns.size() + 1) + " idle)");
@@ -1268,10 +1359,23 @@ public class LegacyTlsProxy {
         }
     }
 
+    static List<String[]> sanitizeHeaders(List<String[]> headers) {
+        List<String[]> out = new ArrayList<String[]>();
+        if (headers == null) return out;
+        for (String[] h : headers) {
+            if (h[0] == null) continue;
+            String n = h[0].toLowerCase(Locale.ROOT);
+            if (n.equals("set-cookie") || n.equals("cookie") || n.equals("authorization")
+                    || n.equals("proxy-authorization")) continue;
+            out.add(h);
+        }
+        return out;
+    }
+
     private void diskPut(String key, Resp r) {
         DiskCache d = disk;
         if (d == null || r.body == null) return;
-        d.put(key, r.statusLine, r.status, r.headers, r.body);
+        d.put(key, r.statusLine, r.status, sanitizeHeaders(r.headers), r.body);
     }
 
     /**
@@ -1365,11 +1469,16 @@ public class LegacyTlsProxy {
     }
 
     /** True when a body is the modem's login form: the only document worth keeping. */
-    private static boolean isLoginDocument(byte[] body) {
+    static boolean isLoginDocument(byte[] body) {
         if (body == null || body.length == 0) return false;
         String b = new String(body, StandardCharsets.ISO_8859_1).toLowerCase(Locale.ROOT);
-        return b.indexOf("frm_password") >= 0 || b.indexOf("type=\"password\"") >= 0
-                || b.indexOf("type=password") >= 0;
+        boolean password = b.indexOf("type=\"password\"") >= 0 || b.indexOf("type=password") >= 0
+                || b.indexOf("frm_password") >= 0;
+        // A password field alone is not the login page: pages behind the login carry one too,
+        // and this firmware's dashboard even carries a relogin form. The real login form is
+        // the one with username, password and the login-token machinery together.
+        return password && b.indexOf("frm_username") >= 0
+                && (b.indexOf("frm_logintoken") >= 0 || b.indexOf("logintoken_lua.lua") >= 0);
     }
 
     private Cached cacheGet(String key) {
@@ -1400,7 +1509,7 @@ public class LegacyTlsProxy {
         Cached c = new Cached();
         c.statusLine = r.statusLine;
         c.status = r.status;
-        c.headers = r.headers;
+        c.headers = sanitizeHeaders(r.headers);
         c.body = r.body;
         c.expires = System.currentTimeMillis() + ttl;
         synchronized (cache) {
@@ -1429,7 +1538,8 @@ public class LegacyTlsProxy {
             if (h[0].equalsIgnoreCase("Connection") || h[0].equalsIgnoreCase("Keep-Alive")
                     || h[0].equalsIgnoreCase("Transfer-Encoding")) continue;
             // A stored page must not hand the WebView a cookie the modem set minutes or days ago.
-            if (c.disk && h[0].equalsIgnoreCase("Set-Cookie")) continue;
+            if (h[0].equalsIgnoreCase("Set-Cookie") || h[0].equalsIgnoreCase("Cookie")
+                    || h[0].equalsIgnoreCase("Authorization")) continue;
             r.headers.add(h);
         }
         r.headers.add(new String[] { "Content-Length", String.valueOf(c.body.length) });

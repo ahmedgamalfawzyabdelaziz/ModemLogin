@@ -17,6 +17,7 @@ import java.util.*;
 public class DownloadTest {
     static int bad;
     static int port;
+    static String authSecret;
 
     static void check(String what, boolean ok, String detail) {
         System.out.println((ok ? "PASS " : "FAIL ") + what + " [" + detail + "]");
@@ -28,6 +29,7 @@ public class DownloadTest {
     /** One request through the proxy; returns the raw response as text (headers and body). */
     static String req(String method, String path, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
         c.setRequestMethod(method);
         c.setInstanceFollowRedirects(false);
         if (body != null) {
@@ -57,7 +59,7 @@ public class DownloadTest {
                 names.add(name); mimes.add(mime); bodies.add(body);
             }
         });
-        port = p.start();
+        port = p.start(); authSecret = p.authSecret();
 
         // 1. An ordinary page is not a file.
         String page = req("GET", "/", null);

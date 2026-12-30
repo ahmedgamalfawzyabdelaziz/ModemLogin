@@ -7,9 +7,11 @@ import java.util.*;
 public class LoginTest {
     static int bad;
     static int port;
+    static String authSecret;
 
     static String get(String path, String ifNoneMatch) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
         c.setInstanceFollowRedirects(false);
         if (ifNoneMatch != null) c.setRequestProperty("If-None-Match", ifNoneMatch);
         int code = c.getResponseCode();
@@ -20,6 +22,7 @@ public class LoginTest {
 
     static String post(String path, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
+        if (authSecret != null) c.setRequestProperty(LegacyTlsProxy.AUTH_HEADER, authSecret);
         c.setRequestMethod("POST");
         c.setDoOutput(true);
         c.setInstanceFollowRedirects(false);
@@ -47,7 +50,7 @@ public class LoginTest {
             public void onProxyError(int kind) { }
         });
         p.setDiskCache(new DiskCache(dir));
-        port = p.start();
+        port = p.start(); authSecret = p.authSecret();
 
         String page = get("/", null);
         check("plain GET / is the login page", page.startsWith("200") && page.contains("password"), first(page));
@@ -76,6 +79,7 @@ public class LoginTest {
 
         System.out.println(bad == 0 ? "ALL LOGIN TESTS PASSED" : bad + " FAILED");
         p.stop();
+        if (bad != 0) System.exit(1);
     }
 
     static String first(String s) { return s.length() > 60 ? s.substring(0, 60) : s; }
