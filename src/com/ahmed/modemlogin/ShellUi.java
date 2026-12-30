@@ -25,8 +25,8 @@ import android.widget.TextView;
  * in code with plain Android Views: no dependencies, no R references, Java 8, min API 24.
  *
  * <p>Home, Landline and Account render {@link RealData.View}: a null snapshot is shown as
- * «لسه ما اتصلتش» / «غير متاح», never replaced by mock numbers. Diagnostics and Router Settings
- * still carry labelled mock examples until their real flows are wired. No network access or
+ * «لسه ما اتصلتش» / «غير متاح», never replaced by mock numbers. Diagnostics and Router Settings render real local state; unavailable router
+ * capabilities are stated plainly instead of mocked. No network access or
  * auto-fix lives here; the only way out is {@link Listener}.
  *
  * <p>Integration for the coordinator:
@@ -95,6 +95,8 @@ public final class ShellUi {
 
         /** Secondary update action: cancel a download, or re-check. */
         default void onUpdateSecondary() { }
+        /** Request Wi-Fi name/password change; coordinator enforces backup/rollback gate. */
+        default void onWifiChangeRequest() { }
     }
 
     public enum Page { HOME, LANDLINE, DIAGNOSTICS, ROUTER, ACCOUNT }
@@ -739,7 +741,7 @@ public final class ShellUi {
             }
         });
         page.addView(discover, spaced());
-        page.addView(note("بعد تسجيل دخول الراوتر، البيانات بتتحدث تلقائيًا كل 45 ثانية "
+        page.addView(note("بعد تسجيل دخول الراوتر، البيانات بتتحدث تلقائيًا كل دقيقة "
                 + "طول ما التطبيق مفتوح في المقدمة، وبتقف في الخلفية. "
                 + "لو التحديث فشل، آخر قراءة صحيحة بتفضل معروضة."), spaced());
         Button router = ghostButton("صفحة الراوتر");
@@ -763,16 +765,18 @@ public final class ShellUi {
 
     private LinearLayout diagnosticsPage() {
         LinearLayout page = pageBody(Page.DIAGNOSTICS,
-                "فحوصات الاتصال — النتائج المعروضة تجريبية حتى يُربط الفحص الحقيقي.");
+                "حالة حقيقية من آخر قراءات محفوظة، وتشخيص قابل للتصدير.");
 
         LinearLayout checks = card();
-        checks.addView(cardTitle("فحوصات تجريبية"), matchWrap());
-        checks.addView(statusRow("الوصول إلى الراوتر", "ناجح (تجريبي)", p.ok, p.okBg),
-                matchWrap());
-        checks.addView(statusRow("أسماء النطاقات DNS", "ناجح (تجريبي)", p.ok, p.okBg),
-                matchWrap());
-        checks.addView(statusRow("الإنترنت", "بطيء (تجريبي)", p.warn, p.warnBg), matchWrap());
-        checks.addView(valueRow("زمن الاستجابة للراوتر (تجريبي)", "8 ms"), matchWrap());
+        checks.addView(cardTitle("آخر حالة معروفة"), matchWrap());
+        checks.addView(statusRow("قراءة DSL", data.dsl == null ? "غير متاحة بعد" : "محفوظة",
+                data.dsl == null ? p.warn : p.ok, data.dsl == null ? p.warnBg : p.okBg), matchWrap());
+        checks.addView(statusRow("الأجهزة", data.devices == null ? "غير متاحة بعد"
+                : data.devices.devices.size() + " جهاز", data.devices == null ? p.warn : p.ok,
+                data.devices == null ? p.warnBg : p.okBg), matchWrap());
+        checks.addView(statusRow("باقة WE", data.quota == null ? "غير مقروءة بعد" : "قراءة رسمية محفوظة",
+                data.quota == null ? p.info : p.ok, data.quota == null ? p.infoBg : p.okBg), matchWrap());
+        checks.addView(valueRow("التحديث التلقائي", "كل دقيقة في المقدمة فقط"), matchWrap());
         page.addView(checks, spaced());
 
         if (data.message != null) page.addView(noteCard(data.message), spaced());
@@ -831,14 +835,32 @@ public final class ShellUi {
         info.addView(statusRow("الجلسة", "تتحقق عند فتح الصفحة", p.info, p.infoBg), matchWrap());
         page.addView(info, spaced());
 
-        LinearLayout advice = card();
-        advice.addView(cardTitle("توصيات تجريبية"), matchWrap());
-        advice.addView(statusRow("قناة الواي فاي", "توصية فقط", p.warn, p.warnBg), matchWrap());
-        advice.addView(note("مثال لشكل التوصية: تُعرض مع سببها ومكسبها وخطرها، ولا تُطبَّق "
-                + "أي إعدادات تلقائيًا — التطبيق يكون يدويًا من صفحة الراوتر بعد نسخة احتياطية "
-                + "وإمكانية تراجع موثّقة."), matchWrap());
-        page.addView(advice, spaced());
-
+        LinearLayout wifi = card();
+        wifi.addView(cardTitle("الواي فاي"), matchWrap());
+        String ssid = null;
+        if (data.devices != null) for (RealData.LanDevice d : data.devices.devices)
+            if (d.ssid != null) { ssid = d.ssid; break; }
+        wifi.addView(valueRow("اسم الشبكة الحالي", ssid == null ? "غير مقروء بعد" : ssid), matchWrap());
+        wifi.addView(statusRow("تغيير الاسم/كلمة المرور", "محظور حتى يثبت الاسترجاع",
+                p.warn, p.warnBg), matchWrap());
+        wifi.addView(note("لن ننفذ تغييرًا قد يقطع الاتصال قبل إثبات نسخ إعدادات الراوتر "
+                + "واسترجاعها على هذا الفيرموير. الزر التالي يعرض القيمة الحالية والمقترحة "
+                + "والمخاطرة، ثم يفتح صفحة الراوتر الأصلية إن لم يثبت الاسترجاع. "
+                + "كلمة مرور الواي فاي لا تُحفظ في سجل أو تصدير."), matchWrap());
+        page.addView(wifi, spaced());
+        Button wifiChange = primaryButton("تغيير اسم/كلمة مرور الواي فاي");
+        wifiChange.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onWifiChangeRequest();
+            }
+        });
+        page.addView(wifiChange, spaced());
+        LinearLayout appSettings = card();
+        appSettings.addView(cardTitle("إعدادات التطبيق والبيانات"), matchWrap());
+        appSettings.addView(valueRow("اكتشاف الراوتر", "ذاتي قراءة فقط بالبيانات المحفوظة"), matchWrap());
+        appSettings.addView(valueRow("التحديث التلقائي", "كل دقيقة في المقدمة، ويقف في الخلفية"), matchWrap());
+        appSettings.addView(valueRow("تغيير إعدادات الراوتر", "لا تغيير تلقائي"), matchWrap());
+        page.addView(appSettings, spaced());
         Button router = primaryButton("صفحة الراوتر");
         router.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -846,7 +868,7 @@ public final class ShellUi {
             }
         });
         page.addView(router, spaced());
-        Button legacy = ghostButton("إعدادات التطبيق الحالية");
+        Button legacy = ghostButton("بيانات دخول الراوتر وإعدادات التطبيق");
         legacy.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (listener != null) listener.onOpenLegacySettings();
@@ -1145,7 +1167,7 @@ public final class ShellUi {
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         titleRow.addView(text(PAGE_TITLES[page.ordinal()], 24, p.text, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        boolean mockPage = page == Page.DIAGNOSTICS || page == Page.ROUTER;
+        boolean mockPage = false;
         titleRow.addView(chip(mockPage ? MOCK_LABEL
                         : data.hasReal() ? "بيانات حقيقية جزئية" : "لسه ما اتصلتش",
                 p.warnBg, p.warn), wrapWrap());

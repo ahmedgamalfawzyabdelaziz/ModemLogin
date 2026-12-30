@@ -19,6 +19,7 @@ final class Prefs {
     private static final String KEY_WE_ATTEMPTS = "we_auto_attempts";
     private static final String KEY_WE_LAST_ATTEMPT = "we_auto_last_attempt";
     private static final String KEY_WE_LAST_REFRESH = "we_last_refresh";
+    private static final String KEY_ROUTER_KNOWN = "router_known";
 
     private final SharedPreferences sp;
 
@@ -81,6 +82,8 @@ final class Prefs {
     void resetWeAutoAttempts() {
         sp.edit().putInt(KEY_WE_ATTEMPTS, 0).putLong(KEY_WE_LAST_ATTEMPT, 0L).apply();
     }
+    boolean routerKnown() { return sp.getBoolean(KEY_ROUTER_KNOWN, false); }
+    void setRouterKnown(boolean v) { sp.edit().putBoolean(KEY_ROUTER_KNOWN, v).apply(); }
     long weLastRefresh() { return sp.getLong(KEY_WE_LAST_REFRESH, 0L); }
     void setWeLastRefresh(long nowMs) {
         sp.edit().putLong(KEY_WE_LAST_REFRESH, nowMs).apply();

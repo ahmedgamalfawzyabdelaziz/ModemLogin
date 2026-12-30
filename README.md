@@ -7,8 +7,8 @@ can open it at all. This app can, and it keeps the page usable: it fills the log
 and shows the router's own pages. Since 4.2 the app opens on a five-page Arabic shell
 (Home, Landline, Diagnostics, Router Settings, Account). Since 4.3.0 Home, Landline and
 Account show real snapshots only: with no official WE reading and no router reading yet they say
-«لسه ما اتصلتش» / «غير متاح» instead of showing mock numbers. Diagnostics and Router Settings
-still carry labelled mock examples. The original router page opens from a button on Home and
+«لسه ما اتصلتش» / «غير متاح» instead of showing mock numbers. Diagnostics and Router Settings render real local state; unavailable
+capabilities are stated plainly. The original router page opens from a button on Home and
 Router Settings, and no router connection starts until that button is tapped.
 
 It is built for one person and one router. It is not a general router client and it will not work
@@ -49,7 +49,7 @@ never appear in the log.
 - Five Arabic RTL pages (Home, Landline, Diagnostics, Router Settings, Account), light and
   dark following the system, teal/navy. Home, Landline and Account render dated real snapshots
   with their source, or an explicit not-connected/unavailable state; Diagnostics and Router
-  Settings examples remain labelled «بيانات تجريبية» (mock data).
+  Settings show real state; Wi-Fi change is gated until backup/rollback is proven.
 - Phase 2 read-only foundation: quota/DSL/device snapshot models with explicit unknowns, local
   24-month snapshot history with redacted export and delete, quota calculations and exhaustion
   forecast from real snapshots only, and GET-only router discovery through the session the user
@@ -262,6 +262,7 @@ no cookie values.
 | 4.1 | Captures modem file responses and saves them instead of letting the WebView drop them. |
 | 4.2 | Phase 1 foundation: five-page Arabic RTL shell with labelled mock data (light/dark, teal/navy), original router page behind a button; loopback proxy now requires a per-process session secret, autofill/click limited to the confirmed login form, session cookies never cached, connection pool keyed by TLS identity; frozen build (never generates a signing key, no-pagepack labelled) with CI workflow and a portable test runner. New signing key: installing 4.2 over 4.1 requires uninstalling first, which clears the saved login. |
 | 4.2.1 | Narrow experience fixes before first install: router-page failure now reopens on a clear retry card instead of a blank WebView; leaving/re-entering during load or login resumes without reloading or consuming an auto-login attempt; the demo state switcher is hidden in normal use (mock label and designed states remain); diagnostics before the router page was opened once explains that clearly in Arabic. |
+| 4.5.0 | One-minute foreground auto-refresh; compact router bar in narrow/split windows; self-discovery with saved router login after one confirmed router identity, safe GET status-page seeds, no visiting every page; real diagnostics/settings pages; Wi-Fi name/password change dialog with current/proposed/risk and a hard backup/rollback gate (no unsafe write, original page fallback). BouncyCastle stays pinned at 1.78.1: newer releases exist, but upgrading the legacy TLS 1.0 path needs separate on-router proof and must not bloat or break the lightweight Java/build.sh app; no AndroidX/Material dependency was added for the same reason. |
 | 4.4.4 | Live DOM snapshot recursively captures same-origin frames/iframes (depth/frame/size caps, secrets removed per document) and merges them, so a WLAN/LAN client table inside a frame is read; an incomplete shell home page is detected, its frame sources are followed GET-only (action/settings rejected) or home is re-read once, and a partial reading never replaces the last complete DSL snapshot. Discovery trace adds frameCount/frameSources/homeShell reason, redacted. |
 | 4.4.3 | Devices from the real ZTE transposed WLAN/LAN Client table (clients as columns, labels as rows) and header DHCP/ARP tables; the live DOM snapshot is parsed as the page the user actually opened instead of always as home, so opening Local Network → WLAN Client Status and pressing discovery reads the visible table without replaying its session-sensitive URL. Router data auto-refreshes every 45 seconds only while the app is foreground and the router session is signed in, stops/cancels in background, has an immediate «تحديث الآن» button, shows last successful refresh in 12-hour time, and keeps the last good snapshot on failure. MAC masked in display/export; IPv6 presence only. |
 | 4.4.1 | WE quota accuracy: explicit plan total in parentheses or brackets wins over rounded Remaining+Used sums, legacy rounded-sum snapshots are repaired on load, source precision/decimals are stored (Q2) and shown without invented .00 for whole-GB card values, decimal Usage Details values keep fractions, and renewal/expiry labels in Arabic and English (including Arabic month names) parse without guessing absent dates. |

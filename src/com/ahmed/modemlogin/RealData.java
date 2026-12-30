@@ -2612,6 +2612,13 @@ final class RealData {
             queued.add(domPath);
         }
         enqueue(queue, queued, "/", 0, 1000, "home", "router home");
+        // Self-discovery seeds proven on this firmware family: safe GET status pages,
+        // queued without requiring the user to visit each page first.
+        String[] seeds = visited == null || visited.isEmpty() ? new String[] {"/internet_dsl_interface_lua.lua", "/wlanStatus_lua.lua",
+                "/Localnet_WLAN_AccessDev_lua.lua", "/home_wlanDevice_lua.lua",
+                "/home_lanDevice_lua.lua"} : new String[0];
+        for (int i = 0; i < seeds.length; i++)
+            enqueue(queue, queued, seeds[i], 1, -10 - i, "seed", "status page");
         if (visited != null) {
             result.visitedSeen = visited.size();
             List<QueueEntry> visitedEntries = new ArrayList<QueueEntry>();

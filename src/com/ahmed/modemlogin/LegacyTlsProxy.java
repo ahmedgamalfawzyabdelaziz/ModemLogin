@@ -369,6 +369,25 @@ public class LegacyTlsProxy {
     /** True once a POST in this session came back as anything other than the login page. */
     public boolean loggedIn() { return loggedInThisRun; }
 
+    /** One bounded login with saved credentials for self-discovery; values never logged. */
+    public boolean loginSaved(String user, String pass) {
+        if (loggedInThisRun) return true;
+        if (user == null || pass == null) return false;
+        try {
+            prewarm();
+            readPage("/");
+            String target = "/?Frm_Username=" + urlEncode(user)
+                    + "&Frm_Password=" + urlEncode(pass);
+            Resp r = loginByPost(target);
+            loggedInThisRun = r != null && (r.status == 200 || r.status == 302 || r.status == 303)
+                    && !looksLikeLoginPage(r);
+            return loggedInThisRun;
+        } catch (Exception e) {
+            AppLog.w("login", "saved-login self-discovery failed: " + e.getClass().getSimpleName());
+            return false;
+        }
+    }
+
     /** True when the last serve of this path was our own cached copy, not the modem's answer. */
     public boolean pageCameFromCache(String path) { return Boolean.TRUE.equals(pageFromCache.get(path)); }
 

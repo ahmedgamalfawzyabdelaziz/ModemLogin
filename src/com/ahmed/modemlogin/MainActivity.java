@@ -137,6 +137,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     };
     private View routerBar;
     private TextView routerDiscoverButton;
+    private TextView routerBackButton;
+    private TextView routerTitle;
     private int topInset;
     private long lastRouterCloseAt;
     // Process-wide: recreation must not create a second store/discovery racing the first.
@@ -151,7 +153,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             new java.util.concurrent.atomic.AtomicBoolean();
     private boolean routerOpen;
     private boolean foreground;
-    private boolean autoRefreshRunning;
+    private static boolean autoRefreshRunning;
     private static long lastRouterRefreshAt;
     private final android.os.Handler autoRefreshHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
@@ -459,6 +461,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             public void onUpdateSecondary() {
                 if (updateManager != null) updateManager.secondaryAction();
             }
+            public void onWifiChangeRequest() { showWifiChangeDialog(); }
             public void onRefreshRequested(ShellUi.Page page) {
                 if (page == ShellUi.Page.HOME || page == ShellUi.Page.LANDLINE)
                     discoverRouterData();
@@ -483,6 +486,12 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         buildLog();
         buildWePortal();
 
+        root.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            public void onLayoutChange(View v, int l, int t, int r, int b,
+                    int ol, int ot, int orr, int ob) {
+                if (r - l != orr - ol || b - t != ob - ot) refreshRouterBar();
+            }
+        });
         root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                 topInset = insets.getSystemWindowInsetTop();
@@ -534,22 +543,22 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         bar.setElevation(dp(6));
         bar.setVisibility(View.GONE);
 
-        TextView back = pill("رجوع للوحة", R.drawable.btn_primary, R.color.accent_ink);
-        back.setContentDescription("رجوع للوحة التطبيق من صفحة الراوتر");
-        back.setMinHeight(dp(48));
-        back.setPadding(dp(14), 0, dp(14), 0);
-        back.setOnClickListener(new View.OnClickListener() {
+        routerBackButton = pill("رجوع للوحة", R.drawable.btn_primary, R.color.accent_ink);
+        routerBackButton.setContentDescription("رجوع للوحة التطبيق من صفحة الراوتر");
+        routerBackButton.setMinHeight(dp(48));
+        routerBackButton.setPadding(dp(14), 0, dp(14), 0);
+        routerBackButton.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { closeRouterPage(); }
         });
-        bar.addView(back, new LinearLayout.LayoutParams(
+        bar.addView(routerBackButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
 
-        TextView title = new TextView(this);
-        title.setText("صفحة الراوتر");
-        title.setTextSize(16);
-        title.setTextColor(col(R.color.text));
-        title.setGravity(Gravity.CENTER);
-        bar.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        routerTitle = new TextView(this);
+        routerTitle.setText("صفحة الراوتر");
+        routerTitle.setTextSize(16);
+        routerTitle.setTextColor(col(R.color.text));
+        routerTitle.setGravity(Gravity.CENTER);
+        bar.addView(routerTitle, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
         routerDiscoverButton = pill("اكتشاف قراءة فقط", R.drawable.btn_ghost, R.color.text);
         routerDiscoverButton.setContentDescription("الرجوع للوحة وتشغيل اكتشاف بيانات الراوتر قراءة فقط");
@@ -574,10 +583,22 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private void refreshRouterBar() {
         if (routerBar == null) return;
         routerBar.setVisibility(routerOpen ? View.VISIBLE : View.GONE);
+        if (routerOpen) { routerBar.bringToFront(); routerBar.setTranslationZ(dp(12)); }
+        int widthDp = (int) (getResources().getDisplayMetrics().widthPixels / density);
+        boolean compact = widthDp < 380;
+        if (routerTitle != null) routerTitle.setVisibility(compact ? View.GONE : View.VISIBLE);
+        if (routerBackButton != null) {
+            routerBackButton.setText(compact ? "رجوع" : "رجوع للوحة");
+            routerBackButton.setPadding(dp(compact ? 10 : 14), 0, dp(compact ? 10 : 14), 0);
+        }
+        if (routerDiscoverButton != null && !discoveryBusy)
+            routerDiscoverButton.setText(compact ? "اكتشاف" : "اكتشاف قراءة فقط");
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) routerBar.getLayoutParams();
         lp.topMargin = topInset;
         routerBar.setLayoutParams(lp);
         if (web != null) web.setPadding(0, topInset + (routerOpen ? dp(56) : 0), 0, 0);
+        if (proxy != null && proxy.loggedIn() && prefs != null && !prefs.routerKnown())
+            prefs.setRouterKnown(true);
         if (routerDiscoverButton != null) {
             LegacyTlsProxy p = proxy;
             boolean ready = routerOpen && p != null && p.loggedIn()
@@ -588,6 +609,63 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             routerDiscoverButton.setAlpha(ready ? 1f : 0.45f);
             routerDiscoverButton.setText(discoveryBusy ? "إلغاء الاكتشاف" : "اكتشاف قراءة فقط");
         }
+    }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration c) {
+        super.onConfigurationChanged(c);
+        refreshRouterBar();
+        refreshShellData();
+    }
+
+    private void showWifiChangeDialog() {
+        String current = "غير مقروء بعد";
+        try {
+            RealData.View v = snapshots.view(null, false);
+            if (v.devices != null) for (RealData.LanDevice d : v.devices.devices)
+                if (d.ssid != null) { current = d.ssid; break; }
+        } catch (Exception ignored) { }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        box.setPadding(dp(20), dp(8), dp(20), dp(8));
+        TextView cur = new TextView(this);
+        cur.setText("الحالي: " + current + "\nالمخاطرة: تغيير الاسم أو كلمة المرور يفصل الأجهزة، "
+                + "وقد يمنع رجوع الهاتف للراوتر إن فشل الحفظ.");
+        box.addView(cur);
+        final EditText ssid = new EditText(this);
+        ssid.setHint("اسم الشبكة المقترح");
+        ssid.setSingleLine(true);
+        box.addView(ssid);
+        final EditText pass = new EditText(this);
+        pass.setHint("كلمة المرور المقترحة (8 أحرف على الأقل)");
+        pass.setSingleLine(true);
+        pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(pass);
+        new AlertDialog.Builder(this).setTitle("تغيير الواي فاي")
+                .setView(box)
+                .setNegativeButton("إلغاء", null)
+                .setPositiveButton("مراجعة وتأكيد", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        String n = ssid.getText().toString().trim();
+                        String p = pass.getText().toString();
+                        pass.setText("");
+                        if (n.length() == 0 || n.length() > 32 || p.length() < 8 || p.length() > 63) {
+                            Toast.makeText(MainActivity.this,
+                                    "الاسم لازم 1–32 حرفًا وكلمة المرور 8–63 حرفًا.",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("الاسترجاع غير مثبت بعد")
+                                .setMessage("المقترح: " + n + "\nلن ينفذ التطبيق التغيير قبل إثبات "
+                                        + "نسخ إعدادات هذا الفيرموير واسترجاعها والتحقق بعد التغيير. "
+                                        + "افتح صفحة الراوتر الأصلية ونفّذه هناك يدويًا إن اخترت.")
+                                .setNegativeButton("إلغاء", null)
+                                .setPositiveButton("فتح صفحة الراوتر", new DialogInterface.OnClickListener() {
+                                    public void onClick(DialogInterface dd, int ww) { openRouterPage(); }
+                                }).show();
+                    }
+                }).show();
     }
 
     private void buildSheet() {
@@ -2302,6 +2380,31 @@ private void confirmClearCache() {
      * login, never posts, and never changes a router setting. Without that session it says so
      * instead of guessing.
      */
+    private LegacyTlsProxy ensureProxy() {
+        synchronized (PROXY_LOCK) {
+            if (proxy != null) return proxy;
+            try {
+                LegacyTlsProxy p = new LegacyTlsProxy(HOST, 443, 80, connectors(), this);
+                p.setHint(prefs.selection());
+                p.setUserAgent(WebSettings.getDefaultUserAgent(this));
+                p.setDiskCache(new DiskCache(new java.io.File(getCacheDir(), "http")));
+                seedPackIfNeeded(p);
+                bindFileListener(p);
+                port = p.start();
+                proxy = p;
+                CookieManager.getInstance().setCookie(LOCAL + port + "/",
+                        LegacyTlsProxy.AUTH_COOKIE + "=" + p.authSecret() + "; Path=/; HttpOnly");
+                return p;
+            } catch (Exception e) { return null; }
+        }
+    }
+    private boolean loginWithSaved(LegacyTlsProxy p) {
+        // Identity gate: never send saved router credentials to an unknown
+        // 192.168.1.1 on a foreign network before this router was confirmed once.
+        if (prefs == null || (!prefs.routerKnown() && prefs.selection() == null)) return false;
+        String[] c = store == null ? null : store.load();
+        return c != null && c.length == 2 && p.loginSaved(c[0], c[1]);
+    }
     private void discoverRouterData() { discoverRouterData(false); }
 
     private boolean canAutoRefreshRouter() {
@@ -2309,14 +2412,15 @@ private void confirmClearCache() {
         return foreground && !routerOpen && !weOpen && !sheetOpen
                 && (diagOverlay == null || diagOverlay.getVisibility() != View.VISIBLE)
                 && (logOverlay == null || logOverlay.getVisibility() != View.VISIBLE)
-                && p != null && p.loggedIn() && !discoveryBusy && !auditBusy && !diagBusy
+                && ((p != null && p.loggedIn()) || (store != null && store.exists()))
+                && !discoveryBusy && !auditBusy && !diagBusy
                 && !routerState.isStarting() && !routerState.isLoading()
                 && !routerState.isFailed();
     }
 
     private void scheduleAutoRefresh() {
         autoRefreshHandler.removeCallbacks(autoRefreshTick);
-        if (foreground) autoRefreshHandler.postDelayed(autoRefreshTick, 45000L);
+        if (foreground) autoRefreshHandler.postDelayed(autoRefreshTick, 60000L);
     }
 
     private void discoverRouterData(final boolean automatic) {
@@ -2340,24 +2444,38 @@ private void confirmClearCache() {
             refreshRouterBar();
             return;
         }
-        final LegacyTlsProxy p = proxy;
-        if (p == null || !p.loggedIn() || routerState.isStarting() || routerState.isLoading()
-                || routerState.isFailed()) {
-            discoveryMessage = p == null || !p.loggedIn()
-                    ? "لسه ما اتصلتش بالراوتر أو ما سجّلتش الدخول. افتح صفحة الراوتر وسجّل الدخول الأول، وبعدين ارجع وشغّل الاكتشاف. تقدر تصدّر التشخيص من صفحة التشخيص."
-                    : "صفحة الراوتر لسه بتحمّل أو بتسجّل الدخول. استنى لما تفتح، وبعدين شغّل الاكتشاف. تقدر تصدّر التشخيص من صفحة التشخيص.";
-            saveDiscoveryTrace(RealData.notStartedDiscovery(
-                    p == null || !p.loggedIn() ? "not_signed_in" : "router_page_loading",
-                    discoveryMessage, System.currentTimeMillis()));
-            refreshShellData();
-            refreshRouterBar();
-            return;
+        if (routerState.isStarting() || routerState.isLoading()) {
+            discoveryMessage = "صفحة الراوتر لسه بتحمّل أو بتسجّل الدخول؛ استنى لحظة وجرّب تاني.";
+            refreshShellData(); refreshRouterBar(); return;
         }
         discoveryBusy = true;
         autoRefreshRunning = automatic;
         discoveryCancel.set(false);
-        p.beginDiscovery();
-        captureRouterDom(p);
+        discoveryMessage = "جارٍ تسجيل الدخول بالبيانات المحفوظة واستكشاف صفحات الراوتر الآمنة ذاتيًا…";
+        refreshShellData(); refreshRouterBar();
+        new Thread(new Runnable() { public void run() {
+            LegacyTlsProxy p = ensureProxy();
+            boolean ok = p != null && (p.loggedIn() || loginWithSaved(p));
+            final LegacyTlsProxy fp = p;
+            runOnUiThread(new Runnable() { public void run() {
+                if (discoveryCancel.get()) {
+                    discoveryBusy = false; autoRefreshRunning = false;
+                    discoveryMessage = "اتلغى الاكتشاف.";
+                    refreshShellData(); refreshRouterBar(); return;
+                }
+                if (!ok || fp == null) {
+                    discoveryBusy = false; autoRefreshRunning = false;
+                    discoveryMessage = store != null && store.exists()
+                            ? "تعذر تسجيل الدخول الذاتي بالبيانات المحفوظة؛ افتح صفحة الراوتر للتحقق منها، وآخر قراءة صحيحة لسه معروضة."
+                            : "احفظ اسم مستخدم وكلمة مرور الراوتر من إعدادات التطبيق أولًا عشان الاكتشاف يشتغل ذاتيًا.";
+                    saveDiscoveryTrace(RealData.notStartedDiscovery("saved_login_failed",
+                            discoveryMessage, System.currentTimeMillis()));
+                    scheduleAutoRefresh(); refreshShellData(); refreshRouterBar(); return;
+                }
+                fp.beginDiscovery();
+                captureRouterDom(fp);
+            }});
+        }}).start();
     }
 
     /**
@@ -2699,11 +2817,11 @@ private void confirmClearCache() {
         bar.setPadding(dp(8), dp(8), dp(8), dp(8));
         bar.setBackgroundColor(col(R.color.card));
         TextView back = pill("رجوع", R.drawable.btn_ghost, R.color.text);
-        back.setPadding(dp(16), dp(10), dp(16), dp(10));
-        back.setOnClickListener(new View.OnClickListener() {
+        routerBackButton.setPadding(dp(16), dp(10), dp(16), dp(10));
+        routerBackButton.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { closeWePortal(); }
         });
-        bar.addView(back, new LinearLayout.LayoutParams(
+        bar.addView(routerBackButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
         TextView read = pill("قراءة الباقة", R.drawable.btn_primary, R.color.accent_ink);
         read.setPadding(dp(16), dp(10), dp(16), dp(10));
@@ -3212,6 +3330,8 @@ private void confirmClearCache() {
         scheduleAutoRefresh();
         refreshShellData();
         refreshRouterBar();
+        if (System.currentTimeMillis() - lastRouterRefreshAt > 60000L
+                && canAutoRefreshRouter()) discoverRouterData(true);
         // Returning from unknown-sources settings or the installer: refresh the card
         // only. Never launch the installer automatically on return.
         if (updateManager != null && shell != null) shell.setUpdateView(updateManager.view());

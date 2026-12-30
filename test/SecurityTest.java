@@ -192,12 +192,12 @@ public class SecurityTest {
         check(shell.contains("data.message != null") && shell.contains("قديمة — مش قراءة حالية")
                         && shell.contains("scroll.scrollTo(0, scrollY)"),
                 "account shows message, stale quota labelled, scroll preserved");
-        check(main.contains("45000L") && main.contains("canAutoRefreshRouter()")
+        check(main.contains("60000L") && main.contains("canAutoRefreshRouter()")
                         && main.contains("foreground && !routerOpen")
                         && main.contains("autoRefreshHandler.removeCallbacks(autoRefreshTick)")
                         && main.contains("autoRefreshRunning && discoveryBusy")
                         && shell.contains("تحديث الآن")
-                        && shell.contains("كل 45 ثانية")
+                        && shell.contains("كل دقيقة") && main.contains("60000L")
                         && main.contains("آخر تحديث ناجح")
                         && main.contains("آخر قراءة صحيحة لسه معروضة"),
                 "router auto-refresh is foreground-only, cancellable and keeps last good data");
@@ -233,9 +233,15 @@ public class SecurityTest {
                 "shared diagnostics file grants read and is not deleted under the target");
         check(main.contains("رجوع للوحة") && main.contains("buildRouterBar()")
                         && main.contains("routerBar.setVisibility(routerOpen ? View.VISIBLE : View.GONE)")
-                        && main.contains("back.setMinHeight(dp(48))")
+                        && main.contains("routerBackButton.setMinHeight(dp(48))") && main.contains("compact") && main.contains("onConfigurationChanged")
                         && main.contains("setContentDescription(\"رجوع للوحة التطبيق من صفحة الراوتر\")"),
                 "router page always shows a labelled 48dp exit to the shell");
+        check(main.contains("loginWithSaved") && main.contains("routerKnown")
+                        && main.contains("showWifiChangeDialog")
+                        && main.contains("الاسترجاع غير مثبت بعد")
+                        && !shell.contains("توصيات تجريبية")
+                        && !shell.contains("فحوصات تجريبية"),
+                "self-discovery identity gate, wifi rollback gate, real settings/diagnostics");
         check(main.indexOf("buildRouterBar();") > main.indexOf("root.addView(shellRoot")
                         && main.indexOf("buildRouterBar();") < main.indexOf("buildSheet();"),
                 "router bar layers above page/splash/error and below sheet/overlays");
