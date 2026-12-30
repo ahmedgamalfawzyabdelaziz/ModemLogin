@@ -60,6 +60,7 @@ export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.net.preferIPv4Stack=true
 UNIT_SUITES=(SkipTest LogTest AuditTest AuditReasonTest)
 [ -f test/SecurityTest.java ] && UNIT_SUITES+=(SecurityTest)
 [ -f test/RealDataTest.java ] && UNIT_SUITES+=(RealDataTest)
+[ -f test/UpdateTest.java ] && UNIT_SUITES+=(UpdateTest)
 
 # Mock-modem suites: "ClassName:mock -D flags". The flags are the ones each
 # suite's header comment documents; LegacyServer reads them as booleans.

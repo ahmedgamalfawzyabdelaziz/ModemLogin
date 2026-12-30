@@ -41,7 +41,17 @@ GUARDED = {('android/view/View', 'setImportantForAutofill(I)V'):
            ('android/webkit/WebSettings', 'isAlgorithmicDarkeningAllowed()Z'):
            'called only when Build.VERSION.SDK_INT >= 33 (MainActivity.setWebDarkFlag)',
            ('android/app/UiModeManager', 'setApplicationNightMode(I)V'):
-           'called only when Build.VERSION.SDK_INT >= 31 (MainActivity.applyAppNight)'}
+           'called only when Build.VERSION.SDK_INT >= 31 (MainActivity.applyAppNight)',
+           ('android/content/pm/PackageManager', 'canRequestPackageInstalls()Z'):
+           'called only when Build.VERSION.SDK_INT >= 26 (UpdateManager.canInstall)',
+           ('android/content/pm/PackageInfo', 'getLongVersionCode()J'):
+           'called only when Build.VERSION.SDK_INT >= 28 (UpdateManager version checks)',
+           ('android/content/pm/PackageInfo', 'signingInfo'):
+           'read only when Build.VERSION.SDK_INT >= 28 (UpdateManager.signerSha256)',
+           ('android/content/pm/SigningInfo', 'hasMultipleSigners()Z'):
+           'called only when Build.VERSION.SDK_INT >= 28 (UpdateManager.signerSha256)',
+           ('android/content/pm/SigningInfo', 'getApkContentsSigners()[Landroid/content/pm/Signature;'):
+           'called only when Build.VERSION.SDK_INT >= 28 (UpdateManager.signerSha256)'}
 
 
 def class_info(data):

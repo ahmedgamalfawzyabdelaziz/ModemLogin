@@ -223,6 +223,45 @@ public class SecurityTest {
         check(main.contains("recreation during a start must not leave a blank page"),
                 "recreation during router start still shows loading with a visible exit");
 
+
+        // In-app updater: no token, no silent install, verified file only, visible
+        // progress that survives navigation/recreation via process-static state.
+        String updater = new String(Files.readAllBytes(
+                new File(System.getProperty("modemlogin.root", "."), "src/com/ahmed/modemlogin/UpdaterCore.java").toPath()), StandardCharsets.UTF_8);
+        String manager = new String(Files.readAllBytes(
+                new File(System.getProperty("modemlogin.root", "."), "src/com/ahmed/modemlogin/UpdateManager.java").toPath()), StandardCharsets.UTF_8);
+        String provider = new String(Files.readAllBytes(
+                new File(System.getProperty("modemlogin.root", "."), "src/com/ahmed/modemlogin/UpdateFileProvider.java").toPath()), StandardCharsets.UTF_8);
+        String manifest = new String(Files.readAllBytes(
+                new File(System.getProperty("modemlogin.root", "."), "AndroidManifest.xml").toPath()), StandardCharsets.UTF_8);
+        check(!updater.contains("Authorization") && updater.contains("api.github.com")
+                        && updater.contains("allowedHost") && updater.contains("MAX_REDIRECTS"),
+                "updater sends no token and follows only allowlisted https redirects");
+        check(shell.contains("التحقق من التحديثات") || manager.contains("التحقق من التحديثات"),
+                "update check button is labelled in Arabic");
+        check(shell.contains("setUpdateView") && shell.contains("updateProgress")
+                        && shell.contains("renderUpdateCard"),
+                "download percent renders in place without rebuilding pages per tick");
+        check(manager.contains("EXPECTED_CERT_SHA256")
+                        && manager.contains("a86e45c2a0c0df668e284d44ba49fdbe2ae9ee50fb5930536c33787e364c8705")
+                        && manager.contains("verifyApk") && manager.contains("EXPECTED_PACKAGE")
+                        && manager.contains("archiveCode <= currentCode"),
+                "install is gated on pinned cert, package and newer versionCode");
+        check(manager.contains("canRequestPackageInstalls")
+                        && manager.contains("ACTION_MANAGE_UNKNOWN_APP_SOURCES")
+                        && main.contains("السماح بتثبيت التحديث"),
+                "unknown-sources permission is explained before opening settings");
+        check(manifest.contains("REQUEST_INSTALL_PACKAGES")
+                        && manifest.contains("com.ahmed.modemlogin.update")
+                        && provider.contains("application/vnd.android.package-archive")
+                        && provider.contains("validName"),
+                "installer provider is narrow and manifest permission is explicit");
+        check(manager.contains("maybeAutoCheck") && manager.contains("AUTO_CHECK_INTERVAL_MS")
+                        && main.contains("maybeAutoCheck()"),
+                "light throttled auto-check on open, manual check always available");
+        check(!manager.contains("startActivity") || manager.contains("FLAG_GRANT_READ_URI_PERMISSION"),
+                "installer intent grants read on the verified file only");
+
         System.out.println(bad == 0 ? "ALL SECURITY TESTS PASSED" : bad + " FAILED");
         if (bad != 0) System.exit(1);
     }

@@ -70,9 +70,16 @@ never appear in the log.
 - A speed test that runs only when tapped, a network check (router, DNS, internet), and a settings
   check that reads the router's own pages and suggests improvements. The settings check never
   changes anything on the router.
-- A redacted, shareable log includes the build line `start version 4.3.4-no-pagepack (39)`, so you can identify the installed build.
+- A redacted, shareable log includes the build line `start version 4.3.5-no-pagepack (40)`, so you can identify the installed build.
 - Modem file responses are captured and saved locally. On Android 10 and later they go to Downloads; on earlier versions they go to the app-specific Downloads folder.
-- One permission: `android.permission.INTERNET`. No storage permission, location, or accounts.
+- In-app update on the Account page: a throttled check on open plus an always-available
+  «التحقق من التحديثات» button against the public GitHub Releases of this repository (no token).
+  Downloading starts only on tap, shows real percent/speed/size, can be cancelled and resumed,
+  and the APK is offered for install only after its SHA-256, signing certificate (pinned),
+  package name and newer versionCode all verify; the system installer then opens on tap.
+  That adds `android.permission.REQUEST_INSTALL_PACKAGES`; Android still asks the user to
+  allow unknown-sources installs for this app before the first update install.
+- Permissions: `INTERNET` and `REQUEST_INSTALL_PACKAGES`. No storage permission, location, or accounts.
 
 ## How it fits together
 
@@ -87,6 +94,8 @@ PagePack                the 40 static files inside the APK
 CredentialStore         user name and password, AES/GCM under an Android Keystore key
 SettingsAudit           reads the router's status pages, suggests, never writes
 RealData                read-only snapshots, conservative parsers, GET-only discovery
+UpdaterCore             GitHub Releases parsing, allowlisted https download/resume, SHA-256
+UpdateManager           update state machine, archive verification, installer handoff
 AppLog                  redacted log, shareable from the menu
 ```
 
@@ -175,8 +184,10 @@ documents, and exits non-zero if compilation or any suite fails — including a 
 
 ## Privacy
 
-No analytics, no crash reporting, no accounts, no servers of any kind. The only network traffic is
-the app's requests to the router on the local network, through the loopback proxy. The saved login
+No analytics, no crash reporting, no accounts. Network traffic is the app's requests to the
+router on the local network through the loopback proxy, plus update checks/downloads from the
+public GitHub Releases of this repository when the user opens the app (throttled) or taps check.
+No token or account data is sent to GitHub. The saved login
 is encrypted on the phone and stays there. The log is redacted before it is written: no passwords,
 no cookie values.
 
@@ -231,6 +242,7 @@ no cookie values.
 | 4.1 | Captures modem file responses and saves them instead of letting the WebView drop them. |
 | 4.2 | Phase 1 foundation: five-page Arabic RTL shell with labelled mock data (light/dark, teal/navy), original router page behind a button; loopback proxy now requires a per-process session secret, autofill/click limited to the confirmed login form, session cookies never cached, connection pool keyed by TLS identity; frozen build (never generates a signing key, no-pagepack labelled) with CI workflow and a portable test runner. New signing key: installing 4.2 over 4.1 requires uninstalling first, which clears the saved login. |
 | 4.2.1 | Narrow experience fixes before first install: router-page failure now reopens on a clear retry card instead of a blank WebView; leaving/re-entering during load or login resumes without reloading or consuming an auto-login attempt; the demo state switcher is hidden in normal use (mock label and designed states remain); diagnostics before the router page was opened once explains that clearly in Arabic. |
+| 4.3.5 | In-app update button on the Account page with percent/speed download, cancel/resume, and SHA-256 + pinned-certificate + package + versionCode verification before the system installer opens on tap. |
 | 4.3.4 | The original router page now has an always-visible Arabic top bar: «رجوع للوحة» exits to the shell without signing out of the router or killing the proxy session, and «اكتشاف قراءة فقط» returns to the shell and starts read-only discovery once the signed-in page has settled. |
 | 4.3.3 | Static audit/diagnostics busy guards across recreation, cache-clear/save excluded during any check, and a locked single-start guard so recreation cannot launch duplicate router starts. |
 | 4.3.2 | Final QA fixes after 4.3.1: diagnostics overlay no longer restores as stuck running, audit/diagnostics/discovery/reconnect/cache-clear/save are mutually exclusive with feedback, snapshot delete removes side files before the main file so failure stays truthful, expired-renewal quota hides contradictory forecast and account labels stale reads, export double-tap guard, and proxy creation is locked against recreation races. |

@@ -120,6 +120,16 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
     private ShellUi shell;
     private View shellRoot;
+    private UpdateManager updateManager;
+    private final UpdateManager.Listener updateListener = new UpdateManager.Listener() {
+        public void onUpdateStateChanged(final UpdateManager.View view) {
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    if (shell != null) shell.setUpdateView(view);
+                }
+            });
+        }
+    };
     private View routerBar;
     private TextView routerDiscoverButton;
     private int topInset;
@@ -185,6 +195,29 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         }
         // The five-page shell is the front door. The router connection starts only when the
         // user opens the original router page; discovery reuses that signed-in session.
+        // Light update check on open (throttled inside); never downloads by itself.
+        if (updateManager != null) updateManager.maybeAutoCheck();
+    }
+
+    private void updatePrimary() {
+        if (updateManager == null) return;
+        UpdateManager.View view = updateManager.view();
+        if (view.state == UpdateManager.State.READY && !updateManager.canInstall()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("السماح بتثبيت التحديث")
+                    .setMessage("Android محتاج تسمح لـModemLogin بتثبيت التطبيقات مرة واحدة "
+                            + "عشان يقدر يفتح مثبّت التحديث المتحقق منه. "
+                            + "هنفتح إعدادات النظام، وبعد ما ترجع دوس «تثبيت» بنفسك.")
+                    .setPositiveButton("فتح الإعدادات", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface dialog, int which) {
+                            updateManager.openInstallPermissionSettings(MainActivity.this);
+                        }
+                    })
+                    .setNegativeButton("مش دلوقتي", null)
+                    .show();
+            return;
+        }
+        updateManager.primaryAction(this);
     }
 
     private int dp(float v) { return Math.round(v * density); }
@@ -362,6 +395,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             public void onDiscoverRouter() { discoverRouterData(); }
             public void onExportSnapshots() { exportSnapshots(); }
             public void onDeleteSnapshots() { confirmDeleteSnapshots(); }
+            public void onUpdatePrimary() { updatePrimary(); }
+            public void onUpdateSecondary() {
+                if (updateManager != null) updateManager.secondaryAction();
+            }
             public void onRefreshRequested(ShellUi.Page page) {
                 if (page == ShellUi.Page.HOME || page == ShellUi.Page.LANDLINE)
                     discoverRouterData();
@@ -372,6 +409,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         shellRoot = shell.root();
         root.addView(shellRoot, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        updateManager = UpdateManager.get(this);
+        shell.setUpdateView(updateManager.view());
+        updateManager.setListener(updateListener);
 
         buildRouterBar();
         buildSheet();
@@ -2327,10 +2368,14 @@ private void confirmClearCache() {
         current = this;
         refreshShellData();
         refreshRouterBar();
+        // Returning from unknown-sources settings or the installer: refresh the card
+        // only. Never launch the installer automatically on return.
+        if (updateManager != null && shell != null) shell.setUpdateView(updateManager.view());
     }
 
     @Override
     protected void onDestroy() {
+        if (updateManager != null) updateManager.clearListener(updateListener);
         checkSkipOutcome(); // the first click of a start that never got in says so in the log
         if (current == this) current = null;
         // Recreation (theme/font) keeps the signed-in proxy session; a real finish stops it.

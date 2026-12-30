@@ -75,6 +75,12 @@ public final class ShellUi {
 
         /** Delete all local snapshots (the coordinator confirms first). */
         default void onDeleteSnapshots() { }
+
+        /** Primary update action: check, download/resume, or install, by state. */
+        default void onUpdatePrimary() { }
+
+        /** Secondary update action: cancel a download, or re-check. */
+        default void onUpdateSecondary() { }
     }
 
     public enum Page { HOME, LANDLINE, DIAGNOSTICS, ROUTER, ACCOUNT }
@@ -105,6 +111,13 @@ public final class ShellUi {
     private TextView diagNote;
 
     private RealData.View data;
+    private UpdateManager.View updateView;
+    private TextView updateStatus;
+    private TextView updateDetail;
+    private ProgressBar updateProgress;
+    private TextView updateProgressText;
+    private Button updatePrimary;
+    private Button updateSecondary;
     private TextView headerChip;
     private Page currentPage = Page.HOME;
     private State state = State.CONTENT;
@@ -132,6 +145,107 @@ public final class ShellUi {
         ShellUi shell = new ShellUi(activity, listener, data);
         shell.buildRoot();
         return shell;
+    }
+
+    /**
+     * Updates only the update card views. Download ticks must never rebuild pages:
+     * that would lose scroll/focus and flicker. A full account rebuild (updateData)
+     * re-renders the same snapshot, so navigation/recreation keep the progress.
+     */
+    public void setUpdateView(UpdateManager.View view) {
+        updateView = view;
+        renderUpdateCard();
+    }
+
+    private void renderUpdateCard() {
+        if (updateView == null || updateStatus == null) return;
+        updateStatus.setText(updateView.status);
+        updateDetail.setText(updateView.detail);
+        boolean showProgress = updateView.percent != -2;
+        updateProgress.setVisibility(showProgress ? View.VISIBLE : View.GONE);
+        updateProgressText.setVisibility(showProgress ? View.VISIBLE : View.GONE);
+        if (showProgress) {
+            boolean indeterminate = updateView.percent < 0;
+            updateProgress.setIndeterminate(indeterminate);
+            if (!indeterminate) {
+                updateProgress.setMax(100);
+                updateProgress.setProgress(updateView.percent);
+            }
+            StringBuilder line = new StringBuilder();
+            if (indeterminate) line.append("الحجم الكلي غير معروف من السيرفر");
+            else line.append(ltr(updateView.percent + "%"));
+            line.append(" · ").append(ltr(UpdateManager.humanBytes(updateView.downloaded)));
+            if (updateView.total > 0) {
+                line.append(" من ").append(ltr(UpdateManager.humanBytes(updateView.total)));
+            }
+            if (updateView.speed > 0) {
+                line.append(" · ").append(ltr(UpdateManager.humanBytes(updateView.speed) + "/s"));
+            }
+            updateProgressText.setText(line.toString());
+            updateProgress.setContentDescription("تقدم تنزيل التحديث: " + line);
+        }
+        if (updateView.primaryLabel == null) {
+            updatePrimary.setVisibility(View.GONE);
+        } else {
+            updatePrimary.setVisibility(View.VISIBLE);
+            updatePrimary.setText(updateView.primaryLabel);
+            updatePrimary.setEnabled(updateView.primaryEnabled);
+            updatePrimary.setAlpha(updateView.primaryEnabled ? 1f : 0.55f);
+            updatePrimary.setContentDescription(updateView.primaryLabel);
+        }
+        if (updateView.secondaryLabel == null) {
+            updateSecondary.setVisibility(View.GONE);
+        } else {
+            updateSecondary.setVisibility(View.VISIBLE);
+            updateSecondary.setText(updateView.secondaryLabel);
+            updateSecondary.setContentDescription(updateView.secondaryLabel);
+        }
+    }
+
+    private LinearLayout updateCard() {
+        LinearLayout card = card();
+        card.addView(cardTitle("تحديث التطبيق"), matchWrap());
+        String current = updateView == null ? "غير معروف" : updateView.currentVersion;
+        card.addView(valueRow("الإصدار الحالي", current), matchWrap());
+        updateStatus = text("", 16, p.text, true);
+        LinearLayout.LayoutParams statusLp = matchWrap();
+        statusLp.topMargin = dp(8);
+        card.addView(updateStatus, statusLp);
+        updateDetail = note("");
+        LinearLayout.LayoutParams detailLp = matchWrap();
+        detailLp.topMargin = dp(4);
+        card.addView(updateDetail, detailLp);
+        updateProgress = new ProgressBar(activity, null,
+                android.R.attr.progressBarStyleHorizontal);
+        updateProgress.setMax(100);
+        LinearLayout.LayoutParams progressLp = matchWrap();
+        progressLp.topMargin = dp(12);
+        card.addView(updateProgress, progressLp);
+        updateProgressText = text("", 14, p.textDim, false);
+        updateProgressText.setTextDirection(View.TEXT_DIRECTION_RTL);
+        LinearLayout.LayoutParams progressTextLp = matchWrap();
+        progressTextLp.topMargin = dp(6);
+        card.addView(updateProgressText, progressTextLp);
+        updatePrimary = primaryButton("التحقق من التحديثات");
+        updatePrimary.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onUpdatePrimary();
+            }
+        });
+        LinearLayout.LayoutParams primaryLp = matchWrap();
+        primaryLp.topMargin = dp(12);
+        card.addView(updatePrimary, primaryLp);
+        updateSecondary = ghostButton("");
+        updateSecondary.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onUpdateSecondary();
+            }
+        });
+        LinearLayout.LayoutParams secondaryLp = matchWrap();
+        secondaryLp.topMargin = dp(8);
+        card.addView(updateSecondary, secondaryLp);
+        renderUpdateCard();
+        return card;
     }
 
     /** Re-renders the real-data pages in place, preserving page and overlay state. */
@@ -664,6 +778,8 @@ public final class ShellUi {
         page.addView(noteCard("الخطوة دي محتاجة تسجيل دخولك بنفسك في البوابة الرسمية "
                 + "وموافقة منفصلة على فحصها. مش هنخمّن رابط أو طريقة وصول، "
                 + "ومش هتتطلب كلمة مرورك في المحادثة."), spaced());
+
+        page.addView(updateCard(), spaced());
 
         LinearLayout local = card();
         local.addView(cardTitle("البيانات المحلية"), matchWrap());
