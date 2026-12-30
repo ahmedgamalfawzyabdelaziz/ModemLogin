@@ -65,7 +65,8 @@ final class SettingsAudit {
         res.visitedCount = visited.size();
         for (String v : visited) {
             if (pages.size() >= MAX_PAGES) break;
-            if (isPagePath(v)) pages.add(v);
+            String safe = RealData.safeVisitedPath(v);
+            if (safe != null && isPagePath(safe)) pages.add(safe);
         }
         LegacyTlsProxy.Page hp = proxy.readPage("/");
         String home = hp.ok() ? hp.body : null;

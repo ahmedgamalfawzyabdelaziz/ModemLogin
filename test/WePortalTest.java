@@ -45,6 +45,56 @@ public class WePortalTest {
                 RealData.parseQuotaText("المتبقي 90 جيجا\nالمستهلك 90 جيجا\nحجم الباقة 100 جيجا",
                         now, RealData.Source.WE_OFFICIAL) == null);
 
+
+        // Real WE card shape, synthetic values only: total in plan bracket, bare card numbers.
+        RealData.QuotaSnapshot card = RealData.parseQuotaText(
+                "Your Current Plan\nSynthetic Home Plan [150 GB]\n"
+                        + "Usage Overview\nHome Internet\n104 Remaining\n45 Used\n"
+                        + "Bill amount 999 EGP",
+                now, RealData.Source.WE_OFFICIAL);
+        check("WE usage card exact shape parses", card != null && card.totalGb == 150.0
+                && card.remainingGb == 104.0 && card.usedGb == 45.0
+                && card.plan != null && card.plan.contains("Synthetic Home Plan"),
+                card == null ? "null" : card.plan + " " + card.remainingGb + "+"
+                        + card.usedGb + "/" + card.totalGb);
+        check("WE card numbers without usage context rejected",
+                RealData.parseQuotaText("Your Current Plan\nSynthetic Plan [150 GB]\n"
+                        + "104 Remaining\n45 Used", now, RealData.Source.WE_OFFICIAL) == null);
+        check("WE bill EGP numbers rejected as quota",
+                RealData.parseQuotaText("Your Current Plan\nSynthetic Plan [150 GB]\n"
+                        + "Usage Overview\nHome Internet\nBill 104 EGP Remaining\n"
+                        + "Invoice 45 EGP Used", now, RealData.Source.WE_OFFICIAL) == null);
+        check("WE card inconsistent sum rejected",
+                RealData.parseQuotaText("Your Current Plan\nSynthetic Plan [150 GB]\n"
+                        + "Usage Overview\nHome Internet\n20 Remaining\n20 Used",
+                        now, RealData.Source.WE_OFFICIAL) == null);
+        RealData.QuotaSnapshot cardDecimal = RealData.parseQuotaText(
+                "Your Current Plan\nSynthetic Plan [100 GB]\nUsage Overview\n"
+                        + "74.5 Remaining\n25.5 Used",
+                now, RealData.Source.WE_OFFICIAL);
+        check("WE card decimal numbers parse", cardDecimal != null
+                && cardDecimal.remainingGb == 74.5 && cardDecimal.usedGb == 25.5,
+                cardDecimal == null ? "null" : "ok");
+
+
+        check("WE failure reason distinguishes labels present",
+                "quota_labels_present_one_value_only".equals(RealData.quotaFailureReason(
+                        "Remaining Used Current Plan [150 GB]"))
+                        && "quota_labels_not_found".equals(
+                                RealData.quotaFailureReason("Welcome")),
+                RealData.quotaFailureReason("Remaining Used Current Plan [150 GB]"));
+        RealData.QuotaSnapshot namedDate = RealData.parseQuotaText(
+                "Current plan: Synthetic\nRemaining 75 GB\nUsed 25 GB\nTotal 100 GB\n"
+                        + "Renewal date 16 Jan 2027", now, RealData.Source.WE_OFFICIAL);
+        check("WE renewal named month parses", namedDate != null
+                && namedDate.renewalAtMs != null, namedDate == null ? "null" : "ok");
+        RealData.QuotaSnapshot secondLabel = RealData.parseQuotaText(
+                "Remaining\nUsed 25 GB\nRemaining 75 GB\nTotal 100 GB",
+                now, RealData.Source.WE_OFFICIAL);
+        check("WE second remaining label used", secondLabel != null
+                && secondLabel.remainingGb == 75.0,
+                secondLabel == null ? "null" : String.valueOf(secondLabel.remainingGb));
+
         check("login detected", WePortal.looksLikeLogin("تسجيل الدخول كلمة المرور", true));
         check("captcha detected", WePortal.looksLikeCaptcha("أدخل رمز التحقق captcha"));
         check("rejected detected", WePortal.looksLikeRejectedLogin("كلمة المرور غير صحيحة"));

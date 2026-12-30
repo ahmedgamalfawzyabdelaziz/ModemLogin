@@ -574,6 +574,118 @@ public class RealDataTest {
                 && capped.trace.size() == 12
                 && capped.traceText().contains("name=/"), capped.summary);
 
+
+        // Phone export 2026-12-30 20:49 exact shape: visited .lua pages 404 session_error
+        // when query was stripped; full safe URL must be replayed, logintoken never.
+        final List<String> requested6 = new ArrayList<String>();
+        String sessionError = "<html><IF_ERRORSTR>session error</IF_ERRORSTR>"
+                + "synthetic padding synthetic padding synthetic padding</html>";
+        RealData.Discovery phone = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                requested6.add(path);
+                if (path.equals("/getpage.lua?pid=1002&nextpage=internet_dsl_interface_lua.lua"))
+                    return page(firmwareDsl);
+                if (path.equals("/getpage.lua?pid=1002&nextpage=home_wlanDevice_lua.lua"))
+                    return page(clientBlocks);
+                if (path.contains("internet_dsl_interface") || path.contains("home_wlanDevice"))
+                    return new LegacyTlsProxy.Page(404, sessionError, "HTTP 404", false, null, "html");
+                if ("/".equals(path)) return page("<html>menu</html>");
+                return new LegacyTlsProxy.Page(0, null, "empty", false);
+            }
+        }, Arrays.asList(
+                "/getpage.lua?pid=1002&nextpage=internet_dsl_interface_lua.lua&token=CANARY",
+                "/getpage.lua?pid=1002&nextpage=home_wlanDevice_lua.lua",
+                "/function_module/login_module/login_page/logintoken_lua.lua",
+                "/getpage.lua?pid=1002&nextpage=Internet_sntp_lua.lua&action=reboot"), now);
+        check("visited lua full safe URL replayed after stripped 404 shape",
+                phone.dsl != null && phone.dsl.downKbps == 24000.0
+                        && phone.devices != null && phone.devices.devices.size() == 2
+                        && requested6.toString().contains(
+                                "/getpage.lua?pid=1002&nextpage=internet_dsl_interface_lua.lua")
+                        && !requested6.toString().contains("CANARY")
+                        && !requested6.toString().contains("logintoken")
+                        && !requested6.toString().contains("reboot"),
+                requested6.toString());
+        check("phone trace query keys only, no query values",
+                phone.traceText().contains("queryKeys=pid,nextpage")
+                        && !phone.traceText().contains("pid=1002")
+                        && !phone.traceText().contains("nextpage="), phone.traceText());
+
+        // Home page shape: ~189KB, 17 DSL labels, values only in embedded JS structures.
+        StringBuilder home = new StringBuilder("<html><body><table>");
+        String[] homeLabels = {"DSL Link Information", "Link Status", "Modulation Type",
+                "Actual Rate(Up/Down)", "Attainable Rate(Up/Down)", "Noise Margin(Up/Down)",
+                "Line Attenuation(Up/Down)", "Output Power(Up/Down)", "Data Path(Up/Down)",
+                "Interleave Depth(Up/Down)", "Interleave Delay(Up/Down)", "INP(Up/Down)",
+                "Profile", "Showtime Start", "LinkEncap", "CRC Errors(Up/Down)",
+                "FEC Errors(Up/Down)"};
+        for (String label : homeLabels)
+            home.append("<tr><td>").append(label).append("</td><td></td></tr>");
+        home.append("</table><script>");
+        home.append("var dslData={linkStatus:'Up',modulationType:'VDSL2',")
+                .append("actualRate:'3100/25000 kbps',attainableRate:'17000/68000 kbps',")
+                .append("noiseMargin:'21.0/16.0 dB',lineAttenuation:'1.0/7.0 dB'};");
+        home.append("window.dslProfile='17a'; var outputPower='-2.0/11.0 dBm';");
+        home.append("var pairs=[['Data Path(Up/Down)','Fast/Fast'],")
+                .append("['CRC Errors(Up/Down)','3/5'],['FEC Errors(Up/Down)','7/9']];");
+        home.append("var el=document.getElementById('showtimeCell');")
+                .append("el.textContent='0 h 20 min 1 s';");
+        home.append("document.querySelector('.link-encap').textContent='G.993.2_Annex_K_PTM';");
+        home.append("var clients=[{name:'Synthetic Embedded Phone',ssid:'SyntheticNet',")
+                .append("ipv4:'192.168.1.80',mac:'02:00:00:00:00:80',ipv6:'fe80::80'}];");
+        home.append("</script><div id='showtimeCell'></div><div class='link-encap'></div>");
+        while (home.length() < 189000) home.append("<!-- synthetic filler -->");
+        home.append("</body></html>");
+        RealData.DslSnapshot embeddedDsl = RealData.parseDslHtml(home.toString(), now,
+                RealData.Source.ROUTER_PAGE);
+        List<RealData.LanDevice> embeddedDevices = RealData.parseDevicesHtml(home.toString());
+        RealData.EmbeddedValues embeddedCounts = RealData.extractEmbedded(home.toString());
+        check("189KB embedded home DSL parsed", home.length() >= 189000
+                && embeddedDsl.downKbps == 25000.0 && "Up".equals(embeddedDsl.linkStatus)
+                && "17a".equals(embeddedDsl.profile) && embeddedDsl.crcDown == 5,
+                embeddedDsl.downKbps + "/" + embeddedDsl.linkStatus + "/" + embeddedDsl.profile);
+        check("embedded client object parsed masked/ipv6 presence",
+                embeddedDevices.size() == 1 && embeddedDevices.get(0).ipv6Present
+                        && !embeddedDevices.get(0).maskedMac().contains("02:00"),
+                "size=" + embeddedDevices.size());
+        check("embedded mechanism counts", embeddedCounts.total() > 0
+                && embeddedCounts.objects >= 2 && embeddedCounts.arrays >= 1
+                && embeddedCounts.assignments >= 1 && embeddedCounts.elements >= 2,
+                embeddedCounts.total() + "/" + embeddedCounts.objects + "/"
+                        + embeddedCounts.arrays + "/" + embeddedCounts.assignments + "/"
+                        + embeddedCounts.elements);
+        check("embedded secret assignment excluded",
+                !RealData.visibleText("<script>var wpaPsk='CANARYSECRET';"
+                        + "var actualRate='1/2 kbps';</script>").contains("CANARYSECRET"),
+                "excluded");
+
+
+        check("encoded/action/duplicate/CRLF visited paths safe",
+                RealData.safeVisitedPath("/%72eboot.lua?pid=1") == null
+                        && "/getpage.lua?pid=1111&nextpage=internet_dsl_interface_lua.lua"
+                                .equals(RealData.safeVisitedPath(
+                                        "/getpage.lua?pid=1111&pid=2222&op=3&nextpage=internet_dsl_interface_lua.lua"))
+                        && RealData.safeVisitedPath("/getpage.lua?pid=1\r\nInjected: x") == null
+                        && RealData.safeVisitedPath(
+                                "/getpage.lua?pid=1&nextpage=../status_dsl.lua") == null,
+                "safe");
+        RealData.DslSnapshot hiddenInput = RealData.parseDslHtml(
+                "<table><tr><td>Actual Rate(Up/Down)</td>"
+                        + "<td><input type='hidden' id='Frm_ActualRate' value='3000/24000 kbps'></td></tr></table>"
+                        + "<input type='hidden' name='Frm_Logintoken' value='CANARYSECRET'>",
+                now, RealData.Source.ROUTER_PAGE);
+        check("hidden non-secret DSL input parsed, token excluded",
+                hiddenInput.downKbps == 24000.0
+                        && !RealData.visibleText("<input type='hidden' name='Frm_Logintoken' "
+                                + "value='CANARYSECRET'>").contains("CANARYSECRET"),
+                String.valueOf(hiddenInput.downKbps));
+        RealData.DslSnapshot separate = RealData.parseDslHtml(
+                "<script>var d={actualRateUp:'3000 kbps',actualRateDown:'24000 kbps',"
+                        + "noiseMarginDown:15.5};</script>", now, RealData.Source.ROUTER_PAGE);
+        check("separate embedded up/down parsed", separate.upKbps == 3000.0
+                && separate.downKbps == 24000.0 && separate.snrDownDb == 15.5,
+                separate.upKbps + "/" + separate.downKbps);
+
         // Wavy progress geometry: 0/50/100, indeterminate sentinel, wave bounds.
         check("wavy 0/50/100 clamp", WavyProgressMath.clampFraction(0f) == 0f
                 && WavyProgressMath.clampFraction(0.5f) == 0.5f

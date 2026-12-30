@@ -688,9 +688,104 @@ final class RealData {
                 if (total == null) total = ofPair[1];
             }
         }
-        QuotaSnapshot s = new QuotaSnapshot(atMs, source, labelledPlan(normalized),
+        String plan = labelledPlan(normalized);
+        if (total == null) total = planBracketGb(normalized);
+        Double[] card = usageCardPair(normalized, total);
+        if (card != null) {
+            if (remaining == null) remaining = card[0];
+            if (used == null) used = card[1];
+            if (total == null && remaining != null && used != null) total = remaining + used;
+        }
+        if (total != null && remaining != null && used != null
+                && Math.abs(remaining + used - total) > Math.max(2.0, total * 0.02)) {
+            // Rounded card values may miss the plan total by about a GB; a larger gap is a
+            // different number (bill/price) wearing a quota label, so refuse the whole reading.
+            return null;
+        }
+        QuotaSnapshot s = new QuotaSnapshot(atMs, source, plan,
                 total, used, remaining, labelledRenewal(normalized));
         return s.usable() ? s : null;
+    }
+
+    /** Specific WE failure reason for diagnostics; labels present is not "labels not found". */
+    static String quotaFailureReason(String text) {
+        if (text == null) return "quota_text_empty";
+        String low = normalizeDigits(text).toLowerCase(Locale.ROOT);
+        boolean labels = low.contains("remaining") || low.contains("used")
+                || low.contains("current plan") || low.contains("المتبقي")
+                || low.contains("المستهلك") || low.contains("الباقة الحالية");
+        if (!labels) return "quota_labels_not_found";
+        int units = 0;
+        Matcher m = NUMBER_UNIT.matcher(normalizeDigits(text));
+        while (m.find()) units++;
+        boolean cardContext = low.contains("usage overview") || low.contains("home internet");
+        if (cardContext && planBracketGb(normalizeDigits(text)) != null)
+            return "quota_card_values_inconsistent_or_missing";
+        if (units <= 1) return "quota_labels_present_one_value_only";
+        return "quota_labels_present_values_inconsistent_or_unusable";
+    }
+
+    /** Plan-card total: "[150 GB]" only in the current-plan area, never a stray bracket. */
+    private static Double planBracketGb(String text) {
+        String low = text.toLowerCase(Locale.ROOT);
+        int at = Math.max(low.indexOf("your current plan"), low.indexOf("current plan"));
+        if (at < 0) at = Math.max(low.indexOf("الباقة الحالية"), low.indexOf("اسم الباقة"));
+        if (at < 0) return null;
+        String window = text.substring(at, Math.min(text.length(), at + 220));
+        Matcher m = Pattern.compile("\\[\\s*([0-9]+(?:[.,][0-9]+)?)\\s*(GB|GiB|MB|MiB)\\s*\\]",
+                Pattern.CASE_INSENSITIVE).matcher(window);
+        if (!m.find()) return null;
+        double value = gbValue(m.group(1), m.group(2));
+        return value > 0 && value <= 100000 ? value : null;
+    }
+
+    /**
+     * Real WE card shape: "104 Remaining" / "45 Used" with no unit beside either number,
+     * inside a Usage Overview / Home Internet card. Both numbers must sit in that context,
+     * neither may carry a bill/currency marker, and their rounded sum must fit the plan total.
+     */
+    private static Double[] usageCardPair(String text, Double total) {
+        String low = text.toLowerCase(Locale.ROOT);
+        int context = -1;
+        for (String marker : new String[]{"usage overview", "home internet",
+                "نظرة عامة على الاستخدام", "الإنترنت المنزلي"}) {
+            int at = low.indexOf(marker);
+            if (at >= 0 && (context < 0 || at < context)) context = at;
+        }
+        if (context < 0) return null;
+        String segment = text.substring(context, Math.min(text.length(), context + 900));
+        String segmentLow = segment.toLowerCase(Locale.ROOT);
+        Double remaining = numberBeforeCardLabel(segment, segmentLow, "remaining", "المتبقي");
+        Double used = numberBeforeCardLabel(segment, segmentLow, "used", "المستهلك");
+        if (remaining == null || used == null) return null;
+        if (total != null && (remaining > total + 0.01 || used > total + 0.01
+                || Math.abs(remaining + used - total) > Math.max(2.0, total * 0.02))) return null;
+        return new Double[]{remaining, used};
+    }
+
+    private static Double numberBeforeCardLabel(String segment, String segmentLow,
+                                                String... labels) {
+        for (String label : labels) {
+            Matcher m = Pattern.compile(
+                    "(?<![0-9.,])([0-9]+(?:[.,][0-9]+)?)\\s*(GB|GiB|MB|MiB)?\\s+"
+                            + Pattern.quote(label) + "(?![A-Za-z])",
+                    Pattern.CASE_INSENSITIVE).matcher(segment);
+            while (m.find()) {
+                String before = segmentLow.substring(Math.max(0, m.start() - 48), m.start());
+                int afterEnd = segmentLow.indexOf('\n', m.end());
+                if (afterEnd < 0) afterEnd = segmentLow.length();
+                String after = segmentLow.substring(m.end(),
+                        Math.min(afterEnd, m.end() + 16));
+                if (before.contains("egp") || before.contains("bill") || before.contains("invoice")
+                        || before.contains("فاتورة") || before.contains("جنيه")
+                        || after.contains("egp") || after.contains("جنيه")) continue;
+                double value = m.group(2) == null
+                        ? Double.parseDouble(m.group(1).replace(',', '.'))
+                        : gbValue(m.group(1), m.group(2));
+                if (value >= 0 && value <= 100000) return value;
+            }
+        }
+        return null;
     }
 
     /** "104.82 GB من 150 GB" near a quota/remaining label: remaining of total, never a bare pair. */
@@ -722,14 +817,18 @@ final class RealData {
     }
 
     private static String labelledPlan(String text) {
-        String[] labels = { "اسم الباقة", "الباقة الحالية", "current plan", "plan name",
-                "package name", "current package" };
+        String[] labels = { "اسم الباقة", "الباقة الحالية", "your current plan", "current plan",
+                "plan name", "package name", "current package" };
         String low = text.toLowerCase(Locale.ROOT);
         for (String label : labels) {
             int at = low.indexOf(label.toLowerCase(Locale.ROOT));
             if (at < 0) continue;
             String rest = text.substring(at + label.length());
             rest = rest.replaceFirst("^[\\s:：\\-]+", "");
+            // Card layout puts the plan name on the next line under the heading.
+            while (rest.startsWith("\n") || rest.startsWith("\r")) {
+                rest = rest.substring(1).replaceFirst("^[ \\t:：\\-]+", "");
+            }
             int end = rest.length();
             for (char stop : new char[]{'\n', '\r', ';', '؛'}) {
                 int i = rest.indexOf(stop);
@@ -759,8 +858,13 @@ final class RealData {
             int at = low.indexOf(label.toLowerCase(Locale.ROOT));
             if (at < 0) continue;
             int from = at + label.length();
-            Matcher m = date.matcher(text.substring(from, Math.min(text.length(), from + 64)));
-            if (!m.find()) continue;
+            String window = text.substring(from, Math.min(text.length(), from + 64));
+            Matcher m = date.matcher(window);
+            if (!m.find()) {
+                Long named = namedMonthDate(window);
+                if (named != null) return named;
+                continue;
+            }
             try {
                 int year, month, day;
                 if (m.group(1) != null) {
@@ -784,24 +888,59 @@ final class RealData {
         return null;
     }
 
+    private static Long namedMonthDate(String window) {
+        String[] months = {"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep",
+                "oct", "nov", "dec"};
+        Matcher m = Pattern.compile("(?i)([0-9]{1,2})\\s+([A-Za-z]{3,9})\\s+(20[0-9]{2})"
+                + "|([A-Za-z]{3,9})\\s+([0-9]{1,2}),?\\s+(20[0-9]{2})").matcher(window);
+        if (!m.find()) return null;
+        String monthName = (m.group(2) != null ? m.group(2) : m.group(4))
+                .toLowerCase(Locale.ROOT);
+        int month = -1;
+        for (int i = 0; i < months.length; i++)
+            if (monthName.startsWith(months[i])) month = i;
+        if (month < 0) return null;
+        int day = Integer.parseInt(m.group(1) != null ? m.group(1) : m.group(5));
+        int year = Integer.parseInt(m.group(3) != null ? m.group(3) : m.group(6));
+        try {
+            java.util.Calendar c = java.util.Calendar.getInstance();
+            c.setLenient(false);
+            c.clear();
+            c.set(year, month, day);
+            return c.getTimeInMillis();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private static Double labelledGb(String text, String... labels) {
         String low = text.toLowerCase(Locale.ROOT);
         for (String label : labels) {
-            int at = labelIndex(low, label.toLowerCase(Locale.ROOT));
-            if (at < 0) continue;
-            int from = at + label.length();
-            int to = Math.min(text.length(), from + 80);
-            String window = text.substring(from, to);
-            String windowLow = window.toLowerCase(Locale.ROOT);
-            for (String stop : new String[]{"المتبقي", "المستهلك", "المستخدم",
-                    "حجم الباقة", "remaining", "used", "consumed", "total"}) {
-                int stopAt = window.toLowerCase(Locale.ROOT).indexOf(stop);
-                if (stopAt > 0) window = window.substring(0, stopAt);
+            String wanted = label.toLowerCase(Locale.ROOT);
+            int fromSearch = 0;
+            while (true) {
+                int at = labelIndex(low.substring(fromSearch), wanted);
+                if (at < 0) break;
+                at += fromSearch;
+                int from = at + label.length();
+                int to = Math.min(text.length(), from + 80);
+                String window = text.substring(from, to);
+                String windowLow = window.toLowerCase(Locale.ROOT);
+                for (String stop : new String[]{"المتبقي", "المستهلك", "المستخدم",
+                        "حجم الباقة", "remaining", "used", "consumed", "total"}) {
+                    int stopAt = windowLow.indexOf(stop);
+                    if (stopAt > 0) {
+                        window = window.substring(0, stopAt);
+                        windowLow = window.toLowerCase(Locale.ROOT);
+                    }
+                }
+                Matcher m = NUMBER_UNIT.matcher(window);
+                if (m.find()) {
+                    double value = gbValue(m.group(1), m.group(2));
+                    if (value >= 0) return value;
+                }
+                fromSearch = at + Math.max(1, label.length());
             }
-            Matcher m = NUMBER_UNIT.matcher(window);
-            if (!m.find()) continue;
-            double value = gbValue(m.group(1), m.group(2));
-            if (value >= 0) return value;
         }
         return null;
     }
@@ -1178,27 +1317,231 @@ final class RealData {
     }
 
     /**
-     * Values the firmware fills by script into empty cells (Transfer_meaning and friends).
-     * Without these the flattened page is labels back-to-back and every value shifts a row —
-     * exactly what the user's phone showed in 4.3.6.
+     * Values embedded in firmware script/data without executing any of it. The phone's home
+     * page carried 17 DSL labels and zero input/script values, so values may live in JS
+     * objects/arrays/assignments or element assignments rather than input cells.
      */
+    static final class EmbeddedValues {
+        final Map<String, String> byId = new LinkedHashMap<String, String>();
+        final Map<String, String> byClass = new LinkedHashMap<String, String>();
+        final List<String> lines = new ArrayList<String>();
+        int assignments;
+        int objects;
+        int arrays;
+        int elements;
+        int total() { return byId.size() + byClass.size() + lines.size(); }
+    }
+
     private static Map<String, String> scriptValues(String html) {
-        Map<String, String> out = new LinkedHashMap<String, String>();
-        String[] patterns = {
+        return extractEmbedded(html).byId;
+    }
+
+    private static String jsUnescape(String value) {
+        if (value == null) return null;
+        String out = value.replace("\\'", "'").replace("\\\"", "\"")
+                .replace("\\/", "/").replace("\\n", " ").replace("\\r", " ")
+                .replace("\\t", " ").replace("\\\\", "\\").trim();
+        out = out.replaceAll("(?is)<[^>]+>", " ").replaceAll("\\s+", " ").trim();
+        return out.length() == 0 || out.length() > 160 ? null : out;
+    }
+
+    private static String normalizeKey(String key) {
+        if (key == null) return "";
+        String k = key.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
+        if (k.startsWith("frm")) k = k.substring(3);
+        return k;
+    }
+
+    private static String dslLabelForKey(String key) {
+        String k = normalizeKey(key);
+        if (k.equals("linkstatus") || k.equals("dslstatus") || k.equals("linestatus"))
+            return "Link Status";
+        if (k.equals("modulationtype") || k.equals("modulation")) return "Modulation Type";
+        if (k.equals("actualrateup") || k.equals("upstreamrate") || k.equals("uprate"))
+            return "Upstream Rate";
+        if (k.equals("actualratedown") || k.equals("downstreamrate") || k.equals("downrate"))
+            return "Downstream Rate";
+        if (k.equals("actualrate") || k.equals("syncrate") || k.equals("linerate"))
+            return "Actual Rate(Up/Down)";
+        if (k.equals("attainablerate") || k.equals("maxrate")) return "Attainable Rate(Up/Down)";
+        if (k.equals("noisemarginup") || k.equals("snrup")) return "SNR Margin Upstream";
+        if (k.equals("noisemargindown") || k.equals("snrdown")) return "SNR Margin Downstream";
+        if (k.equals("noisemargin") || k.equals("snrmargin") || k.equals("snr"))
+            return "Noise Margin(Up/Down)";
+        if (k.equals("lineattenuation") || k.equals("attenuation"))
+            return "Line Attenuation(Up/Down)";
+        if (k.equals("outputpower") || k.equals("txpower")) return "Output Power(Up/Down)";
+        if (k.equals("datapath")) return "Data Path(Up/Down)";
+        if (k.equals("interleavedepth") || k.equals("depth")) return "Interleave Depth(Up/Down)";
+        if (k.equals("interleavedelay") || k.equals("delay")) return "Interleave Delay(Up/Down)";
+        if (k.equals("inp")) return "INP(Up/Down)";
+        if (k.equals("profile") || k.equals("dslprofile")) return "Profile";
+        if (k.equals("showtimestart") || k.equals("showtime") || k.equals("uptime"))
+            return "Showtime Start";
+        if (k.equals("linkencap") || k.equals("encapsulation")) return "LinkEncap";
+        if (k.equals("crcerrors") || k.equals("crc")) return "CRC Errors(Up/Down)";
+        if (k.equals("fecerrors") || k.equals("fec")) return "FEC Errors(Up/Down)";
+        return null;
+    }
+
+    private static void addEmbeddedLine(EmbeddedValues out, String label, String rawValue) {
+        String value = jsUnescape(rawValue);
+        if (label == null || value == null || isKnownDslLabel(value)) return;
+        String line = label + "\n" + value;
+        if (!out.lines.contains(line)) out.lines.add(line);
+    }
+
+    static EmbeddedValues extractEmbedded(String html) {
+        EmbeddedValues out = new EmbeddedValues();
+        if (html == null) return out;
+        String[] idPatterns = {
             "(?is)Transfer_meaning\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*'((?:[^'\\\\]|\\\\.)*)'\\s*\\)",
             "(?is)Transfer_meaning\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*\\)",
             "(?is)getElementById\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)\\s*\\.\\s*(?:innerHTML|innerText|textContent|value)\\s*=\\s*'((?:[^'\\\\]|\\\\.)*)'",
-            "(?is)getElementById\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)\\s*\\.\\s*(?:innerHTML|innerText|textContent|value)\\s*=\\s*\"((?:[^\"\\\\]|\\\\.)*)\""};
-        for (String pattern : patterns) {
+            "(?is)getElementById\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)\\s*\\.\\s*(?:innerHTML|innerText|textContent|value)\\s*=\\s*\"((?:[^\"\\\\]|\\\\.)*)\"",
+            "(?is)querySelector\\s*\\(\\s*['\"]#([A-Za-z0-9_\\-]+)['\"]\\s*\\)\\s*\\.\\s*(?:innerHTML|innerText|textContent|value)\\s*=\\s*'((?:[^'\\\\]|\\\\.)*)'",
+            "(?is)querySelector\\s*\\(\\s*['\"]#([A-Za-z0-9_\\-]+)['\"]\\s*\\)\\s*\\.\\s*(?:innerHTML|innerText|textContent|value)\\s*=\\s*\"((?:[^\"\\\\]|\\\\.)*)\""};
+        for (String pattern : idPatterns) {
             Matcher m = Pattern.compile(pattern).matcher(html);
             while (m.find()) {
-                String value = m.group(2).replace("\\'", "'").replace("\\\"", "\"")
-                        .replace("\\/", "/").replace("\\n", " ").replace("\\\\", "\\").trim();
-                if (value.length() > 0 && value.length() <= 200
-                        && !isSecretName(m.group(1))) out.put(m.group(1), value);
+                String value = jsUnescape(m.group(2));
+                if (value != null && !isSecretName(m.group(1))) {
+                    if (!out.byId.containsKey(m.group(1))) out.elements++;
+                    out.byId.put(m.group(1), value);
+                }
             }
         }
+        Matcher classAssign = Pattern.compile(
+                "(?is)querySelector\\s*\\(\\s*['\"]\\.([A-Za-z0-9_\\-]+)['\"]\\s*\\)\\s*\\.\\s*"
+                        + "(?:innerHTML|innerText|textContent|value)\\s*=\\s*"
+                        + "(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\")").matcher(html);
+        while (classAssign.find()) {
+            String value = jsUnescape(classAssign.group(2) != null
+                    ? classAssign.group(2) : classAssign.group(3));
+            if (value != null && !isSecretName(classAssign.group(1))) {
+                if (!out.byClass.containsKey(classAssign.group(1))) out.elements++;
+                out.byClass.put(classAssign.group(1), value);
+            }
+        }
+        // var el = document.getElementById('id'); el.textContent = 'value';
+        Map<String, String> aliases = new LinkedHashMap<String, String>();
+        Matcher alias = Pattern.compile(
+                "(?is)(?:var|let|const)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*=\\s*"
+                        + "(?:document\\.)?getElementById\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)")
+                .matcher(html);
+        while (alias.find()) aliases.put(alias.group(1), alias.group(2));
+        for (Map.Entry<String, String> e : aliases.entrySet()) {
+            Matcher m = Pattern.compile("(?is)\\b" + Pattern.quote(e.getKey())
+                    + "\\s*\\.\\s*(?:innerHTML|innerText|textContent|value)\\s*=\\s*"
+                    + "(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\")").matcher(html);
+            while (m.find()) {
+                String value = jsUnescape(m.group(1) != null ? m.group(1) : m.group(2));
+                if (value != null && !isSecretName(e.getValue())) {
+                    if (!out.byId.containsKey(e.getValue())) out.elements++;
+                    out.byId.put(e.getValue(), value);
+                }
+            }
+        }
+        // Client objects first: synthesize bounded Client-N blocks, IPv6 presence only later.
+        Matcher objects = Pattern.compile("(?is)\\{([^{}]{1,1200})\\}").matcher(html);
+        int clientNo = 0;
+        while (objects.find()) {
+            String body = objects.group(1);
+            Map<String, String> fields = keyValues(body);
+            boolean hasDsl = false;
+            for (String key : fields.keySet()) if (dslLabelForKey(key) != null) hasDsl = true;
+            String mac = firstField(fields, "mac", "macaddress");
+            String ip = firstField(fields, "ipv4", "ipv4address", "ip", "ipaddress");
+            String name = firstField(fields, "name", "hostname", "devicename");
+            String ssid = firstField(fields, "ssid");
+            String ipv6 = firstField(fields, "ipv6", "ipv6address");
+            if ((mac != null && MAC.matcher(mac).find())
+                    || (ip != null && IPV4.matcher(ip).find() && (name != null || ssid != null))) {
+                out.objects++;
+                clientNo++;
+                StringBuilder block = new StringBuilder();
+                block.append("WLAN Client Status\nClient-").append(clientNo).append('\n');
+                if (ssid != null) block.append("SSID\n").append(ssid).append('\n');
+                if (name != null) block.append("Name\n").append(name).append('\n');
+                if (ip != null) block.append("IPv4 Address\n").append(ip).append('\n');
+                if (mac != null) block.append("MAC Address\n").append(mac).append('\n');
+                if (ipv6 != null) block.append("IPv6 Address\n").append(ipv6).append('\n');
+                String line = block.toString().trim();
+                if (!out.lines.contains(line)) out.lines.add(line);
+                continue;
+            }
+            if (hasDsl) {
+                out.objects++;
+                for (Map.Entry<String, String> e : fields.entrySet())
+                    addEmbeddedLine(out, dslLabelForKey(e.getKey()), e.getValue());
+            }
+            String label = firstField(fields, "label", "title", "key");
+            String value = firstField(fields, "value", "text", "data");
+            if (label != null && value != null) {
+                String dslLabel = dslLabelForKey(label);
+                if (dslLabel == null && isKnownDslLabel(label)) dslLabel = label.trim();
+                if (dslLabel != null) { out.objects++; addEmbeddedLine(out, dslLabel, value); }
+            }
+        }
+        // Assignments: var actualRate = '3000/24000 kbps'; window.dsl.profile = '17a';
+        Matcher assigns = Pattern.compile(
+                "(?is)(?:var|let|const|window\\.|[A-Za-z_$][A-Za-z0-9_$]*\\.)?\\s*"
+                        + "([A-Za-z_$][A-Za-z0-9_$]*)\\s*=\\s*"
+                        + "(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\"|(-?[0-9]+(?:\\.[0-9]+)?))")
+                .matcher(html);
+        while (assigns.find()) {
+            String label = dslLabelForKey(assigns.group(1));
+            if (label == null || isSecretName(assigns.group(1))) continue;
+            String value = assigns.group(2) != null ? assigns.group(2)
+                    : assigns.group(3) != null ? assigns.group(3) : assigns.group(4);
+            int before = out.lines.size();
+            addEmbeddedLine(out, label, value);
+            if (out.lines.size() > before) out.assignments++;
+        }
+        // Pair arrays: ['Link Status','Up'] or ['actualRate','3000/24000 kbps'].
+        Matcher pairs = Pattern.compile(
+                "(?is)\\[\\s*(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\")\\s*,\\s*"
+                        + "(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\"|(-?[0-9]+(?:\\.[0-9]+)?))\\s*\\]")
+                .matcher(html);
+        while (pairs.find()) {
+            String key = pairs.group(1) != null ? pairs.group(1) : pairs.group(2);
+            String value = pairs.group(3) != null ? pairs.group(3)
+                    : pairs.group(4) != null ? pairs.group(4) : pairs.group(5);
+            String label = dslLabelForKey(key);
+            if (label == null && isKnownDslLabel(key)) label = key.trim();
+            if (label == null || isSecretName(key)) continue;
+            int before = out.lines.size();
+            addEmbeddedLine(out, label, value);
+            if (out.lines.size() > before) out.arrays++;
+        }
         return out;
+    }
+
+    private static Map<String, String> keyValues(String body) {
+        Map<String, String> fields = new LinkedHashMap<String, String>();
+        Matcher m = Pattern.compile(
+                "(?is)(?:^|[,;])\\s*(?:'([A-Za-z0-9_\\- ]+)'|\"([A-Za-z0-9_\\- ]+)\""
+                        + "|([A-Za-z_$][A-Za-z0-9_$]*))\\s*:\\s*"
+                        + "(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\""
+                        + "|(-?[0-9]+(?:\\.[0-9]+)?))").matcher(body);
+        while (m.find()) {
+            String key = m.group(1) != null ? m.group(1)
+                    : m.group(2) != null ? m.group(2) : m.group(3);
+            String value = m.group(4) != null ? m.group(4)
+                    : m.group(5) != null ? m.group(5) : m.group(6);
+            String clean = jsUnescape(value);
+            if (key != null && clean != null && !isSecretName(key))
+                fields.put(normalizeKey(key), clean);
+        }
+        return fields;
+    }
+
+    private static String firstField(Map<String, String> fields, String... keys) {
+        for (String key : keys) {
+            String value = fields.get(normalizeKey(key));
+            if (value != null) return value;
+        }
+        return null;
     }
 
     private static boolean isSecretName(String name) {
@@ -1218,9 +1561,9 @@ final class RealData {
         return m.group(1) != null ? m.group(1) : m.group(2) != null ? m.group(2) : m.group(3);
     }
 
-    /** Put input/script values back into the markup so flattening keeps label/value pairing. */
+    /** Put input/embedded values back into the markup so flattening keeps label/value pairing. */
     private static String htmlWithValues(String html) {
-        Map<String, String> script = scriptValues(html);
+        EmbeddedValues embedded = extractEmbedded(html);
         String out = html;
         Matcher inputs = Pattern.compile("(?is)<input\\b[^>]*>").matcher(out);
         StringBuffer sb = new StringBuffer();
@@ -1228,15 +1571,14 @@ final class RealData {
             String tag = inputs.group();
             String type = attrValue(tag, "type");
             String replacement = " ";
-            if (type == null || !(type.equalsIgnoreCase("hidden")
-                    || type.equalsIgnoreCase("password") || type.equalsIgnoreCase("button")
+            if (type == null || !(type.equalsIgnoreCase("password") || type.equalsIgnoreCase("button")
                     || type.equalsIgnoreCase("submit") || type.equalsIgnoreCase("checkbox")
                     || type.equalsIgnoreCase("radio") || type.equalsIgnoreCase("file"))) {
                 String value = attrValue(tag, "value");
                 String id = attrValue(tag, "id");
                 if (isSecretName(id) || isSecretName(attrValue(tag, "name"))) value = null;
                 if ((value == null || value.trim().length() == 0) && id != null)
-                    value = script.get(id);
+                    value = embedded.byId.get(id);
                 if (value != null && value.trim().length() > 0)
                     replacement = "\n" + value.trim() + "\n";
             }
@@ -1244,19 +1586,31 @@ final class RealData {
         }
         inputs.appendTail(sb);
         out = sb.toString();
-        if (!script.isEmpty()) {
+        if (!embedded.byId.isEmpty() || !embedded.byClass.isEmpty()) {
             Matcher cells = Pattern.compile(
-                    "(?is)<(td|th|div|span|p)\\b[^>]*\\bid\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')[^>]*>\\s*</\\1>")
-                    .matcher(out);
+                    "(?is)<(td|th|div|span|p)\\b([^>]*)>\\s*</\\1>").matcher(out);
             sb = new StringBuffer();
             while (cells.find()) {
-                String id = cells.group(2) != null ? cells.group(2) : cells.group(3);
-                String value = script.get(id);
+                String attrs = cells.group(2);
+                String id = attrValue(attrs, "id");
+                String cls = attrValue(attrs, "class");
+                String value = id == null ? null : embedded.byId.get(id);
+                if (value == null && cls != null) {
+                    for (String one : cls.trim().split("\\s+")) {
+                        value = embedded.byClass.get(one);
+                        if (value != null) break;
+                    }
+                }
                 cells.appendReplacement(sb, Matcher.quoteReplacement(
                         value == null ? cells.group() : "\n" + value + "\n"));
             }
             cells.appendTail(sb);
             out = sb.toString();
+        }
+        if (!embedded.lines.isEmpty()) {
+            StringBuilder extra = new StringBuilder("\n");
+            for (String line : embedded.lines) extra.append(line).append('\n');
+            out = out + extra.toString();
         }
         return out;
     }
@@ -1323,6 +1677,13 @@ final class RealData {
         boolean dslDownPresent;
         int inputValues;
         int scriptValues;
+        int embeddedValues;
+        int jsAssignments;
+        int jsObjects;
+        int jsArrays;
+        int elementValues;
+        String queryKeys = "none";
+        String sessionErrorReason = "none";
         int clientBlocks;
         int devicesParsed;
         int linkCandidates;
@@ -1393,6 +1754,13 @@ final class RealData {
                         .append(" dslDown=").append(p.dslDownPresent)
                         .append(" inputValues=").append(p.inputValues)
                         .append(" scriptValues=").append(p.scriptValues)
+                        .append(" embeddedValues=").append(p.embeddedValues)
+                        .append(" jsAssignments=").append(p.jsAssignments)
+                        .append(" jsObjects=").append(p.jsObjects)
+                        .append(" jsArrays=").append(p.jsArrays)
+                        .append(" elementValues=").append(p.elementValues)
+                        .append(" queryKeys=").append(p.queryKeys)
+                        .append(" sessionErrorReason=").append(p.sessionErrorReason)
                         .append(" clientBlocks=").append(p.clientBlocks)
                         .append(" devicesParsed=").append(p.devicesParsed)
                         .append(" linkCandidates=").append(p.linkCandidates)
@@ -1538,6 +1906,7 @@ final class RealData {
                 trace.label = safeTraceLabel(entry.label);
                 trace.depth = entry.depth;
                 trace.score = entry.score;
+                trace.queryKeys = preservedQueryKeys(path);
                 result.trace.add(trace);
                 if (progress != null) progress.onPage(trace.friendly, done, queue.size() + 1);
                 LegacyTlsProxy.Page page = null;
@@ -1688,7 +2057,18 @@ final class RealData {
 
     private static String unreadableReason(LegacyTlsProxy.Page page, PageTrace trace) {
         if (page == null) return "reader returned no page";
-        if (trace.sessionError) return "router returned a session error document";
+        if (trace.sessionError) {
+            trace.sessionErrorReason = page.status == 404
+                    ? "http404_not_found_session_error_document_queryKeys_" + trace.queryKeys
+                    : "http" + page.status + "_session_error_document_queryKeys_"
+                            + trace.queryKeys;
+            return page.status == 404
+                    ? "router returned HTTP 404 with a session-error document; path/query "
+                            + "routing failed, not proof the session dropped (preserved query "
+                            + "keys: " + trace.queryKeys + ")"
+                    : "router returned a session error document (HTTP " + page.status
+                            + ", preserved query keys: " + trace.queryKeys + ")";
+        }
         if (page.status != 0 && page.status != 200) return "HTTP " + page.status;
         if (page.body == null || page.body.length() == 0) return "empty response body";
         String why = page.why == null ? "" : page.why.toLowerCase(Locale.ROOT);
@@ -1714,13 +2094,18 @@ final class RealData {
         for (String label : labels) if (text.contains(label)) found.add(label);
         // Up/Down spelling variants are one firmware label, not two.
         trace.dslLabels = found.size();
-        trace.scriptValues = scriptValues(html).size();
+        EmbeddedValues embedded = extractEmbedded(html);
+        trace.scriptValues = embedded.byId.size() + embedded.byClass.size();
+        trace.embeddedValues = embedded.total();
+        trace.jsAssignments = embedded.assignments;
+        trace.jsObjects = embedded.objects;
+        trace.jsArrays = embedded.arrays;
+        trace.elementValues = embedded.elements;
         Matcher inputs = Pattern.compile("(?is)<input\\b[^>]*>").matcher(html);
         while (inputs.find()) {
             String tag = inputs.group();
             String type = attrValue(tag, "type");
-            if (type != null && (type.equalsIgnoreCase("hidden")
-                    || type.equalsIgnoreCase("password") || type.equalsIgnoreCase("button")
+            if (type != null && (type.equalsIgnoreCase("password") || type.equalsIgnoreCase("button")
                     || type.equalsIgnoreCase("submit") || type.equalsIgnoreCase("checkbox")
                     || type.equalsIgnoreCase("radio") || type.equalsIgnoreCase("file"))) continue;
             if (isSecretName(attrValue(tag, "id")) || isSecretName(attrValue(tag, "name")))
@@ -1742,7 +2127,8 @@ final class RealData {
         if (trace.devicesParsed > 0) return "devices parsed; no DSL fields on this page";
         if (trace.dslLabels > 0)
             return "DSL labels present but no usable values extracted (inputValues="
-                    + trace.inputValues + ", scriptValues=" + trace.scriptValues + ")";
+                    + trace.inputValues + ", scriptValues=" + trace.scriptValues
+                    + ", embeddedValues=" + trace.embeddedValues + ")";
         if (trace.clientBlocks > 0)
             return "client blocks present but no usable device identity extracted";
         return "readable page with no known DSL labels or client blocks (menu/shell/fallback page)";
@@ -1751,14 +2137,15 @@ final class RealData {
     private static String discoverySummary(Discovery result, DslSnapshot bestDsl, int deviceCount) {
         int read = 0, timeouts = 0, http = 0, network = 0, session = 0;
         int labelPages = 0, maxLabels = 0, maxFields = 0, blocks = 0, safeLinks = 0;
-        int inputValues = 0, scriptValues = 0;
+        int inputValues = 0, scriptValues = 0, embeddedValues = 0;
+        int jsAssignments = 0, jsObjects = 0, jsArrays = 0, elementValues = 0;
         for (PageTrace p : result.trace) {
             if ("read".equals(p.outcome)) read++;
             if ("timeout".equals(p.outcome)) timeouts++;
             if (p.httpStatus != 0 && p.httpStatus != 200) http++;
             if ("no_response".equals(p.outcome) || "reader_error".equals(p.outcome)
                     || (p.httpStatus == 0 && "unreadable".equals(p.outcome))) network++;
-            if (p.loginDocument || p.sessionError) session++;
+            if (p.loginDocument || (p.sessionError && p.httpStatus != 404)) session++;
             if (p.dslLabels > 0) labelPages++;
             maxLabels = Math.max(maxLabels, p.dslLabels);
             maxFields = Math.max(maxFields, p.dslFields);
@@ -1766,6 +2153,11 @@ final class RealData {
             safeLinks += p.safeLinks;
             inputValues += p.inputValues;
             scriptValues += p.scriptValues;
+            embeddedValues += p.embeddedValues;
+            jsAssignments += p.jsAssignments;
+            jsObjects += p.jsObjects;
+            jsArrays += p.jsArrays;
+            elementValues += p.elementValues;
         }
         String base = "attempted=" + result.trace.size() + " read=" + read
                 + " timeouts=" + timeouts + " httpFailures=" + http
@@ -1773,7 +2165,9 @@ final class RealData {
                 + " dslLabelPages=" + labelPages + " maxDslLabels=" + maxLabels
                 + " maxDslFields=" + maxFields + " clientBlocks=" + blocks
                 + " safeLinksFound=" + safeLinks + " inputValues=" + inputValues
-                + " scriptValues=" + scriptValues + "; ";
+                + " scriptValues=" + scriptValues + " embeddedValues=" + embeddedValues
+                + " jsAssignments=" + jsAssignments + " jsObjects=" + jsObjects
+                + " jsArrays=" + jsArrays + " elementValues=" + elementValues + "; ";
         if (result.sessionDropped) return base + "session dropped, partial data discarded";
         if (result.cancelled) return base + "cancelled before the queue finished";
         if (bestDsl != null && bestDsl.downKbps != null && deviceCount > 0)
@@ -1993,13 +2387,17 @@ final class RealData {
 
     private static String safePagePath(String href, String label, boolean allowOpaqueVisited) {
         if (href == null) return null;
-        String value = href.trim();
+        String value = href.trim().replace("&amp;", "&");
         String low = value.toLowerCase(Locale.ROOT);
-        if (value.length() == 0 || low.startsWith("http:") || low.startsWith("https:")
-                || low.startsWith("//") || low.startsWith("javascript:")
-                || low.startsWith("mailto:") || low.startsWith("#")) return null;
+        if (value.length() == 0 || value.length() > 512 || value.indexOf('%') >= 0
+                || value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0
+                || value.indexOf(' ') >= 0 || low.startsWith("http:")
+                || low.startsWith("https:") || low.startsWith("//")
+                || low.startsWith("javascript:") || low.startsWith("mailto:")
+                || low.startsWith("#")) return null;
         String hay = (value + " " + (label == null ? "" : label)).toLowerCase(Locale.ROOT);
-        if (isActionName(hay)) return null;
+        if (isActionName(hay) || hay.contains("logintoken") || hay.contains("login_token"))
+            return null;
         boolean status = hay.contains("internet") || hay.contains("local network")
                 || hay.contains("dsl") || hay.contains("wlan") || hay.contains("client")
                 || hay.contains("status") || hay.contains("_lan") || hay.contains("lan_")
@@ -2009,26 +2407,91 @@ final class RealData {
         String query = "";
         int q = path.indexOf('?');
         if (q >= 0) { query = path.substring(q + 1); path = path.substring(0, q); }
-        String name = null;
-        Matcher next = Pattern.compile("(?i)(?:^|&)nextpage=([A-Za-z0-9_\\-]+\\.(?:gch|lua|html?))(?:&|$)")
-                .matcher(query);
-        if (next.find()) name = next.group(1);
-        else {
-            Matcher file = Pattern.compile("(?i)([A-Za-z0-9_\\-]+\\.(?:gch|lua|html?))$")
-                    .matcher(path);
-            if (file.find()) name = file.group(1);
+        if (!path.startsWith("/")) path = "/" + path;
+        if (path.contains("..") || path.contains("\\") || path.contains("//")) return null;
+        Matcher file = Pattern.compile("(?i)^/[A-Za-z0-9_\\-/]+\\.([a-z0-9]+)$").matcher(path);
+        if (!file.matches()) return null;
+        String ext = file.group(1).toLowerCase(Locale.ROOT);
+        if (!(ext.equals("gch") || ext.equals("lua") || ext.equals("html")
+                || ext.equals("htm"))) return null;
+        String base = path.substring(path.lastIndexOf('/') + 1);
+        if (isActionName(base.toLowerCase(Locale.ROOT))) return null;
+        // Preserve only the non-secret parameters this firmware needs to route a status page.
+        // The phone export proved dropping them turns real visited pages into 404
+        // session_error documents; token/action/unknown parameters still never replay.
+        List<String> kept = new ArrayList<String>();
+        Set<String> seenKeys = new LinkedHashSet<String>();
+        String nextpage = null;
+        if (query.length() > 0) {
+            for (String pair : query.split("&")) {
+                if (pair.length() == 0) continue;
+                int eq = pair.indexOf('=');
+                String key = (eq >= 0 ? pair.substring(0, eq) : pair).trim();
+                String val = eq >= 0 ? pair.substring(eq + 1).trim() : "";
+                String keyLow = key.toLowerCase(Locale.ROOT);
+                if (!seenKeys.add(keyLow)) continue;
+                if (isSecretName(keyLow) || isActionName(keyLow)
+                        || keyLow.contains("token") || keyLow.contains("session")
+                        || keyLow.contains("cookie") || keyLow.contains("auth")) continue;
+                boolean numericKey = keyLow.equals("pid") || keyLow.equals("id")
+                        || keyLow.equals("index") || keyLow.equals("tab")
+                        || keyLow.equals("menu") || keyLow.equals("submenu");
+                boolean pageKey = keyLow.equals("nextpage") || keyLow.equals("page")
+                        || keyLow.equals("subpage");
+                boolean wordKey = keyLow.equals("lang") || keyLow.equals("language")
+                        || keyLow.equals("type") || keyLow.equals("mode");
+                if (numericKey && val.matches("[0-9]{1,8}")) {
+                    kept.add(keyLow + "=" + val);
+                } else if (pageKey && val.matches("[A-Za-z0-9_\\-]{1,80}\\.(gch|lua|html?)")
+                        && !isActionName(val.toLowerCase(Locale.ROOT))
+                        && !val.toLowerCase(Locale.ROOT).contains("logintoken")) {
+                    kept.add(keyLow + "=" + val);
+                    if (keyLow.equals("nextpage")) nextpage = val;
+                } else if (pageKey) {
+                    return null;
+                } else if (wordKey && val.matches("[A-Za-z0-9_\\-]{1,24}")
+                        && !isActionName(val.toLowerCase(Locale.ROOT))) {
+                    kept.add(keyLow + "=" + val);
+                }
+                // Every other parameter is dropped, never replayed.
+            }
         }
-        if (name == null) return null;
-        String nameLow = name.toLowerCase(Locale.ROOT);
-        if (isActionName(nameLow)) return null;
-        if (nameLow.endsWith(".gch")) {
-            String pid = "1002";
-            Matcher pidMatcher = Pattern.compile("(?i)(?:^|&)pid=([0-9]{1,8})(?:&|$)")
-                    .matcher(query);
-            if (pidMatcher.find()) pid = pidMatcher.group(1);
-            return "/getpage.gch?pid=" + pid + "&nextpage=" + name;
+        String effective = nextpage != null ? nextpage : base;
+        if (isActionName(effective.toLowerCase(Locale.ROOT))
+                || effective.toLowerCase(Locale.ROOT).contains("logintoken")) return null;
+        if (!status && !allowOpaqueVisited) return null;
+        StringBuilder out = new StringBuilder(path);
+        if (!kept.isEmpty()) {
+            out.append('?');
+            for (int i = 0; i < kept.size(); i++) {
+                if (i > 0) out.append('&');
+                out.append(kept.get(i));
+            }
         }
-        return "/" + name;
+        return out.toString();
+    }
+
+    /** Names of preserved allowlisted query keys only; values never enter a trace. */
+    static String preservedQueryKeys(String path) {
+        if (path == null) return "none";
+        int q = path.indexOf('?');
+        if (q < 0) return "none";
+        List<String> keys = new ArrayList<String>();
+        for (String pair : path.substring(q + 1).split("&")) {
+            int eq = pair.indexOf('=');
+            String key = (eq >= 0 ? pair.substring(0, eq) : pair).toLowerCase(Locale.ROOT);
+            if (key.matches("[a-z]{1,16}")) keys.add(key);
+        }
+        return keys.isEmpty() ? "none" : join(keys, ",");
+    }
+
+    private static String join(List<String> values, String sep) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) out.append(sep);
+            out.append(values.get(i));
+        }
+        return out.toString();
     }
 
     private static boolean isActionName(String low) {

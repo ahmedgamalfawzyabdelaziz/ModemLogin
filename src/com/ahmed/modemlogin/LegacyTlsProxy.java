@@ -503,6 +503,8 @@ public class LegacyTlsProxy {
 
     public void stop() {
         running = false;
+        synchronized (visitedPages) { visitedPages.clear(); }
+        synchronized (discoveryCookies) { discoveryCookies.clear(); }
         clearPool();
         try { if (server != null) server.close(); } catch (IOException ignored) { }
     }
@@ -795,7 +797,18 @@ public class LegacyTlsProxy {
                 String ct = r.header("Content-Type");
                 if (ct != null && ct.toLowerCase(Locale.ROOT).indexOf("html") >= 0) {
                     String pp = targetPath(rl[1]);
-                    synchronized (visitedPages) { visitedPages.add(pp); }
+                    String safeVisited = RealData.safeVisitedPath(pp);
+                    if (safeVisited != null) {
+                        synchronized (visitedPages) {
+                            visitedPages.remove(safeVisited);
+                            visitedPages.add(safeVisited);
+                            while (visitedPages.size() > 32) {
+                                java.util.Iterator<String> it = visitedPages.iterator();
+                                it.next();
+                                it.remove();
+                            }
+                        }
+                    }
                     boolean loginPath = pp.equals("/") || pp.toLowerCase(Locale.ROOT).indexOf("login") >= 0;
                     if (loginPath && looksLikeLoginPage(r)) {
                         // The confirmed login form at the login path is the one page worth keeping,
@@ -803,6 +816,8 @@ public class LegacyTlsProxy {
                         // sanitized before disk, so no Set-Cookie is stored with it.
                         diskPut("p:" + pp, r);
                         loggedInThisRun = false; // the session is gone: the cached login page is good again
+                        synchronized (visitedPages) { visitedPages.clear(); }
+                        synchronized (discoveryCookies) { discoveryCookies.clear(); }
                     } else {
                         // Anything else -- the page behind the login, a settings page with a
                         // password field, a session answer -- is never cached as a login page.
@@ -898,7 +913,7 @@ public class LegacyTlsProxy {
             // Names only, never values. This one line is how the next log says which request in the
             // start hands the modem's session out, which is the question the 3.7 log could not answer.
             if (setNames.length() > 0)
-                AppLog.i("jar", "modem set " + setNames + " on " + method + " " + path);
+                AppLog.i("jar", "modem set " + setNames + " on " + method + " " + pathOf(path));
             if (withSession && preserveSession) {
                 synchronized (discoveryCookies) {
                     discoveryCookies.clear();

@@ -2763,7 +2763,7 @@ private void confirmClearCache() {
         boolean login = WePortal.looksLikeLogin(text, hasPassword);
         String reason = captcha ? "captcha_or_2fa_needs_user"
                 : rejected ? "login_rejected"
-                : login ? "login_page_no_quota" : "quota_labels_not_found";
+                : login ? "login_page_no_quota" : RealData.quotaFailureReason(text);
         if (weTrace != null) weTrace.save(WePortal.structureTrace(url, text, null, reason, now));
         if (captcha) {
             if (weStatus != null) weStatus.setText(
