@@ -151,7 +151,8 @@ public class LegacyTlsProxy {
     private volatile boolean running;
     private volatile String hint;
     /** Cookies the modem has handed out, so a read-only page fetch is as authenticated as the page. */
-    private final java.util.Map<String, String> sessionCookies = new java.util.LinkedHashMap<String, String>();
+    private final java.util.Map<String, String> sessionCookies =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, String>());
 
     // Loopback is not a trust boundary on Android: another app can find this port. A per-process
     // secret, known only to this app's WebView (cookie) and its own fetches (header), gates handle().
@@ -395,12 +396,24 @@ public class LegacyTlsProxy {
     }
 
     /**
+     * Discovery read: carries the signed-in session but never writes response cookies back over
+     * it, so a status page cannot corrupt the live WebView session.
+     */
+    public Page readPageDiscovery(String path) {
+        return readPage(path, true, true);
+    }
+
+    /**
      * The same read, optionally with no cookie at all. A sessionless read asks the question a browser
      * that has never logged in asks, and that is the only answer worth trusting as the login page: with
      * the session cookies the modem answers with the page behind the login, which on this firmware also
      * carries a password field.
      */
     Page readPage(String path, boolean withSession) {
+        return readPage(path, withSession, false);
+    }
+
+    private Page readPage(String path, boolean withSession, boolean preserveSession) {
         List<String[]> h = new ArrayList<String[]>();
         h.add(new String[] { "User-Agent", userAgent });
         h.add(new String[] { "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" });
@@ -409,7 +422,7 @@ public class LegacyTlsProxy {
         try {
             // Its own connection on purpose: the prefetch must not depend on a pooled socket that
             // the modem may already have dropped, and it must not take one from the page either.
-            Resp r = fetchFollowing("GET", path, h, new byte[0], false, withSession);
+            Resp r = fetchFollowing("GET", path, h, new byte[0], false, withSession, preserveSession);
             String body = r.body.length > 0 ? new String(r.body, StandardCharsets.ISO_8859_1) : null;
             Map<String, String> set = new LinkedHashMap<String, String>();
             for (String[] hh : r.headers) {
@@ -803,14 +816,25 @@ public class LegacyTlsProxy {
 
     private Resp fetchFollowing(String method, String target, List<String[]> headers, byte[] body,
                                 boolean pooled, boolean withSession) throws ProxyException {
+        return fetchFollowing(method, target, headers, body, pooled, withSession, false);
+    }
+
+    private Resp fetchFollowing(String method, String target, List<String[]> headers, byte[] body,
+                                boolean pooled, boolean withSession,
+                                boolean preserveSession) throws ProxyException {
         boolean tls = !plainMode;
         int port = tls ? tlsPort : plainPort;
         String path = target;
         Set<String> seen = new HashSet<String>();
         List<String> cookiesOut = new ArrayList<String>();
-        Map<String, String> jar = withSession
-                ? new LinkedHashMap<String, String>(sessionCookies)
-                : new LinkedHashMap<String, String>();
+        Map<String, String> jar;
+        if (withSession) {
+            synchronized (sessionCookies) {
+                jar = new LinkedHashMap<String, String>(sessionCookies);
+            }
+        } else {
+            jar = new LinkedHashMap<String, String>();
+        }
         for (int hop = 0; ; hop++) {
             String key = (tls ? "https" : "http") + "://" + host + ":" + port + " " + method + " " + path;
             if (!seen.add(key) || hop > MAX_HOPS) throw new ProxyException(ERR_LOOP, null);
@@ -836,7 +860,7 @@ public class LegacyTlsProxy {
                 AppLog.i("jar", "modem set " + setNames + " on " + method + " " + path);
             if (!redirect) {
                 // A sessionless read learns nothing: its cookies are not the session's.
-                if (withSession) sessionCookies.putAll(jar);
+                if (withSession && !preserveSession) sessionCookies.putAll(jar);
                 r.remove("set-cookie");
                 for (String c : cookiesOut) r.headers.add(new String[] { "Set-Cookie", c });
                 return r;

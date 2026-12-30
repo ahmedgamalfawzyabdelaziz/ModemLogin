@@ -25,9 +25,10 @@ import android.widget.TextView;
  * The new five-page shell (home, landline, diagnostics, router settings, account), built entirely
  * in code with plain Android Views: no dependencies, no R references, Java 8, min API 24.
  *
- * <p>Everything shown is synthetic mock data and is labelled «بيانات تجريبية» on every page.
- * There is no WE/DSL parsing, no network access, no account data and no auto-fix here; the only
- * way out is {@link Listener}. The 150 GB plan shape is illustrative only.
+ * <p>Home, Landline and Account render {@link RealData.View}: a null snapshot is shown as
+ * «لسه ما اتصلتش» / «غير متاح», never replaced by mock numbers. Diagnostics and Router Settings
+ * still carry labelled mock examples until their real flows are wired. No network access or
+ * auto-fix lives here; the only way out is {@link Listener}.
  *
  * <p>Integration for the coordinator:
  * <pre>
@@ -65,6 +66,15 @@ public final class ShellUi {
 
         /** The user asked to refresh a page (refresh/retry buttons). */
         default void onRefreshRequested(Page page) { }
+
+        /** Read-only router discovery (GET pages only, after the user signed in). */
+        default void onDiscoverRouter() { }
+
+        /** Share the redacted snapshot export. */
+        default void onExportSnapshots() { }
+
+        /** Delete all local snapshots (the coordinator confirms first). */
+        default void onDeleteSnapshots() { }
     }
 
     public enum Page { HOME, LANDLINE, DIAGNOSTICS, ROUTER, ACCOUNT }
@@ -94,14 +104,18 @@ public final class ShellUi {
     private FrameLayout overlay;
     private TextView diagNote;
 
+    private RealData.View data;
+    private TextView headerChip;
     private Page currentPage = Page.HOME;
     private State state = State.CONTENT;
     private boolean mockAutoResolve = true;
     private int refreshGeneration;
 
-    private ShellUi(Activity activity, Listener listener) {
+    private ShellUi(Activity activity, Listener listener, RealData.View data) {
         this.activity = activity;
         this.listener = listener;
+        this.data = data == null
+                ? new RealData.View(null, null, null, null, null, 0) : data;
         this.density = activity.getResources().getDisplayMetrics().density;
         int night = activity.getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK;
@@ -111,9 +125,33 @@ public final class ShellUi {
 
     /** Creates the shell; keep the instance to drive page/state. */
     public static ShellUi create(Activity activity, Listener listener) {
-        ShellUi shell = new ShellUi(activity, listener);
+        return create(activity, listener, null);
+    }
+
+    public static ShellUi create(Activity activity, Listener listener, RealData.View data) {
+        ShellUi shell = new ShellUi(activity, listener, data);
         shell.buildRoot();
         return shell;
+    }
+
+    /** Re-renders the real-data pages in place, preserving page and overlay state. */
+    public void updateData(RealData.View newData) {
+        data = newData == null ? new RealData.View(null, null, null, null, null, 0) : newData;
+        if (headerChip != null) {
+            headerChip.setText("قراءة فقط");
+        }
+        replacePage(Page.HOME, homePage());
+        replacePage(Page.LANDLINE, landlinePage());
+        replacePage(Page.ACCOUNT, accountPage());
+        selectPage(currentPage);
+    }
+
+    private void replacePage(Page page, LinearLayout body) {
+        ScrollView scroll = pageViews[page.ordinal()];
+        if (scroll == null) return;
+        scroll.removeAllViews();
+        scroll.addView(body, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     /** Convenience for a fire-and-forget shell with no page/state control. */
@@ -250,7 +288,8 @@ public final class ShellUi {
         titles.addView(text("لوحة متابعة الخط والراوتر", 14, p.navyDim, false), matchWrap());
         header.addView(titles, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        header.addView(chip(MOCK_LABEL, p.warnBg, p.warn), wrapWrap());
+        headerChip = chip("قراءة فقط", p.warnBg, p.warn);
+        header.addView(headerChip, wrapWrap());
         return header;
     }
 
@@ -351,11 +390,12 @@ public final class ShellUi {
         return wrap;
     }
 
-    // ------------------------------------------------------------------ pages (all mock)
+    // ------------------------------------------------------------------ pages
 
     private LinearLayout homePage() {
         LinearLayout page = pageBody(Page.HOME,
-                "نظرة سريعة على الباقة والاتصال — أرقام توضيحية فقط.");
+                "باقة WE الرسمية وحالة الراوتر — الحقيقي فقط، وغير المعروف يظهر غير متاح.");
+        if (data.message != null) page.addView(noteCard(data.message), spaced());
 
         LinearLayout hero = new LinearLayout(activity);
         hero.setOrientation(LinearLayout.VERTICAL);
@@ -364,35 +404,69 @@ public final class ShellUi {
         heroBg.setCornerRadius(dp(20));
         hero.setBackground(heroBg);
         hero.setPadding(dp(20), dp(20), dp(20), dp(20));
-        hero.addView(text("الباقة التجريبية", 15, p.heroDim, true), matchWrap());
-        TextView remaining = text(ltr("60.0 GB"), 36, p.onNavy, true);
-        remaining.setTextDirection(View.TEXT_DIRECTION_LTR);
-        remaining.setGravity(Gravity.START);
-        hero.addView(remaining, matchWrap());
-        hero.addView(text("المتبقي من " + ltr("150 GB") + " — مستخدم " + ltr("90.0 GB")
-                + " (" + ltr("60%") + ")", 15, p.onNavy, false), matchWrap());
-        BarView bar = new BarView(activity, 0.40f, p.heroTrack, p.heroFill, dp(12));
-        bar.setContentDescription("المتبقي 60 من 150 جيجابايت، بيانات تجريبية");
-        LinearLayout.LayoutParams barLp = matchWrap();
-        barLp.topMargin = dp(14);
-        barLp.bottomMargin = dp(10);
-        hero.addView(bar, barLp);
-        hero.addView(text("التجديد: يوم " + ltr("16") + " من الشهر (تجريبي) — تبقّى "
-                + ltr("12") + " يومًا", 14, p.heroDim, false), matchWrap());
+        RealData.QuotaSnapshot quota = data.quota;
+        if (quota == null) {
+            hero.addView(text("باقة WE", 15, p.heroDim, true), matchWrap());
+            hero.addView(text("لسه ما اتصلتش", 30, p.onNavy, true), matchWrap());
+            hero.addView(text("مفيش قراءة رسمية محفوظة لسه، فمفيش أرقام معروضة. "
+                    + "تسجيل دخول WE هيكون بنفسك لاحقًا وبموافقة منفصلة.",
+                    15, p.onNavy, false), matchWrap());
+        } else {
+            hero.addView(text(quota.plan == null ? (quota.source == RealData.Source.WE_OFFICIAL ? "باقة WE الرسمية" : "باقة WE") : quota.plan,
+                    15, p.heroDim, true), matchWrap());
+            TextView remaining = text(ltr(fmt(quota.remaining()) + " GB"), 36, p.onNavy, true);
+            remaining.setTextDirection(View.TEXT_DIRECTION_LTR);
+            remaining.setGravity(Gravity.START);
+            hero.addView(remaining, matchWrap());
+            hero.addView(text("المتبقي من " + ltr(fmt(quota.total()) + " GB")
+                    + " — مستخدم " + ltr(fmt(quota.used()) + " GB")
+                    + " (" + ltr(fmt(quota.usedPercent()) + "%") + ")",
+                    15, p.onNavy, false), matchWrap());
+            Double remainingPercent = quota.remainingPercent();
+            BarView bar = new BarView(activity,
+                    remainingPercent == null ? 0f : remainingPercent.floatValue() / 100f,
+                    p.heroTrack, p.heroFill, dp(12));
+            bar.setContentDescription("المتبقي من باقة WE الرسمية");
+            LinearLayout.LayoutParams barLp = matchWrap();
+            barLp.topMargin = dp(14);
+            barLp.bottomMargin = dp(10);
+            hero.addView(bar, barLp);
+            Long days = quota.daysToRenewal(System.currentTimeMillis());
+            hero.addView(text(days == null ? "تاريخ التجديد: غير متاح"
+                            : "التجديد بعد " + ltr(String.valueOf(days)) + " يوم",
+                    14, p.heroDim, false), matchWrap());
+            hero.addView(text("آخر قراءة رسمية: " + dateText(quota.atMs),
+                    14, p.heroDim, false), matchWrap());
+            if (data.forecast != null) {
+                boolean beforeRenewal = quota.renewalAtMs == null
+                        || data.forecast.exhaustionAtMs <= quota.renewalAtMs;
+                hero.addView(text("متوسط الاستخدام " + ltr(fmt(data.forecast.dailyGb) + " GB")
+                        + " في اليوم (من " + ltr(String.valueOf(data.forecast.snapshotsUsed))
+                        + " قراءات حقيقية)، و"
+                        + (beforeRenewal
+                                ? "النفاد المتوقع " + dateText(data.forecast.exhaustionAtMs)
+                                : "الإيقاع الحالي يكفي لحد التجديد"),
+                        14, p.heroDim, false), matchWrap());
+            }
+        }
         page.addView(hero, spaced());
 
-        LinearLayout stats = new LinearLayout(activity);
-        stats.setOrientation(LinearLayout.HORIZONTAL);
-        stats.addView(statCard("المستخدم", "90.0 GB"), weight());
-        stats.addView(statCard("المتبقي", "60.0 GB"), weightWithStartMargin());
-        stats.addView(statCard("أيام متبقية", "12"), weightWithStartMargin());
-        page.addView(stats, spaced());
-
         LinearLayout connection = card();
-        connection.addView(cardTitle("حالة الاتصال"), matchWrap());
-        connection.addView(statusRow("الراوتر", "متصل (تجريبي)", p.ok, p.okBg), matchWrap());
+        connection.addView(cardTitle("الراوتر والخط"), matchWrap());
+        connection.addView(statusRow("قراءة الراوتر",
+                data.dsl != null || data.devices != null ? "بيانات حقيقية محفوظة" : "لسه ما اتصلتش",
+                data.dsl != null || data.devices != null ? p.ok : p.info,
+                data.dsl != null || data.devices != null ? p.okBg : p.infoBg), matchWrap());
         connection.addView(valueRow("عنوان الراوتر", "192.168.1.1"), matchWrap());
-        connection.addView(valueRow("آخر تحديث", "منذ 5 دقائق (تجريبي)"), matchWrap());
+        connection.addView(valueRow("أجهزة معروفة",
+                data.devices == null ? "غير متاح"
+                        : String.valueOf(data.devices.devices.size())), matchWrap());
+        connection.addView(valueRow("سرعة مزامنة التنزيل",
+                data.dsl == null ? "غير متاح" : rateText(data.dsl.downKbps)), matchWrap());
+        if (data.dsl != null) {
+            connection.addView(valueRow("آخر قراءة راوتر", dateText(data.dsl.atMs)
+                    + (isStale(data.dsl.atMs) ? " (قديمة)" : "")), matchWrap());
+        }
         page.addView(connection, spaced());
 
         Button router = primaryButton("صفحة الراوتر");
@@ -402,46 +476,90 @@ public final class ShellUi {
             }
         });
         page.addView(router, spaced());
-        Button refresh = ghostButton("تحديث البيانات");
-        refresh.setOnClickListener(new View.OnClickListener() {
+        Button discover = ghostButton(data.busy ? "جارٍ الاكتشاف…" : "اكتشاف بيانات الراوتر قراءة فقط");
+        discover.setEnabled(!data.busy);
+        discover.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                requestRefresh();
+                if (listener != null) listener.onDiscoverRouter();
             }
         });
-        page.addView(refresh, spaced());
+        page.addView(discover, spaced());
+        page.addView(noteCard("الاكتشاف بيقرأ صفحات الراوتر بعد تسجيل دخولك بس، "
+                + "ومش بيغيّر أي إعداد. لو الحقول مش موجودة هتظهر غير متاحة."),
+                spaced());
         return page;
     }
 
     private LinearLayout landlinePage() {
         LinearLayout page = pageBody(Page.LANDLINE,
-                "بيانات الخط وDSL ستظهر هنا بعد ربط مصدر حقيقي — المعروض الآن تجريبي.");
+                "قيم DSL والأجهزة من صفحات الراوتر قراءة فقط — غير المقروء يظهر غير متاح.");
+        if (data.message != null) page.addView(noteCard(data.message), spaced());
 
-        LinearLayout line = card();
-        line.addView(cardTitle("الخط الأرضي"), matchWrap());
-        line.addView(valueRow("رقم الخط", "02 •••• ••••"), matchWrap());
-        line.addView(valueRow("الباقة", "باقة أرضي تجريبية"), matchWrap());
-        line.addView(statusRow("حالة الخط", "نشط (تجريبي)", p.ok, p.okBg), matchWrap());
-        page.addView(line, spaced());
+        LinearLayout dslCard = card();
+        dslCard.addView(cardTitle("الخط الأرضي وDSL"), matchWrap());
+        RealData.DslSnapshot dsl = data.dsl;
+        if (dsl == null) {
+            dslCard.addView(statusRow("حالة القراءة", "لسه ما اتصلتش", p.info, p.infoBg),
+                    matchWrap());
+            dslCard.addView(note("مفيش قراءة DSL حقيقية محفوظة لسه. افتح صفحة الراوتر "
+                    + "وسجّل الدخول، وبعدين شغّل الاكتشاف قراءة فقط."), matchWrap());
+        } else {
+            dslCard.addView(valueRow("سرعة مزامنة التنزيل", rateText(dsl.downKbps)), matchWrap());
+            dslCard.addView(valueRow("سرعة مزامنة الرفع", rateText(dsl.upKbps)), matchWrap());
+            dslCard.addView(valueRow("أقصى تنزيل قابل للتحقيق",
+                    rateText(dsl.attainableDownKbps)), matchWrap());
+            dslCard.addView(valueRow("أقصى رفع قابل للتحقيق",
+                    rateText(dsl.attainableUpKbps)), matchWrap());
+            dslCard.addView(valueRow("SNR تنزيل", dbText(dsl.snrDownDb)), matchWrap());
+            dslCard.addView(valueRow("SNR رفع", dbText(dsl.snrUpDb)), matchWrap());
+            dslCard.addView(valueRow("توهين التنزيل", dbText(dsl.attenuationDownDb)), matchWrap());
+            dslCard.addView(valueRow("توهين الرفع", dbText(dsl.attenuationUpDb)), matchWrap());
+            dslCard.addView(valueRow("أخطاء CRC", longText(dsl.crc)), matchWrap());
+            dslCard.addView(valueRow("أخطاء FEC", longText(dsl.fec)), matchWrap());
+            dslCard.addView(valueRow("أخطاء HEC", longText(dsl.hec)), matchWrap());
+            dslCard.addView(valueRow("وقت القراءة", dateText(dsl.atMs)
+                    + (isStale(dsl.atMs) ? " (قديمة — شغّل الاكتشاف تاني)" : "")), matchWrap());
+            dslCard.addView(note("المصدر: صفحة الراوتر. الحقول الناقصة غير متاحة على "
+                    + "هذا الراوتر أو لم تُقرأ بعد، ولا تُستنتج من قراءة واحدة."),
+                    matchWrap());
+        }
+        page.addView(dslCard, spaced());
 
-        LinearLayout dsl = card();
-        dsl.addView(cardTitle("قيم DSL التجريبية"), matchWrap());
-        dsl.addView(note("ليست قراءة حقيقية من الخط — أرقام توضيحية لشكل العرض فقط."),
-                matchWrap());
-        dsl.addView(valueRow("سرعة التنزيل", "30 Mbps"), matchWrap());
-        dsl.addView(valueRow("سرعة الرفع", "3 Mbps"), matchWrap());
-        dsl.addView(valueRow("هامش الضوضاء", "12.5 dB"), matchWrap());
-        dsl.addView(valueRow("التوهين", "18.0 dB"), matchWrap());
-        page.addView(dsl, spaced());
+        LinearLayout devicesCard = card();
+        devicesCard.addView(cardTitle("الأجهزة على الشبكة"), matchWrap());
+        if (data.devices == null || data.devices.devices.isEmpty()) {
+            devicesCard.addView(statusRow("قائمة الأجهزة", "غير متاح", p.info, p.infoBg),
+                    matchWrap());
+            devicesCard.addView(note("لسه مفيش جدول أجهزة معروف اتقرأ من الراوتر. "
+                    + "استهلاك كل جهاز مش هيتعرض إلا لو الراوتر بيقدمه فعلًا."),
+                    matchWrap());
+        } else {
+            for (RealData.LanDevice device : data.devices.devices) {
+                devicesCard.addView(valueRow(
+                        device.hostname == null ? "جهاز غير معروف الاسم" : device.hostname,
+                        device.ip + " · " + device.maskedMac()), matchWrap());
+            }
+            devicesCard.addView(valueRow("وقت القراءة", dateText(data.devices.atMs)
+                    + (isStale(data.devices.atMs) ? " (قديمة)" : "")),
+                    matchWrap());
+        }
+        page.addView(devicesCard, spaced());
 
-        page.addView(noteCard("لن تظهر قيم حقيقية هنا إلا بعد ربط مصدر رسمي أو قراءة "
-                + "موثّقة من الراوتر، ولن تُخترع أرقام في غياب المصدر."), spaced());
-        Button refresh = ghostButton("تحديث");
-        refresh.setOnClickListener(new View.OnClickListener() {
+        Button discover = primaryButton(data.busy ? "جارٍ الاكتشاف…" : "اكتشاف قراءة فقط");
+        discover.setEnabled(!data.busy);
+        discover.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                requestRefresh();
+                if (listener != null) listener.onDiscoverRouter();
             }
         });
-        page.addView(refresh, spaced());
+        page.addView(discover, spaced());
+        Button router = ghostButton("صفحة الراوتر");
+        router.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onOpenRouterPage();
+            }
+        });
+        page.addView(router, spaced());
         return page;
     }
 
@@ -480,7 +598,7 @@ public final class ShellUi {
         info.addView(cardTitle("الراوتر"), matchWrap());
         info.addView(valueRow("الموديل", "ZTE ZXHN H168N"), matchWrap());
         info.addView(valueRow("العنوان", "192.168.1.1"), matchWrap());
-        info.addView(statusRow("الجلسة", "غير مسجّل (تجريبي)", p.info, p.infoBg), matchWrap());
+        info.addView(statusRow("الجلسة", "تتحقق عند فتح الصفحة", p.info, p.infoBg), matchWrap());
         page.addView(info, spaced());
 
         LinearLayout advice = card();
@@ -510,25 +628,87 @@ public final class ShellUi {
 
     private LinearLayout accountPage() {
         LinearLayout page = pageBody(Page.ACCOUNT,
-                "حالة ربط الحساب — لا توجد بيانات حساب حقيقية في هذه الواجهة.");
+                "ربط WE الرسمي والبيانات المحلية.");
 
         LinearLayout account = card();
-        account.addView(cardTitle("الحساب التجريبي"), matchWrap());
-        account.addView(valueRow("المعرّف", "••••••"), matchWrap());
-        account.addView(statusRow("مصدر البيانات", "غير مرتبط بعد", p.info, p.infoBg),
+        account.addView(cardTitle("حساب WE"), matchWrap());
+        boolean official = data.quota != null
+                && data.quota.source == RealData.Source.WE_OFFICIAL;
+        account.addView(statusRow("مصدر الباقة",
+                official ? "WE الرسمي" : "غير مرتبط بعد",
+                official ? p.ok : p.info, official ? p.okBg : p.infoBg),
                 matchWrap());
-        account.addView(valueRow("حفظ الجلسة", "معطّل (تجريبي)"), matchWrap());
-        account.addView(valueRow("آخر مزامنة", "لا يوجد"), matchWrap());
+        account.addView(valueRow("آخر قراءة رسمية",
+                data.quota == null ? "لا يوجد" : dateText(data.quota.atMs)), matchWrap());
+        account.addView(valueRow("حفظ الجلسة", "غير مفعّل"), matchWrap());
         page.addView(account, spaced());
 
-        Button link = primaryButton("ربط الحساب لاحقًا");
+        Button link = primaryButton("تسجيل دخول WE لاحقًا");
         link.setEnabled(false);
         link.setAlpha(0.55f);
-        link.setContentDescription("ربط الحساب لاحقًا، غير مفعّل بعد");
+        link.setContentDescription("تسجيل دخول WE لاحقًا، غير مفعّل بعد");
         page.addView(link, spaced());
-        page.addView(noteCard("سيُفعَّل الربط بعد اعتماد مصدر رسمي فقط، وستسجّل الدخول "
-                + "بنفسك — لن تُطلب كلمة المرور داخل هذه الواجهة ولن تُحفظ هنا."), spaced());
+        page.addView(noteCard("الخطوة دي محتاجة تسجيل دخولك بنفسك في البوابة الرسمية "
+                + "وموافقة منفصلة على فحصها. مش هنخمّن رابط أو طريقة وصول، "
+                + "ومش هتتطلب كلمة مرورك في المحادثة."), spaced());
+
+        LinearLayout local = card();
+        local.addView(cardTitle("البيانات المحلية"), matchWrap());
+        local.addView(valueRow("لقطات محفوظة", String.valueOf(data.snapshotCount)), matchWrap());
+        local.addView(note("اللقطات محفوظة على الهاتف لمدة 24 شهرًا، وعناوين MAC الكاملة "
+                + "محفوظة محليًا بس. التصدير منقّح: من غير أسماء أجهزة أو عناوين IP "
+                + "أو MAC كاملة."), matchWrap());
+        page.addView(local, spaced());
+
+        Button export = ghostButton("تصدير اللقطات منقّحة");
+        export.setEnabled(data.snapshotCount > 0 && !data.busy);
+        export.setAlpha(data.snapshotCount > 0 ? 1f : 0.55f);
+        export.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onExportSnapshots();
+            }
+        });
+        page.addView(export, spaced());
+        Button delete = ghostButton("حذف كل اللقطات");
+        delete.setEnabled(data.snapshotCount > 0 && !data.busy);
+        delete.setAlpha(data.snapshotCount > 0 ? 1f : 0.55f);
+        delete.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onDeleteSnapshots();
+            }
+        });
+        page.addView(delete, spaced());
         return page;
+    }
+
+
+    private static boolean isStale(long atMs) {
+        return System.currentTimeMillis() - atMs > 7L * 24L * 60L * 60L * 1000L;
+    }
+
+    private static String fmt(Double value) {
+        return value == null ? "غير متاح"
+                : String.format(java.util.Locale.US, "%.2f", value);
+    }
+
+    private static String rateText(Double kbps) {
+        if (kbps == null) return "غير متاح";
+        return kbps >= 1000 ? String.format(java.util.Locale.US, "%.2f Mbps", kbps / 1000.0)
+                : String.format(java.util.Locale.US, "%.0f kbps", kbps);
+    }
+
+    private static String dbText(Double value) {
+        return value == null ? "غير متاح"
+                : String.format(java.util.Locale.US, "%.1f dB", value);
+    }
+
+    private static String longText(Long value) {
+        return value == null ? "غير متاح" : String.valueOf(value);
+    }
+
+    private static String dateText(long atMs) {
+        return new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
+                .format(new java.util.Date(atMs));
     }
 
     // ------------------------------------------------------------------ state card
@@ -652,7 +832,10 @@ public final class ShellUi {
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         titleRow.addView(text(PAGE_TITLES[page.ordinal()], 24, p.text, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        titleRow.addView(chip(MOCK_LABEL, p.warnBg, p.warn), wrapWrap());
+        boolean mockPage = page == Page.DIAGNOSTICS || page == Page.ROUTER;
+        titleRow.addView(chip(mockPage ? MOCK_LABEL
+                        : data.hasReal() ? "بيانات حقيقية جزئية" : "لسه ما اتصلتش",
+                p.warnBg, p.warn), wrapWrap());
         body.addView(titleRow, matchWrap());
         LinearLayout.LayoutParams subLp = matchWrap();
         subLp.topMargin = dp(4);

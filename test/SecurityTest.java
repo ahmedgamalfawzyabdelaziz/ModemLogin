@@ -152,6 +152,22 @@ public class SecurityTest {
         check(main.contains("ShellUi.State.LOADING") && main.contains("onSaveInstanceState"),
                 "back cancels shell loading and place survives recreation");
 
+        // Phase 2 journey: real-data pages must not fall back to mock numbers, discovery must
+        // not run before/without a signed-in session or during login loading, and export/delete
+        // must be explicit user actions.
+        check(shell.contains("لسه ما اتصلتش") && shell.contains("غير متاح")
+                        && !shell.contains("60.0 GB") && !shell.contains("30 Mbps"),
+                "real-data pages show not-connected/unavailable instead of mock numbers");
+        check(main.contains("discoveryBusy") && main.contains("discoveryGeneration")
+                        && main.contains("routerState.isStarting()")
+                        && main.contains("routerState.isLoading()"),
+                "discovery has busy/generation guard and waits for login loading");
+        check(main.contains("onExportSnapshots") && main.contains("onDeleteSnapshots")
+                        && main.contains("confirmDeleteSnapshots"),
+                "snapshot export/delete are explicit actions with confirmation");
+        check(shell.contains("تسجيل دخول WE لاحقًا") && shell.contains("موافقة منفصلة"),
+                "WE login gate is explicit and disabled until approved");
+
         System.out.println(bad == 0 ? "ALL SECURITY TESTS PASSED" : bad + " FAILED");
         if (bad != 0) System.exit(1);
     }

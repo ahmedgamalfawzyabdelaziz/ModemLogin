@@ -117,6 +117,12 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
     private ShellUi shell;
     private View shellRoot;
+    // Process-wide: recreation must not create a second store/discovery racing the first.
+    private static RealData.SnapshotStore snapshots;
+    private static boolean discoveryBusy;
+    private static int discoveryGeneration;
+    private static int deleteGeneration;
+    private String discoveryMessage;
     private boolean routerOpen;
     private boolean autofillPending;
     private boolean diagBusy;
@@ -139,6 +145,15 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         prefs = new Prefs(this);
         policy = new LoginPolicy(prefs.postRefusals());
         store = new CredentialStore(this);
+        if (snapshots == null) {
+            snapshots = new RealData.SnapshotStore(new File(getFilesDir(), "snapshots.tsv"));
+            snapshots.load(System.currentTimeMillis());
+            if (snapshots.corruptLines > 0) {
+                discoveryMessage = snapshots.corruptBackedUp
+                        ? "ملف اللقطات كان فيه سطور تالفة؛ اتحفظت نسخة منه والباقي اتقرأ."
+                        : "ملف اللقطات كان فيه سطور تالفة واتخطت.";
+            }
+        }
         buildUi();
         if (b != null) {
             int page = b.getInt("shellPage", 0);
@@ -146,8 +161,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 shell.selectPage(ShellUi.Page.values()[page]);
             if (b.getBoolean("routerOpen", false)) openRouterPage();
         }
-        // Phase 1: the five-page shell is the front door. The router connection starts only
-        // when the user opens the original router page from Home or Router Settings.
+        // The five-page shell is the front door. The router connection starts only when the
+        // user opens the original router page; discovery reuses that signed-in session.
     }
 
     private int dp(float v) { return Math.round(v * density); }
@@ -307,7 +322,15 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             public void onOpenRouterPage() { openRouterPage(); }
             public void onOpenLegacySettings() { openSheet(); }
             public void onDiagnostics() { showDiagnostics(); }
-        });
+            public void onDiscoverRouter() { discoverRouterData(); }
+            public void onExportSnapshots() { exportSnapshots(); }
+            public void onDeleteSnapshots() { confirmDeleteSnapshots(); }
+            public void onRefreshRequested(ShellUi.Page page) {
+                if (page == ShellUi.Page.HOME || page == ShellUi.Page.LANDLINE)
+                    discoverRouterData();
+            }
+        }, snapshots.view(discoveryMessage, discoveryBusy));
+        shell.setMockAutoResolve(false); // real states only; no fake refresh resolution
         shell.setStateBarVisible(false); // demo state switcher must not trap the user
         shellRoot = shell.root();
         root.addView(shellRoot, new FrameLayout.LayoutParams(
@@ -1907,6 +1930,103 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 });
             }
         }).start();
+    }
+
+
+    // ------------------------------------------------------------------ phase 2 real data
+
+    private void refreshShellData() {
+        if (shell != null && snapshots != null)
+            shell.updateData(snapshots.view(discoveryMessage, discoveryBusy));
+    }
+
+    /**
+     * Read-only discovery through the session the user already signed in to. It never starts a
+     * login, never posts, and never changes a router setting. Without that session it says so
+     * instead of guessing.
+     */
+    private void discoverRouterData() {
+        if (discoveryBusy) return;
+        final LegacyTlsProxy p = proxy;
+        if (p == null || !p.loggedIn() || routerState.isStarting() || routerState.isLoading()
+                || routerState.isFailed()) {
+            discoveryMessage = p == null || !p.loggedIn()
+                    ? "لسه ما اتصلتش بالراوتر أو ما سجّلتش الدخول. افتح صفحة الراوتر وسجّل الدخول الأول، وبعدين ارجع وشغّل الاكتشاف."
+                    : "صفحة الراوتر لسه بتحمّل أو بتسجّل الدخول. استنى لما تفتح، وبعدين شغّل الاكتشاف.";
+            refreshShellData();
+            return;
+        }
+        discoveryBusy = true;
+        final int generation = ++discoveryGeneration;
+        final int deletesAtStart = deleteGeneration;
+        discoveryMessage = "جارٍ قراءة صفحات الراوتر قراءة فقط…";
+        refreshShellData();
+        new Thread(new Runnable() {
+            public void run() {
+                final long now = System.currentTimeMillis();
+                final RealData.Discovery result = RealData.discover(
+                        new RealData.PageReader() {
+                            public LegacyTlsProxy.Page read(String path) {
+                                return p.readPageDiscovery(path);
+                            }
+                        }, p.visitedPages(), now);
+                boolean saved = true;
+                if (deletesAtStart != deleteGeneration) {
+                    saved = false;
+                } else {
+                    if (result.dsl != null) saved = snapshots.addDsl(result.dsl, now) && saved;
+                    if (result.devices != null)
+                        saved = snapshots.addDevices(result.devices, now) && saved;
+                }
+                final String message = saved ? result.message
+                        : result.message + " لكن حفظ اللقطة محليًا فشل.";
+                AppLog.i("discovery", "read=" + result.readPages.size()
+                        + " unread=" + result.unreadPages.size()
+                        + " dsl=" + (result.dsl != null)
+                        + " devices=" + (result.devices == null ? 0 : result.devices.devices.size())
+                        + " sessionDropped=" + result.sessionDropped);
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        if (generation != discoveryGeneration) return;
+                        discoveryBusy = false;
+                        discoveryMessage = message;
+                        refreshShellData();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void exportSnapshots() {
+        if (snapshots == null || snapshots.count() == 0) return;
+        Intent intent = new Intent(Intent.ACTION_SEND);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_SUBJECT, "ModemLogin snapshots (redacted)");
+        intent.putExtra(Intent.EXTRA_TEXT, snapshots.exportRedacted());
+        try {
+            startActivity(Intent.createChooser(intent, "تصدير اللقطات منقّحة"));
+        } catch (Exception e) {
+            Toast.makeText(this, R.string.share_failed, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void confirmDeleteSnapshots() {
+        if (snapshots == null || snapshots.count() == 0) return;
+        new AlertDialog.Builder(this)
+                .setTitle("حذف كل اللقطات؟")
+                .setMessage("هتتمسح لقطات الباقة والخط والأجهزة المحفوظة على الهاتف. "
+                        + "إعدادات الراوتر وبيانات الدخول مش هتتأثر.")
+                .setPositiveButton("حذف", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        boolean deleted = snapshots.deleteAll();
+                        if (deleted) deleteGeneration++;
+                        discoveryMessage = deleted ? "اتمسحت كل اللقطات المحلية."
+                                : "حذف اللقطات فشل؛ البيانات لسه محفوظة.";
+                        refreshShellData();
+                    }
+                })
+                .setNegativeButton("إلغاء", null)
+                .show();
     }
 
     // ------------------------------------------------------------------ lifecycle

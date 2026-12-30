@@ -5,9 +5,11 @@ inside the app itself. The router is at `192.168.1.1` and serves its page over H
 which current Android versions refuse to negotiate, so no ordinary browser or WebView on the phone
 can open it at all. This app can, and it keeps the page usable: it fills the login form, signs in,
 and shows the router's own pages. Since 4.2 the app opens on a five-page Arabic shell
-(Home, Landline, Diagnostics, Router Settings, Account) whose data is clearly labelled
-mock data for now; the original router page opens from a button on Home and Router
-Settings, and no router connection starts until that button is tapped.
+(Home, Landline, Diagnostics, Router Settings, Account). Since 4.3.0 Home, Landline and
+Account show real snapshots only: with no official WE reading and no router reading yet they say
+«لسه ما اتصلتش» / «غير متاح» instead of showing mock numbers. Diagnostics and Router Settings
+still carry labelled mock examples. The original router page opens from a button on Home and
+Router Settings, and no router connection starts until that button is tapped.
 
 It is built for one person and one router. It is not a general router client and it will not work
 with a different model.
@@ -45,8 +47,18 @@ never appear in the log.
 ## What is in the app
 
 - Five Arabic RTL pages (Home, Landline, Diagnostics, Router Settings, Account), light and
-  dark following the system, teal/navy. Phase 1 data on those pages is synthetic and labelled
-  «بيانات تجريبية» (mock data) on every page; no WE account or DSL reading is wired up yet.
+  dark following the system, teal/navy. Home, Landline and Account render dated real snapshots
+  with their source, or an explicit not-connected/unavailable state; Diagnostics and Router
+  Settings examples remain labelled «بيانات تجريبية» (mock data).
+- Phase 2 read-only foundation: quota/DSL/device snapshot models with explicit unknowns, local
+  24-month snapshot history with redacted export and delete, quota calculations and exhaustion
+  forecast from real snapshots only, and GET-only router discovery through the session the user
+  already signed in to. Discovery only reads an explicit allowlist: the home page, status pages
+  already documented in this codebase, and status-like pages linked by an actual href from that
+  home page. Visited pages are never replayed, because a visited path may be an action;
+  unrecognised fields stay
+  unavailable. No WE endpoint is guessed: official quota wiring waits for the user to sign in
+  personally and approve inspecting the official portal.
 - The original router page, unchanged in purpose, behind a «صفحة الراوتر» button on Home and
   Router Settings. Back returns to the shell.
 - All controls sit behind one small corner menu, which holds: the saved login, connection details,
@@ -58,7 +70,7 @@ never appear in the log.
 - A speed test that runs only when tapped, a network check (router, DNS, internet), and a settings
   check that reads the router's own pages and suggests improvements. The settings check never
   changes anything on the router.
-- A redacted, shareable log includes the build line `start version 4.2.1-no-pagepack (34)`, so you can identify the installed build.
+- A redacted, shareable log includes the build line `start version 4.3.0-no-pagepack (35)`, so you can identify the installed build.
 - Modem file responses are captured and saved locally. On Android 10 and later they go to Downloads; on earlier versions they go to the app-specific Downloads folder.
 - One permission: `android.permission.INTERNET`. No storage permission, location, or accounts.
 
@@ -74,6 +86,7 @@ DiskCache               static files on disk, served without touching the router
 PagePack                the 40 static files inside the APK
 CredentialStore         user name and password, AES/GCM under an Android Keystore key
 SettingsAudit           reads the router's status pages, suggests, never writes
+RealData                read-only snapshots, conservative parsers, GET-only discovery
 AppLog                  redacted log, shareable from the menu
 ```
 
@@ -218,6 +231,7 @@ no cookie values.
 | 4.1 | Captures modem file responses and saves them instead of letting the WebView drop them. |
 | 4.2 | Phase 1 foundation: five-page Arabic RTL shell with labelled mock data (light/dark, teal/navy), original router page behind a button; loopback proxy now requires a per-process session secret, autofill/click limited to the confirmed login form, session cookies never cached, connection pool keyed by TLS identity; frozen build (never generates a signing key, no-pagepack labelled) with CI workflow and a portable test runner. New signing key: installing 4.2 over 4.1 requires uninstalling first, which clears the saved login. |
 | 4.2.1 | Narrow experience fixes before first install: router-page failure now reopens on a clear retry card instead of a blank WebView; leaving/re-entering during load or login resumes without reloading or consuming an auto-login attempt; the demo state switcher is hidden in normal use (mock label and designed states remain); diagnostics before the router page was opened once explains that clearly in Arabic. |
+| 4.3.0 | Phase 2 read-only foundation: real-snapshot models with source/time/explicit unknowns, local 24-month history with redacted export/delete, quota math and forecast from real snapshots only, conservative labelled parsers, GET-only router discovery through the signed-in session, and Home/Landline/Account showing not-connected/unavailable instead of mock numbers. WE official wiring still waits for the user to sign in personally and approve portal inspection; DSL/device fields remain unproven until discovery runs on the real router. |
 
 ## What is not in this repository
 
