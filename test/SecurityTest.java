@@ -136,7 +136,7 @@ public class SecurityTest {
         check(!LegacyTlsProxy.isDocumentRequest("GET", "/api/status",
                         headers("Sec-Fetch-Dest", "empty", "Accept", "application/json")),
                 "XHR failure is not a page failure");
-        check(main.contains("ERROR_ABORTED") && main.contains("code < 400") && main.contains("الصفحة الحالية لسه قدامك"),
+        check(main.contains("ERROR_ABORTED") && main.contains("code < 400") && main.contains("ارجع للخلف أو أعد الاتصال"),
                 "aborted navigation ignored, main-frame HTTP failure shows retry");
         check(main.contains("never corrupt an in-flight load"),
                 "reconnect during load does not reset proxy/counters");
@@ -193,6 +193,11 @@ public class SecurityTest {
 
         check(main.contains("proxy.setListener(this)") && main.contains("bindFileListener(proxy)"),
                 "proxy listeners rebind to the live activity after recreation");
+
+        check(main.contains("التشخيص اتقفل بسبب إعادة إنشاء الشاشة")
+                        && main.contains("PROXY_LOCK")
+                        && main.contains("lastExportAt"),
+                "diag restore, proxy race and export double-tap are guarded");
 
         System.out.println(bad == 0 ? "ALL SECURITY TESTS PASSED" : bad + " FAILED");
         if (bad != 0) System.exit(1);

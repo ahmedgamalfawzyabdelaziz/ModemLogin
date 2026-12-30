@@ -63,6 +63,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private static volatile LegacyTlsProxy proxy;
     private static volatile int port;
     private static MainActivity current;
+    private static final Object PROXY_LOCK = new Object();
     private Prefs prefs;
     private CredentialStore store;
 
@@ -109,7 +110,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private boolean netBusy;
     private LinearLayout auditCard;
     private View auditRow;
-    private boolean auditBusy;
+    private static boolean auditBusy;
     private View diagOverlay;
     private View logOverlay;
     private TextView logText;
@@ -129,6 +130,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private boolean diagBusy;
     private boolean shareBusy;
     private boolean pageShareBusy;
+    private long lastExportAt;
     private int diagGeneration;
     private boolean sheetOpen;
     private boolean tlsFailedOnce;
@@ -170,7 +172,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             autoCapped = b.getBoolean("autoCapped", false);
             if (b.getBoolean("routerOpen", false)) openRouterPage();
             if (b.getBoolean("sheetOpen", false)) openSheet();
-            if (b.getBoolean("diagOpen", false)) diagOverlay.setVisibility(View.VISIBLE);
+            if (b.getBoolean("diagOpen", false)) {
+                diagText.setText("التشخيص اتقفل بسبب إعادة إنشاء الشاشة؛ شغّله تاني.");
+                diagOverlay.setVisibility(View.VISIBLE);
+            }
             if (b.getBoolean("logOpen", false)) showLog();
         }
         // The five-page shell is the front door. The router connection starts only when the
@@ -232,7 +237,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 if (!r.isForMainFrame() || code < 400) return;
                 if (routerState.isShown() && !routerState.isLoading()) {
                     Toast.makeText(MainActivity.this,
-                            "الصفحة دي ردت بخطأ " + code + "؛ الصفحة الحالية لسه قدامك.",
+                            "الصفحة دي ردت بخطأ " + code + "؛ ارجع للخلف أو أعد الاتصال.",
                             Toast.LENGTH_LONG).show();
                     return;
                 }
@@ -590,6 +595,11 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
 private void confirmClearCache() {
+        if (discoveryBusy) {
+            Toast.makeText(this, "الاكتشاف شغال دلوقتي؛ استنى لما يخلص قبل مسح الكاش.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle(R.string.clear_cache)
                 .setMessage("الكاش المحلي هيتمسح، ومسار الدخول هيرجع للطريقة المعروفة. تكمل؟")
@@ -600,6 +610,7 @@ private void confirmClearCache() {
     }
 
     private void clearCacheNow() {
+                if (discoveryBusy) return;
                 LegacyTlsProxy p = proxy;
                 long freed = p == null ? 0 : p.clearCaches();
                 if (p != null) seedPackIfNeeded(p); // the pack lives in the APK, so it comes back
@@ -1013,7 +1024,10 @@ private void confirmClearCache() {
     // ------------------------------------------------------------------ read-only settings audit
 
     private void runSettingsAudit() {
-        if (auditBusy || discoveryBusy) return;
+        if (auditBusy || discoveryBusy || diagBusy) {
+            Toast.makeText(this, "في فحص شغال دلوقتي؛ استنى لما يخلص.", Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (proxy == null) {
             auditCard.removeAllViews();
             auditCard.setVisibility(View.VISIBLE);
@@ -1038,8 +1052,9 @@ private void confirmClearCache() {
         new Thread(new Runnable() {
             public void run() {
                 final SettingsAudit.Result r = p == null ? null : SettingsAudit.run(p, cred == null ? null : cred[0]);
-                runOnUiThread(new Runnable() {
-                    public void run() { renderAudit(r); }
+                final MainActivity target = current != null ? current : MainActivity.this;
+                target.runOnUiThread(new Runnable() {
+                    public void run() { target.renderAudit(r); }
                 });
             }
         }).start();
@@ -1519,12 +1534,19 @@ private void confirmClearCache() {
     }
 
     private void saveLogin() {
+        if (discoveryBusy) {
+            note.setText("الاكتشاف شغال دلوقتي؛ استنى لما يخلص قبل الحفظ.");
+            note.setVisibility(View.VISIBLE);
+            return;
+        }
         String u = userField.getText().toString().trim();
         String p = passField.getText().toString();
         if (u.length() == 0) { showNote(R.string.need_user); return; }
         if (p.length() == 0) {
             // A second tap right after a successful save must not turn success into a warning.
-            if (note.getVisibility() != View.VISIBLE) showNote(R.string.need_pass);
+            boolean justSaved = note.getVisibility() == View.VISIBLE
+                    && getString(R.string.saved_ok).equals(note.getText().toString());
+            if (!justSaved) showNote(R.string.need_pass);
             return;
         }
         try {
@@ -1641,6 +1663,7 @@ private void confirmClearCache() {
         new Thread(new Runnable() {
             public void run() {
                 try {
+                    synchronized (PROXY_LOCK) {
                     if (proxy == null) {
                         LegacyTlsProxy p = new LegacyTlsProxy(HOST, 443, 80, connectors(), MainActivity.this);
                         p.setHint(prefs.selection());
@@ -1656,6 +1679,7 @@ private void confirmClearCache() {
                         // The proxy requires this per-process secret; only this app's WebView gets it.
                         CookieManager.getInstance().setCookie(LOCAL + port + "/",
                                 LegacyTlsProxy.AUTH_COOKIE + "=" + p.authSecret() + "; Path=/; HttpOnly");
+                    }
                     }
                     proxy.prewarm();
                     // No prefetch before login: there is no session yet and the page the modem
@@ -1707,8 +1731,8 @@ private void confirmClearCache() {
     }
 
     private void retryNow() {
-        if (discoveryBusy) {
-            Toast.makeText(this, "الاكتشاف شغال دلوقتي؛ استنى لما يخلص قبل إعادة الاتصال.",
+        if (discoveryBusy || auditBusy || diagBusy) {
+            Toast.makeText(this, "في فحص شغال دلوقتي؛ استنى لما يخلص قبل إعادة الاتصال.",
                     Toast.LENGTH_LONG).show();
             return;
         }
@@ -2005,8 +2029,8 @@ private void confirmClearCache() {
 
     private void showDiagnostics() {
         diagOverlay.setVisibility(View.VISIBLE);
-        if (diagBusy || discoveryBusy) {
-            if (discoveryBusy) diagText.setText("الاكتشاف شغال دلوقتي؛ استنى لما يخلص وبعدين شغّل التشخيص.");
+        if (diagBusy || discoveryBusy || auditBusy) {
+            if (!diagBusy) diagText.setText("في فحص شغال دلوقتي؛ استنى لما يخلص وبعدين شغّل التشخيص.");
             return;
         }
         diagBusy = true;
@@ -2064,7 +2088,11 @@ private void confirmClearCache() {
      * instead of guessing.
      */
     private void discoverRouterData() {
-        if (discoveryBusy || auditBusy || diagBusy) return;
+        if (discoveryBusy || auditBusy || diagBusy) {
+            discoveryMessage = "في فحص شغال دلوقتي؛ استنى لما يخلص وبعدين شغّل الاكتشاف.";
+            refreshShellData();
+            return;
+        }
         final LegacyTlsProxy p = proxy;
         if (p == null || !p.loggedIn() || routerState.isStarting() || routerState.isLoading()
                 || routerState.isFailed()) {
@@ -2118,6 +2146,9 @@ private void confirmClearCache() {
 
     private void exportSnapshots() {
         if (snapshots == null || snapshots.count() == 0) return;
+        long now = System.currentTimeMillis();
+        if (now - lastExportAt < 2000) return;
+        lastExportAt = now;
         Intent intent = new Intent(Intent.ACTION_SEND);
         intent.setType("text/plain");
         intent.putExtra(Intent.EXTRA_SUBJECT, "ModemLogin snapshots (redacted)");

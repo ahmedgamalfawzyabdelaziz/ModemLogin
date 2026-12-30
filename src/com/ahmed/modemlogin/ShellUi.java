@@ -445,7 +445,8 @@ public final class ShellUi {
             hero.addView(text("آخر قراءة رسمية: " + dateText(quota.atMs)
                             + (isStale(quota.atMs) ? " (قديمة — مش قراءة حالية)" : ""),
                     14, p.heroDim, false), matchWrap());
-            if (data.forecast != null) {
+            if (data.forecast != null && !renewalPast
+                    && data.forecast.exhaustionAtMs > System.currentTimeMillis()) {
                 boolean beforeRenewal = quota.renewalAtMs == null
                         || data.forecast.exhaustionAtMs <= quota.renewalAtMs;
                 hero.addView(text("متوسط الاستخدام " + ltr(fmt(data.forecast.dailyGb) + " GB")
@@ -650,7 +651,8 @@ public final class ShellUi {
                 official ? p.ok : p.info, official ? p.okBg : p.infoBg),
                 matchWrap());
         account.addView(valueRow("آخر قراءة رسمية",
-                data.quota == null ? "لا يوجد" : dateText(data.quota.atMs)), matchWrap());
+                data.quota == null ? "لا يوجد" : dateText(data.quota.atMs)
+                        + (isStale(data.quota.atMs) ? " (قديمة)" : "")), matchWrap());
         account.addView(valueRow("حفظ الجلسة", "غير مفعّل"), matchWrap());
         page.addView(account, spaced());
 

@@ -342,8 +342,10 @@ final class RealData {
             // File first: if deletion fails, memory and UI must keep telling the truth.
             // The corrupt backup and temp file carry the same data, so they go too.
             if (file != null) {
-                File[] all = { file, new File(file.getPath() + ".corrupt"),
-                        new File(file.getPath() + ".tmp") };
+                // Side files first: if one cannot go, the main history is still intact
+                // and the failure message stays true.
+                File[] all = { new File(file.getPath() + ".tmp"),
+                        new File(file.getPath() + ".corrupt"), file };
                 for (File f : all) if (f.exists() && !f.delete()) return false;
             }
             quotas.clear(); dsls.clear(); deviceLists.clear();
