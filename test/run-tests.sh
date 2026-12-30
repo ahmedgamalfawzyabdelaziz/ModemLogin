@@ -62,6 +62,7 @@ UNIT_SUITES=(SkipTest LogTest AuditTest AuditReasonTest)
 [ -f test/RealDataTest.java ] && UNIT_SUITES+=(RealDataTest)
 [ -f test/UpdateTest.java ] && UNIT_SUITES+=(UpdateTest)
 [ -f test/DiagnosticsExportTest.java ] && UNIT_SUITES+=(DiagnosticsExportTest)
+[ -f test/WePortalTest.java ] && UNIT_SUITES+=(WePortalTest)
 
 # Mock-modem suites: "ClassName:mock -D flags". The flags are the ones each
 # suite's header comment documents; LegacyServer reads them as booleans.

@@ -15,6 +15,10 @@ final class Prefs {
     private static final String KEY_ANIM = "connect_anim";
     private static final String KEY_STRIP = "status_strip";
     private static final String KEY_REFUSALS = "post_refusals";
+    private static final String KEY_WE_KEEP_SESSION = "we_keep_session";
+    private static final String KEY_WE_ATTEMPTS = "we_auto_attempts";
+    private static final String KEY_WE_LAST_ATTEMPT = "we_auto_last_attempt";
+    private static final String KEY_WE_LAST_REFRESH = "we_last_refresh";
 
     private final SharedPreferences sp;
 
@@ -61,4 +65,24 @@ final class Prefs {
     int postRefusals() { return sp.getInt(KEY_REFUSALS, 0); }
 
     void setPostRefusals(int n) { sp.edit().putInt(KEY_REFUSALS, n < 0 ? 0 : n).apply(); }
+
+    // WE portal: only counters/timestamps and the keep-session choice live here. Credentials and
+    // cookies live encrypted in CredentialStore files, never in preferences.
+    boolean weKeepSession() { return sp.getBoolean(KEY_WE_KEEP_SESSION, true); }
+    void setWeKeepSession(boolean on) {
+        sp.edit().putBoolean(KEY_WE_KEEP_SESSION, on).apply();
+    }
+    int weAutoAttempts() { return sp.getInt(KEY_WE_ATTEMPTS, 0); }
+    long weLastAutoAttempt() { return sp.getLong(KEY_WE_LAST_ATTEMPT, 0L); }
+    void recordWeAutoAttempt(long nowMs) {
+        sp.edit().putInt(KEY_WE_ATTEMPTS, weAutoAttempts() + 1)
+                .putLong(KEY_WE_LAST_ATTEMPT, nowMs).apply();
+    }
+    void resetWeAutoAttempts() {
+        sp.edit().putInt(KEY_WE_ATTEMPTS, 0).putLong(KEY_WE_LAST_ATTEMPT, 0L).apply();
+    }
+    long weLastRefresh() { return sp.getLong(KEY_WE_LAST_REFRESH, 0L); }
+    void setWeLastRefresh(long nowMs) {
+        sp.edit().putLong(KEY_WE_LAST_REFRESH, nowMs).apply();
+    }
 }

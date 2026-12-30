@@ -57,8 +57,8 @@ never appear in the log.
   actually visited (action/config names rejected, query extras dropped), the home page,
   documented fallbacks, and status-like pages linked by href/frame/GET-form/script literals.
   Redirects are revalidated, unrecognised fields stay
-  unavailable. No WE endpoint is guessed: official quota wiring waits for the user to sign in
-  personally and approve inspecting the official portal.
+  unavailable. No WE endpoint is guessed: the official portal is opened in-app (below) and only
+  its visible quota page is read, after the user signs in personally.
 - The original router page, unchanged in purpose, behind a «صفحة الراوتر» button on Home and
   Router Settings. Back returns to the shell.
 - All controls sit behind one small corner menu, which holds: the saved login, connection details,
@@ -70,7 +70,7 @@ never appear in the log.
 - A speed test that runs only when tapped, a network check (router, DNS, internet), and a settings
   check that reads the router's own pages and suggests improvements. The settings check never
   changes anything on the router.
-- A redacted, shareable log includes the build line `start version 4.3.8-no-pagepack (43)`, so you can identify the installed build.
+- A redacted, shareable log includes the build line `start version 4.3.9-no-pagepack (44)`, so you can identify the installed build.
 - Modem file responses are captured and saved locally. On Android 10 and later they go to Downloads; on earlier versions they go to the app-specific Downloads folder.
 - In-app update on the Account page: a throttled check on open plus an always-available
   «التحقق من التحديثات» button against the public GitHub Releases of this repository (no token).
@@ -86,6 +86,18 @@ never appear in the log.
   passwords, tokens, cookies, full MACs, device IPs, IPv6 addresses, device names, SSIDs,
   PPPoE usernames, line numbers, query strings, or signed URLs are included, and nothing is
   uploaded automatically.
+- Official WE portal (`https://my.te.eg`, exact official hosts only) in its own WebView: the user
+  signs in personally (CAPTCHA/2FA are theirs to complete, never bypassed), then «قراءة الباقة»
+  reads only the visible text of the quota page and saves a dated official snapshot shown on Home
+  and Account. Username/password are saved only if the user explicitly enters them in the app,
+  encrypted with AES/GCM under an Android Keystore key on the phone only (`allowBackup=false`, so
+  no cloud backup and a reinstall deletes them; never logged or in diagnostics export). Autofill
+  and bounded auto-relogin (max two attempts, ten minutes apart, then a six-hour pause; never
+  after CAPTCHA or a rejected login) happen only on the exact official host, so reopening WE
+  normally lands already connected; WE may still force expiry, in which case the app says so.
+  Editing/deleting saved WE data asks for the device credential when one is set, and a delete
+  button removes credentials, cookie backup and the WebView session. A failed quota parse saves a
+  structure-only trace (known labels/counts, no identifiers) included in diagnostics export.
 - Permissions: `INTERNET` and `REQUEST_INSTALL_PACKAGES`. No storage permission, location, or accounts.
 
 ## How it fits together
@@ -250,6 +262,7 @@ no cookie values.
 | 4.1 | Captures modem file responses and saves them instead of letting the WebView drop them. |
 | 4.2 | Phase 1 foundation: five-page Arabic RTL shell with labelled mock data (light/dark, teal/navy), original router page behind a button; loopback proxy now requires a per-process session secret, autofill/click limited to the confirmed login form, session cookies never cached, connection pool keyed by TLS identity; frozen build (never generates a signing key, no-pagepack labelled) with CI workflow and a portable test runner. New signing key: installing 4.2 over 4.1 requires uninstalling first, which clears the saved login. |
 | 4.2.1 | Narrow experience fixes before first install: router-page failure now reopens on a clear retry card instead of a blank WebView; leaving/re-entering during load or login resumes without reloading or consuming an auto-login attempt; the demo state switcher is hidden in normal use (mock label and designed states remain); diagnostics before the router page was opened once explains that clearly in Arabic. |
+| 4.3.9 | Official WE portal in-app (exact my.te.eg/te.eg hosts): personal sign-in, visible quota-page reading into dated official snapshots, explicitly saved username/password encrypted under Android Keystore on-phone only with device-credential guard and delete, persistent session with bounded auto-relogin (never after CAPTCHA/rejection), silent six-hour refresh, and structure-only WE trace in diagnostics export. |
 | 4.3.8 | Diagnostics export (.txt, redacted, user-shared only) from Diagnostics/Account, capped local last-discovery trace with per-page outcome/reason counts, specific discovery failure messages, frame/meta/GET-form/script menu-link following, opaque visited-page re-reads, redirect revalidation, and discovery-local cookie rotation without overwriting the live session. |
 | 4.3.7 | DSL/client discovery reads firmware input-value and script-filled (Transfer_meaning) cells, never accepts a known label as a value, drops pre-fix shifted snapshots, follows onclick status menus to depth three with DSL/client priority, a 15 s per-page deadline, progress text and cancel; wavy progress has no track line under the wave. |
 | 4.3.6 | Read-only discovery follows safe Internet/Local Network status links to depth two and parses the firmware DSL Link Information Up/Down pairs and WLAN/LAN Client-N blocks (IPv6 presence only, MAC masked in display/export); wavy teal progress for update download percent and indeterminate checks/discovery/router loading, respecting reduced motion. |

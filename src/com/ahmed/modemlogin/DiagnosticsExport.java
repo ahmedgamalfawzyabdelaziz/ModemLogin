@@ -23,6 +23,7 @@ final class DiagnosticsExport {
 
     static final int MAX_TRACE_BYTES = 64 * 1024;
     static final String TRACE_HEADER = "ModemLogin last discovery trace (redacted) v1";
+    static final String WE_TRACE_HEADER = "ModemLogin last WE portal trace (redacted) v1";
 
     static final class Info {
         long exportedAtMs;
@@ -41,7 +42,9 @@ final class DiagnosticsExport {
         int snapshotCount;
         String latestDslAt;
         String latestDevicesAt;
+        String latestQuotaAt;
         String lastDiscoveryTrace;
+        String lastWeTrace;
     }
 
     static String build(Info info) {
@@ -63,6 +66,7 @@ final class DiagnosticsExport {
         out.append("snapshotCount=").append(Math.max(0, in.snapshotCount)).append('\n');
         out.append("latestDslAt=").append(value(in.latestDslAt)).append('\n');
         out.append("latestDevicesAt=").append(value(in.latestDevicesAt)).append('\n');
+        out.append("latestQuotaAt=").append(value(in.latestQuotaAt)).append('\n');
         out.append("\n== performance/cache ==\n");
         out.append(in.performance == null || in.performance.trim().length() == 0
                 ? "unavailable (router page/proxy not started in this run)\n"
@@ -72,6 +76,13 @@ final class DiagnosticsExport {
             out.append("no discovery trace saved yet; run read-only discovery, then export again\n");
         } else {
             out.append(ensureNewline(in.lastDiscoveryTrace.trim()));
+        }
+        out.append("\n== last WE portal ==\n");
+        if (in.lastWeTrace == null || in.lastWeTrace.trim().length() == 0) {
+            out.append("no WE portal trace saved yet; open WE, reach the quota page, "
+                    + "press read, then export again\n");
+        } else {
+            out.append(ensureNewline(in.lastWeTrace.trim()));
         }
         out.append("\n== redaction ==\n");
         out.append("No passwords, tokens, cookies, full MAC addresses, device IPs, IPv6 addresses, "
@@ -167,7 +178,8 @@ final class DiagnosticsExport {
             if (file == null || trace == null) return false;
             String safe = redact(trace.trim());
             if (safe.length() == 0) return false;
-            if (!safe.startsWith(TRACE_HEADER)) safe = TRACE_HEADER + "\n" + safe;
+            if (!safe.startsWith(TRACE_HEADER) && !safe.startsWith(WE_TRACE_HEADER))
+                safe = TRACE_HEADER + "\n" + safe;
             byte[] data = safe.getBytes(StandardCharsets.UTF_8);
             if (data.length > MAX_TRACE_BYTES) {
                 String clipped = new String(data, 0, MAX_TRACE_BYTES - 128,
@@ -214,7 +226,7 @@ final class DiagnosticsExport {
                     off += n;
                 }
                 String text = new String(data, 0, off, StandardCharsets.UTF_8).trim();
-                if (!text.startsWith(TRACE_HEADER)) return null;
+                if (!text.startsWith(TRACE_HEADER) && !text.startsWith(WE_TRACE_HEADER)) return null;
                 // Re-redact on load: an old/corrupt/hand-edited trace gets no free pass.
                 return redact(text);
             } catch (Exception e) {

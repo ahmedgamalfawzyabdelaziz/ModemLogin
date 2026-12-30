@@ -672,13 +672,116 @@ final class RealData {
         if (text == null) return null;
         String normalized = normalizeDigits(text);
         Double remaining = labelledGb(normalized,
-                "المتبقي", "متبقي", "remaining", "left");
+                "المتبقي من الباقة", "السعة المتبقية", "المتبقي", "متبقي",
+                "remaining quota", "remaining balance", "remaining", "available quota", "left");
         Double used = labelledGb(normalized,
-                "المستهلك", "المستخدم", "used", "consumed");
+                "المستهلك من الباقة", "السعة المستهلكة", "المستهلك", "المستخدم",
+                "used quota", "consumed", "usage", "used");
         Double total = labelledGb(normalized,
-                "الإجمالي", "الاجمالي", "إجمالي الباقة", "total", "حجم الباقة");
-        QuotaSnapshot s = new QuotaSnapshot(atMs, source, null, total, used, remaining, null);
+                "إجمالي الباقة", "اجمالي الباقة", "حجم الباقة", "السعة الأساسية",
+                "total quota", "package size", "basic quota", "total",
+                "الإجمالي", "الاجمالي");
+        if (remaining == null || total == null) {
+            Double[] ofPair = remainingOfTotal(normalized);
+            if (ofPair != null) {
+                if (remaining == null) remaining = ofPair[0];
+                if (total == null) total = ofPair[1];
+            }
+        }
+        QuotaSnapshot s = new QuotaSnapshot(atMs, source, labelledPlan(normalized),
+                total, used, remaining, labelledRenewal(normalized));
         return s.usable() ? s : null;
+    }
+
+    /** "104.82 GB من 150 GB" near a quota/remaining label: remaining of total, never a bare pair. */
+    private static Double[] remainingOfTotal(String text) {
+        Pattern pair = Pattern.compile(
+                "([0-9]+(?:[.,][0-9]+)?)\\s*(GB|GiB|MB|MiB|جيجا|جيجابايت|ميجا)"
+                        + "\\s*(?:من|of|/)\\s*"
+                        + "([0-9]+(?:[.,][0-9]+)?)\\s*(GB|GiB|MB|MiB|جيجا|جيجابايت|ميجا)",
+                Pattern.CASE_INSENSITIVE);
+        Matcher m = pair.matcher(text);
+        while (m.find()) {
+            String before = text.substring(Math.max(0, m.start() - 90), m.start())
+                    .toLowerCase(Locale.ROOT);
+            if (!(before.contains("متبقي") || before.contains("باقة")
+                    || before.contains("remaining") || before.contains("quota")
+                    || before.contains("available"))) continue;
+            double rem = gbValue(m.group(1), m.group(2));
+            double tot = gbValue(m.group(3), m.group(4));
+            if (tot > 0 && rem >= 0 && rem <= tot) return new Double[]{rem, tot};
+        }
+        return null;
+    }
+
+    private static double gbValue(String number, String unit) {
+        double value = Double.parseDouble(number.replace(',', '.'));
+        if (unit != null && (unit.equalsIgnoreCase("MB") || unit.equalsIgnoreCase("MiB")
+                || unit.equals("ميجا"))) value /= 1024.0;
+        return value;
+    }
+
+    private static String labelledPlan(String text) {
+        String[] labels = { "اسم الباقة", "الباقة الحالية", "current plan", "plan name",
+                "package name", "current package" };
+        String low = text.toLowerCase(Locale.ROOT);
+        for (String label : labels) {
+            int at = low.indexOf(label.toLowerCase(Locale.ROOT));
+            if (at < 0) continue;
+            String rest = text.substring(at + label.length());
+            rest = rest.replaceFirst("^[\\s:：\\-]+", "");
+            int end = rest.length();
+            for (char stop : new char[]{'\n', '\r', ';', '؛'}) {
+                int i = rest.indexOf(stop);
+                if (i >= 0) end = Math.min(end, i);
+            }
+            String plan = rest.substring(0, Math.min(end, 80)).trim();
+            // A plan name is short and never a phone/account number or a credential label.
+            if (plan.length() < 2 || plan.length() > 80) continue;
+            if (plan.replaceAll("[^0-9]", "").length() >= 10) continue;
+            String pl = plan.toLowerCase(Locale.ROOT);
+            if (pl.contains("password") || pl.contains("كلمة المرور")
+                    || pl.contains("username") || pl.contains("رقم الخدمة")) continue;
+            return plan;
+        }
+        return null;
+    }
+
+    private static Long labelledRenewal(String text) {
+        String[] labels = { "تاريخ التجديد", "موعد التجديد", "تجديد الباقة", "ينتهي في",
+                "تاريخ الانتهاء", "الانتهاء", "renewal date", "renewal", "expiry date",
+                "expires on", "valid until" };
+        String low = text.toLowerCase(Locale.ROOT);
+        Pattern date = Pattern.compile(
+                "(20\\d\\d)[-/](\\d{1,2})[-/](\\d{1,2})"
+                        + "|(\\d{1,2})[-/](\\d{1,2})[-/](20\\d\\d)");
+        for (String label : labels) {
+            int at = low.indexOf(label.toLowerCase(Locale.ROOT));
+            if (at < 0) continue;
+            int from = at + label.length();
+            Matcher m = date.matcher(text.substring(from, Math.min(text.length(), from + 64)));
+            if (!m.find()) continue;
+            try {
+                int year, month, day;
+                if (m.group(1) != null) {
+                    year = Integer.parseInt(m.group(1));
+                    month = Integer.parseInt(m.group(2));
+                    day = Integer.parseInt(m.group(3));
+                } else {
+                    day = Integer.parseInt(m.group(4));
+                    month = Integer.parseInt(m.group(5));
+                    year = Integer.parseInt(m.group(6));
+                }
+                java.util.Calendar c = java.util.Calendar.getInstance();
+                c.setLenient(false);
+                c.clear();
+                c.set(year, month - 1, day);
+                return c.getTimeInMillis();
+            } catch (Exception ignored) {
+                // An impossible date is unknown, never guessed.
+            }
+        }
+        return null;
     }
 
     private static Double labelledGb(String text, String... labels) {
@@ -687,13 +790,17 @@ final class RealData {
             int at = labelIndex(low, label.toLowerCase(Locale.ROOT));
             if (at < 0) continue;
             int from = at + label.length();
-            int to = Math.min(text.length(), from + 48);
-            Matcher m = NUMBER_UNIT.matcher(text.substring(from, to));
+            int to = Math.min(text.length(), from + 80);
+            String window = text.substring(from, to);
+            String windowLow = window.toLowerCase(Locale.ROOT);
+            for (String stop : new String[]{"المتبقي", "المستهلك", "المستخدم",
+                    "حجم الباقة", "remaining", "used", "consumed", "total"}) {
+                int stopAt = window.toLowerCase(Locale.ROOT).indexOf(stop);
+                if (stopAt > 0) window = window.substring(0, stopAt);
+            }
+            Matcher m = NUMBER_UNIT.matcher(window);
             if (!m.find()) continue;
-            double value = Double.parseDouble(m.group(1).replace(',', '.'));
-            String unit = m.group(2);
-            if (unit != null && (unit.equalsIgnoreCase("MB") || unit.equalsIgnoreCase("MiB")
-                    || unit.equals("ميجا"))) value /= 1024.0;
+            double value = gbValue(m.group(1), m.group(2));
             if (value >= 0) return value;
         }
         return null;

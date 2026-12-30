@@ -18,29 +18,40 @@ import javax.crypto.spec.GCMParameterSpec;
  * The file in app-private storage holds only IV + ciphertext. Nothing is logged or kept in preferences.
  */
 final class CredentialStore {
-    private static final String ALIAS = "modem_login_key";
-    private static final String FILE = "cred.bin";
+    private final String alias;
     private final File file;
     /** Why the last load() gave nothing, in words fit for the log. Never a value. */
     private String lastFailure = "not read yet";
 
+    /** Router login store (original alias/file, unchanged so saved router logins survive). */
     CredentialStore(Context ctx) {
-        file = new File(ctx.getFilesDir(), FILE);
+        this(ctx, "modem_login_key", "cred.bin");
+    }
+
+    /**
+     * A separate encrypted store (WE credentials, WE cookie backup): its own Keystore alias and
+     * file, so deleting WE data never touches the router login and vice versa. The app manifest
+     * sets allowBackup=false, and the Keystore key never leaves the phone, so a reinstall or a
+     * cloud restore cannot resurrect these values.
+     */
+    CredentialStore(Context ctx, String alias, String fileName) {
+        this.alias = alias;
+        file = new File(ctx.getFilesDir(), fileName);
     }
 
     private SecretKey key() throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
-        if (!ks.containsAlias(ALIAS)) {
+        if (!ks.containsAlias(alias)) {
             KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-            kg.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+            kg.init(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
                     .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                     .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                     .setKeySize(256)
                     .build());
             return kg.generateKey();
         }
-        return (SecretKey) ks.getKey(ALIAS, null);
+        return (SecretKey) ks.getKey(alias, null);
     }
 
     boolean exists() { return file.exists(); }
@@ -57,12 +68,19 @@ final class CredentialStore {
         c.init(Cipher.ENCRYPT_MODE, key());
         byte[] iv = c.getIV();
         byte[] enc = c.doFinal(plain);
-        FileOutputStream o = new FileOutputStream(file);
+        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
+        FileOutputStream o = new FileOutputStream(tmp);
         try {
             o.write(iv.length);
             o.write(iv);
             o.write(enc);
+            o.flush();
+            o.getFD().sync();
         } finally { o.close(); }
+        if (!tmp.renameTo(file)) {
+            tmp.delete();
+            throw new java.io.IOException("could not store credentials");
+        }
     }
 
     /** Why the last load() gave nothing: nothing saved, or the saved one could not be read. */
@@ -101,10 +119,11 @@ final class CredentialStore {
 
     void forget() {
         file.delete();
+        new File(file.getParentFile(), file.getName() + ".tmp").delete();
         try {
             KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
             ks.load(null);
-            if (ks.containsAlias(ALIAS)) ks.deleteEntry(ALIAS);
+            if (ks.containsAlias(alias)) ks.deleteEntry(alias);
         } catch (Exception ignored) { }
     }
 }

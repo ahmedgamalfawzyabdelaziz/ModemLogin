@@ -165,8 +165,17 @@ public class SecurityTest {
         check(main.contains("onExportSnapshots") && main.contains("onDeleteSnapshots")
                         && main.contains("confirmDeleteSnapshots"),
                 "snapshot export/delete are explicit actions with confirmation");
-        check(shell.contains("تسجيل دخول WE لاحقًا") && shell.contains("موافقة منفصلة"),
-                "WE login gate is explicit and disabled until approved");
+        check(shell.contains("فتح WE الرسمي وتسجيل الدخول")
+                        && shell.contains("حذف بيانات WE المحفوظة")
+                        && shell.contains("مشفرين بمفتاح Android Keystore")
+                        && shell.contains("مفيش نسخ احتياطي سحابي"),
+                "WE login is official-only with encrypted on-phone saving and delete");
+        check(main.contains("WePortal.allowedUrl(url)")
+                        && main.contains("weStore = new CredentialStore(this, \"we_login_key\"")
+                        && main.contains("confirmDeleteWeData")
+                        && main.contains("guardWeCredentialEdit")
+                        && main.contains("AutoLoginPolicy.mayAttempt"),
+                "WE autofill is host-gated, separately encrypted, guarded and bounded");
 
         // Release gate (every button): recreation, back history, speed warning, confirms.
         check(main.contains("private static MainActivity current")

@@ -78,6 +78,12 @@ public final class ShellUi {
         /** Delete the locally saved last-discovery trace (coordinator confirms first). */
         default void onDeleteDiagnostics() { }
 
+        /** Open the official WE portal (user signs in personally; saved login autofills there). */
+        default void onOpenWe() { }
+
+        /** Delete saved WE credentials/session (coordinator confirms first). */
+        default void onDeleteWeData() { }
+
         /** Delete all local snapshots (the coordinator confirms first). */
         default void onDeleteSnapshots() { }
 
@@ -115,6 +121,8 @@ public final class ShellUi {
     private FrameLayout overlay;
     private TextView diagNote;
     private boolean diagnosticsTraceExists;
+    private boolean weCredentialsSaved;
+    private boolean weKeepSession = true;
 
     private RealData.View data;
     private UpdateManager.View updateView;
@@ -531,7 +539,8 @@ public final class ShellUi {
             hero.addView(text("باقة WE", 15, p.heroDim, true), matchWrap());
             hero.addView(text("لسه ما اتصلتش", 30, p.onNavy, true), matchWrap());
             hero.addView(text("مفيش قراءة رسمية محفوظة لسه، فمفيش أرقام معروضة. "
-                    + "تسجيل دخول WE هيكون بنفسك لاحقًا وبموافقة منفصلة.",
+                    + "افتح WE الرسمي من صفحة الحساب وسجّل دخولك بنفسك، "
+                    + "وبعدين دوس قراءة الباقة.",
                     15, p.onNavy, false), matchWrap());
         } else {
             hero.addView(text(quota.plan == null ? (quota.source == RealData.Source.WE_OFFICIAL ? "باقة WE الرسمية" : "باقة WE") : quota.plan,
@@ -716,6 +725,11 @@ public final class ShellUi {
         diagnosticsTraceExists = exists;
     }
 
+    public void setWeState(boolean credentialsSaved, boolean keepSession) {
+        weCredentialsSaved = credentialsSaved;
+        weKeepSession = keepSession;
+    }
+
     private LinearLayout diagnosticsPage() {
         LinearLayout page = pageBody(Page.DIAGNOSTICS,
                 "فحوصات الاتصال — النتائج المعروضة تجريبية حتى يُربط الفحص الحقيقي.");
@@ -827,17 +841,35 @@ public final class ShellUi {
         account.addView(valueRow("آخر قراءة رسمية",
                 data.quota == null ? "لا يوجد" : dateText(data.quota.atMs)
                         + (isStale(data.quota.atMs) ? " (قديمة)" : "")), matchWrap());
-        account.addView(valueRow("حفظ الجلسة", "غير مفعّل"), matchWrap());
+        account.addView(valueRow("بيانات دخول WE",
+                weCredentialsSaved ? "محفوظة مشفرة على الهاتف" : "مش محفوظة"), matchWrap());
+        account.addView(valueRow("حفظ الجلسة",
+                weKeepSession ? "مفعّل — إعادة دخول تلقائية عند انتهاء الجلسة" : "غير مفعّل"),
+                matchWrap());
         page.addView(account, spaced());
 
-        Button link = primaryButton("تسجيل دخول WE لاحقًا");
-        link.setEnabled(false);
-        link.setAlpha(0.55f);
-        link.setContentDescription("تسجيل دخول WE لاحقًا، غير مفعّل بعد");
+        Button link = primaryButton("فتح WE الرسمي وتسجيل الدخول");
+        link.setContentDescription("فتح بوابة WE الرسمية my.te.eg وتسجيل الدخول بنفسك");
+        link.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onOpenWe();
+            }
+        });
         page.addView(link, spaced());
-        page.addView(noteCard("الخطوة دي محتاجة تسجيل دخولك بنفسك في البوابة الرسمية "
-                + "وموافقة منفصلة على فحصها. مش هنخمّن رابط أو طريقة وصول، "
-                + "ومش هتتطلب كلمة مرورك في المحادثة."), spaced());
+        page.addView(noteCard("الدخول على my.te.eg الرسمي بس. لو اخترت حفظ اسم المستخدم "
+                + "وكلمة المرور، بيتحفظوا مشفرين بمفتاح Android Keystore على هاتفك فقط: "
+                + "مش في المحادثة، ومش في سجل أو تصدير التشخيص، ومفيش نسخ احتياطي سحابي. "
+                + "الملء التلقائي وإعادة الدخول بيحصلوا على نطاق WE الرسمي بس، "
+                + "ومفيش تجاوز CAPTCHA أو تحقق بخطوتين — لو WE طلبتهم هتكملهم بنفسك."), spaced());
+        Button deleteWe = ghostButton("حذف بيانات WE المحفوظة");
+        deleteWe.setEnabled(weCredentialsSaved);
+        deleteWe.setAlpha(weCredentialsSaved ? 1f : 0.55f);
+        deleteWe.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onDeleteWeData();
+            }
+        });
+        page.addView(deleteWe, spaced());
 
         page.addView(updateCard(), spaced());
 

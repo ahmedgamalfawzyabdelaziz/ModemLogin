@@ -28,6 +28,9 @@ import android.webkit.ValueCallback;
 import android.webkit.CookieManager;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.WebStorage;
+import android.app.KeyguardManager;
+import android.content.Context;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -66,6 +69,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private static boolean startBusy;
     private Prefs prefs;
     private CredentialStore store;
+    private CredentialStore weStore;
+    private CredentialStore weCookieStore;
+    private static DiagnosticsExport.TraceStore weTrace;
 
     private FrameLayout root;
     private WebView web;
@@ -144,6 +150,16 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private static final java.util.concurrent.atomic.AtomicBoolean discoveryCancel =
             new java.util.concurrent.atomic.AtomicBoolean();
     private boolean routerOpen;
+    private View weRoot;
+    private WebView weWeb;
+    private TextView weStatus;
+    private boolean weOpen;
+    private boolean weInspectBusy;
+    private long weLastInspectAt;
+    private String weLastInspectUrl;
+    private boolean weAutoSubmittedThisLoad;
+    private static final int REQ_WE_CREDENTIAL_GUARD = 4319;
+    private Runnable pendingWeGuardAction;
     private boolean autofillPending;
     private boolean diagBusy;
     private boolean shareBusy;
@@ -170,6 +186,11 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         prefs = new Prefs(this);
         policy = new LoginPolicy(prefs.postRefusals());
         store = new CredentialStore(this);
+        weStore = new CredentialStore(this, "we_login_key", "we-cred.bin");
+        weCookieStore = new CredentialStore(this, "we_cookie_key", "we-cookies.bin");
+        if (weTrace == null)
+            weTrace = new DiagnosticsExport.TraceStore(
+                    new File(getFilesDir(), "last-we.txt"));
         if (diagnosticsTrace == null)
             diagnosticsTrace = new DiagnosticsExport.TraceStore(
                     new File(getFilesDir(), "last-discovery.txt"));
@@ -192,6 +213,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             autoTriedUrl = b.getString("autoTriedUrl");
             autoCapped = b.getBoolean("autoCapped", false);
             if (b.getBoolean("routerOpen", false)) openRouterPage();
+            if (b.getBoolean("weOpen", false)) openWePortal();
             if (b.getBoolean("sheetOpen", false)) openSheet();
             if (b.getBoolean("diagOpen", false)) {
                 diagText.setText("التشخيص اتقفل بسبب إعادة إنشاء الشاشة؛ شغّله تاني.");
@@ -203,6 +225,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         // user opens the original router page; discovery reuses that signed-in session.
         // Light update check on open (throttled inside); never downloads by itself.
         if (updateManager != null) updateManager.maybeAutoCheck();
+        maybeSilentWeRefresh();
     }
 
     private void updatePrimary() {
@@ -411,6 +434,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             public void onExportSnapshots() { exportSnapshots(); }
             public void onExportDiagnostics() { exportDiagnostics(); }
             public void onDeleteDiagnostics() { confirmDeleteDiagnostics(); }
+            public void onOpenWe() { openWePortal(); }
+            public void onDeleteWeData() { confirmDeleteWeData(); }
             public void onDeleteSnapshots() { confirmDeleteSnapshots(); }
             public void onUpdatePrimary() { updatePrimary(); }
             public void onUpdateSecondary() {
@@ -422,6 +447,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
             }
         }, snapshots.view(discoveryMessage, discoveryBusy));
         shell.setDiagnosticsTraceExists(diagnosticsTrace != null && diagnosticsTrace.exists());
+        shell.setWeState(weStore != null && weStore.exists(),
+                prefs != null && prefs.weKeepSession());
         shell.setMockAutoResolve(false); // real states only; no fake refresh resolution
         shell.setStateBarVisible(false); // demo state switcher must not trap the user
         shellRoot = shell.root();
@@ -436,6 +463,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         buildSheet();
         buildDiagnostics();
         buildLog();
+        buildWePortal();
 
         root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
@@ -2238,6 +2266,8 @@ private void confirmClearCache() {
     // ------------------------------------------------------------------ phase 2 real data
 
     private void refreshShellData() {
+        if (shell != null) shell.setWeState(weStore != null && weStore.exists(),
+                prefs != null && prefs.weKeepSession());
         if (shell != null) shell.setDiagnosticsTraceExists(
                 diagnosticsTrace != null && diagnosticsTrace.exists());
         if (shell != null && snapshots != null)
@@ -2404,6 +2434,9 @@ private void confirmClearCache() {
             info.latestDevicesAt = snapshots == null || snapshots.latestDevices() == null ? null
                     : String.valueOf(snapshots.latestDevices().atMs);
             info.lastDiscoveryTrace = diagnosticsTrace == null ? null : diagnosticsTrace.load();
+            info.lastWeTrace = weTrace == null ? null : weTrace.load();
+            info.latestQuotaAt = snapshots == null || snapshots.latestQuota() == null ? null
+                    : String.valueOf(snapshots.latestQuota().atMs);
 
             String text = DiagnosticsExport.build(info);
             java.io.File dir = new java.io.File(getCacheDir(), LogFileProvider.DIR);
@@ -2482,6 +2515,464 @@ private void confirmClearCache() {
                 .show();
     }
 
+    // ------------------------------------------------------------------ WE portal
+
+    /**
+     * Official WE portal in its own WebView, restricted to WE's official hosts. The user signs in
+     * personally; credentials they explicitly save are encrypted under an Android Keystore key on
+     * this phone only (allowBackup=false, never logged/exported) and are injected only into a page
+     * whose current URL is an exact official host. Session cookies persist in the app-private
+     * WebView store, with an encrypted backup of the cookies Android exposes, so reopening WE
+     * normally lands already connected; if WE expired the session, one bounded auto-relogin runs
+     * and CAPTCHA/2FA or a rejected password hands control back to the user with a clear message.
+     */
+    private void buildWePortal() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(col(R.color.bg));
+        box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(8), dp(8), dp(8), dp(8));
+        bar.setBackgroundColor(col(R.color.card));
+        TextView back = pill("رجوع", R.drawable.btn_ghost, R.color.text);
+        back.setPadding(dp(16), dp(10), dp(16), dp(10));
+        back.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { closeWePortal(); }
+        });
+        bar.addView(back, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
+        TextView read = pill("قراءة الباقة", R.drawable.btn_primary, R.color.accent_ink);
+        read.setPadding(dp(16), dp(10), dp(16), dp(10));
+        read.setContentDescription("قراءة الباقة من صفحة WE الرسمية الظاهرة");
+        read.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { inspectWePage(true); }
+        });
+        LinearLayout.LayoutParams readLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+        readLp.setMarginStart(dp(8));
+        bar.addView(read, readLp);
+        TextView creds = pill("بيانات WE المحفوظة", R.drawable.btn_ghost, R.color.text);
+        creds.setPadding(dp(16), dp(10), dp(16), dp(10));
+        creds.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { guardWeCredentialEdit(new Runnable() {
+                public void run() { showWeCredentialDialog(); }
+            }); }
+        });
+        LinearLayout.LayoutParams credsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+        credsLp.setMarginStart(dp(8));
+        bar.addView(creds, credsLp);
+        box.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        weStatus = new TextView(this);
+        weStatus.setTextSize(14);
+        weStatus.setTextColor(col(R.color.text_dim));
+        weStatus.setPadding(dp(16), dp(8), dp(16), dp(8));
+        weStatus.setText("WE الرسمي: my.te.eg — سجّل دخولك بنفسك، وبعد ما توصل لصفحة الباقة "
+                + "دوس «قراءة الباقة».");
+        box.addView(weStatus, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        weWeb = new WebView(this);
+        noAutofill(weWeb);
+        WebSettings ws = weWeb.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setSaveFormData(false);
+        ws.setSavePassword(false);
+        ws.setAllowFileAccess(false);
+        ws.setAllowContentAccess(false);
+        ws.setBuiltInZoomControls(true);
+        ws.setDisplayZoomControls(false);
+        ws.setUseWideViewPort(true);
+        ws.setLoadWithOverviewMode(true);
+        if (Build.VERSION.SDK_INT >= 21)
+            ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        CookieManager cookies = CookieManager.getInstance();
+        cookies.setAcceptCookie(true);
+        if (Build.VERSION.SDK_INT >= 21)
+            cookies.setAcceptThirdPartyCookies(weWeb, true); // CAPTCHA widgets the user completes
+        weWeb.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                String url = r.getUrl() == null ? null : r.getUrl().toString();
+                if (WePortal.allowedUrl(url)) return false;
+                Toast.makeText(MainActivity.this,
+                        "الرابط ده بره نطاق WE الرسمي، فمش هيتفتح من هنا.",
+                        Toast.LENGTH_SHORT).show();
+                AppLog.i("we", "blocked non-official navigation");
+                return true;
+            }
+
+            @Override
+            public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
+                weAutoSubmittedThisLoad = false;
+                if (weStatus != null && WePortal.allowedUrl(url))
+                    weStatus.setText("جارٍ فتح WE الرسمي…");
+            }
+
+            @Override
+            public void onPageFinished(WebView v, String url) {
+                if (!WePortal.allowedUrl(url)) return;
+                saveWeCookieBackup();
+                // Give the portal's own scripts a moment to render the quota/login state.
+                v.postDelayed(new Runnable() {
+                    public void run() { inspectWePage(false); }
+                }, 1200);
+            }
+
+            @Override
+            public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                if (r.isForMainFrame() && e.getErrorCode() != -3 && weStatus != null)
+                    weStatus.setText("صفحة WE ما فتحتش (شبكة/اتصال). جرّب تاني وانت متصل بالنت.");
+            }
+        });
+        box.addView(weWeb, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        box.setVisibility(View.GONE);
+        weRoot = box;
+        root.addView(box, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void openWePortal() {
+        if (weRoot == null) return;
+        weOpen = true;
+        weRoot.setVisibility(View.VISIBLE);
+        restoreWeCookieBackup();
+        String url = weWeb.getUrl();
+        if (url == null || !WePortal.allowedUrl(url)) {
+            weWeb.loadUrl(WePortal.START_URL);
+        } else {
+            inspectWePage(false);
+        }
+        refreshShellData();
+    }
+
+    private void closeWePortal() {
+        weOpen = false;
+        if (weRoot != null) weRoot.setVisibility(View.GONE);
+        saveWeCookieBackup();
+        refreshShellData();
+    }
+
+    /** On app open: quietly renew the WE session/quota at most every six hours, no UI shown. */
+    private void maybeSilentWeRefresh() {
+        if (weWeb == null || prefs == null || !prefs.weKeepSession()) return;
+        if (weStore == null || !weStore.exists()) return;
+        long now = System.currentTimeMillis();
+        if (now - prefs.weLastRefresh() < 6L * 60L * 60L * 1000L) return;
+        prefs.setWeLastRefresh(now);
+        restoreWeCookieBackup();
+        if (weWeb.getUrl() == null) weWeb.loadUrl(WePortal.START_URL);
+        else weWeb.reload();
+        AppLog.i("we", "silent session refresh started");
+    }
+
+    private void saveWeCookieBackup() {
+        if (prefs == null || !prefs.weKeepSession() || weCookieStore == null) return;
+        try {
+            String cookie = CookieManager.getInstance().getCookie(WePortal.START_URL);
+            if (cookie != null && cookie.length() > 0 && cookie.length() < 8192)
+                weCookieStore.save("cookies", cookie);
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {
+            // The WebView's own app-private cookie store still holds the session.
+        }
+    }
+
+    private void restoreWeCookieBackup() {
+        if (prefs == null || !prefs.weKeepSession() || weCookieStore == null) return;
+        try {
+            String[] saved = weCookieStore.load();
+            if (saved == null || saved.length < 2 || saved[1] == null) return;
+            CookieManager cookies = CookieManager.getInstance();
+            for (String pair : saved[1].split(";")) {
+                String p = pair.trim();
+                if (p.indexOf('=') > 0)
+                    cookies.setCookie(WePortal.START_URL, p + "; Path=/; Secure");
+            }
+            cookies.flush();
+        } catch (Exception ignored) { }
+    }
+
+    /**
+     * Reads only the visible text of the current official page (never input values). A parsed
+     * quota becomes a dated official snapshot; a login page triggers one bounded auto-relogin
+     * with the saved credentials; CAPTCHA/2FA or a rejected login stops and explains.
+     */
+    private void inspectWePage(final boolean userPressed) {
+        if (weWeb == null || weInspectBusy) return;
+        final String url = weWeb.getUrl();
+        if (!WePortal.allowedUrl(url)) {
+            if (userPressed && weStatus != null)
+                weStatus.setText("الصفحة الحالية مش على نطاق WE الرسمي، فمش هقرأ منها حاجة.");
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (!userPressed && url.equals(weLastInspectUrl) && now - weLastInspectAt < 8000) return;
+        weLastInspectUrl = url;
+        weLastInspectAt = now;
+        weInspectBusy = true;
+        String script = "(function(){var pw=document.querySelector('input[type=password]');"
+                + "var t=(document.body&&document.body.innerText)||'';"
+                + "return (pw?'1':'0')+'\\n'+t.slice(0,120000);})()";
+        weWeb.evaluateJavascript(script, new ValueCallback<String>() {
+            public void onReceiveValue(String value) {
+                weInspectBusy = false;
+                String decoded = WePortal.decodeJsString(value);
+                if (decoded == null) {
+                    if (userPressed && weStatus != null)
+                        weStatus.setText("ما قدرتش أقرأ الصفحة الظاهرة؛ استنى تحميلها ودوس قراءة الباقة تاني.");
+                    return;
+                }
+                boolean hasPassword = decoded.startsWith("1\n");
+                String text = decoded.length() > 2 ? decoded.substring(2) : "";
+                handleWeVisibleText(url, text, hasPassword, userPressed);
+            }
+        });
+    }
+
+    private void handleWeVisibleText(String url, String text, boolean hasPassword,
+                                     boolean userPressed) {
+        long now = System.currentTimeMillis();
+        RealData.QuotaSnapshot quota = RealData.parseQuotaText(
+                text, now, RealData.Source.WE_OFFICIAL);
+        if (quota != null) {
+            boolean saved = snapshots != null && snapshots.addQuota(quota, now);
+            prefs.resetWeAutoAttempts();
+            prefs.setWeLastRefresh(now);
+            saveWeCookieBackup();
+            if (weTrace != null) weTrace.save(WePortal.structureTrace(
+                    url, text, quota, saved ? "quota_saved" : "quota_save_failed", now));
+            discoveryMessage = saved
+                    ? "اتقرت باقة WE الرسمية واتحفظت كلقطة مؤرخة."
+                    : "اتقرت باقة WE لكن حفظ اللقطة محليًا فشل.";
+            if (weStatus != null) weStatus.setText(discoveryMessage
+                    + " تقدر ترجع للوحة وتشوفها في الرئيسية والحساب.");
+            AppLog.i("we", "quota read saved=" + saved);
+            refreshShellData();
+            return;
+        }
+        boolean captcha = WePortal.looksLikeCaptcha(text);
+        boolean rejected = WePortal.looksLikeRejectedLogin(text);
+        boolean login = WePortal.looksLikeLogin(text, hasPassword);
+        String reason = captcha ? "captcha_or_2fa_needs_user"
+                : rejected ? "login_rejected"
+                : login ? "login_page_no_quota" : "quota_labels_not_found";
+        if (weTrace != null) weTrace.save(WePortal.structureTrace(url, text, null, reason, now));
+        if (captcha) {
+            if (weStatus != null) weStatus.setText(
+                    "WE طالب تحقق (CAPTCHA/رمز). كمّله بنفسك هنا، وبعد ما توصل لصفحة الباقة "
+                            + "دوس «قراءة الباقة». مش هتجاوز التحقق ده.");
+            return;
+        }
+        if (rejected) {
+            if (weStatus != null) weStatus.setText(
+                    "WE رفض تسجيل الدخول. لو غيّرت كلمة المرور، حدّثها من «بيانات WE المحفوظة» "
+                            + "أو سجّل دخولك بنفسك هنا. مش هكرر المحاولة تلقائيًا.");
+            return;
+        }
+        if (login) {
+            if (tryWeAutoLogin(url)) return;
+            if (weStatus != null) weStatus.setText(weStore != null && weStore.exists()
+                    ? "الجلسة انتهت وإعادة الدخول التلقائية واقفة مؤقتًا عشان الحساب ما يتقفلش. "
+                            + "سجّل دخولك بنفسك هنا أو استنى شوية وافتح WE تاني."
+                    : "سجّل دخولك بنفسك هنا. لو عايز البرنامج يفضل عامل كونكت، احفظ بياناتك "
+                            + "من «بيانات WE المحفوظة» وهتتحفظ مشفرة على هاتفك فقط.");
+            return;
+        }
+        if (userPressed && weStatus != null)
+            weStatus.setText("الصفحة دي مش باين فيها باقة بأسماء واضحة. افتح صفحة الباقة/الاستهلاك "
+                    + "في WE ودوس «قراءة الباقة» تاني. اتحفظ سجل بنية منقّح (تسميات بس) "
+                    + "تقدر تبعته من «تصدير التشخيص».");
+    }
+
+    /** One bounded auto-relogin on the exact official host; never after CAPTCHA/rejection. */
+    private boolean tryWeAutoLogin(String url) {
+        if (weAutoSubmittedThisLoad) return false;
+        if (!WePortal.allowedUrl(url) || !WePortal.allowedUrl(weWeb.getUrl())) return false;
+        if (prefs == null || !prefs.weKeepSession()) return false;
+        if (weStore == null || !weStore.exists()) return false;
+        long now = System.currentTimeMillis();
+        if (!WePortal.AutoLoginPolicy.mayAttempt(
+                prefs.weAutoAttempts(), prefs.weLastAutoAttempt(), now)) {
+            AppLog.i("we", "auto-login paused: " + WePortal.AutoLoginPolicy.blockedReason(
+                    prefs.weAutoAttempts(), prefs.weLastAutoAttempt(), now));
+            return false;
+        }
+        String[] creds = weStore.load();
+        if (creds == null || creds.length < 2 || creds[0] == null || creds[1] == null
+                || creds[0].trim().length() == 0 || creds[1].length() == 0) return false;
+        prefs.recordWeAutoAttempt(now);
+        weAutoSubmittedThisLoad = true;
+        if (weStatus != null) weStatus.setText("الجلسة انتهت؛ بعيد تسجيل الدخول تلقائيًا على WE الرسمي…");
+        // The script contains the credentials: evaluate it, never log it.
+        weWeb.evaluateJavascript(WePortal.autofillScript(creds[0], creds[1]),
+                new ValueCallback<String>() {
+                    public void onReceiveValue(String value) {
+                        String result = WePortal.decodeJsString(value);
+                        AppLog.i("we", "auto-login fill result=" + result);
+                        if (!"submitted".equals(result) && weStatus != null)
+                            weStatus.setText("ما لقيتش نموذج دخول واضح في الصفحة؛ "
+                                    + "سجّل دخولك بنفسك هنا المرة دي.");
+                    }
+                });
+        return true;
+    }
+
+    /** Device-credential guard for viewing/editing saved WE data; daily login stays frictionless. */
+    private void guardWeCredentialEdit(final Runnable action) {
+        try {
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            if (km != null && km.isDeviceSecure()) {
+                Intent intent = km.createConfirmDeviceCredentialIntent(
+                        "تأكيد الهوية", "عشان تعرض أو تعدّل بيانات WE المحفوظة");
+                if (intent != null) {
+                    pendingWeGuardAction = action;
+                    startActivityForResult(intent, REQ_WE_CREDENTIAL_GUARD);
+                    return;
+                }
+            }
+        } catch (Exception ignored) { }
+        action.run();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_WE_CREDENTIAL_GUARD) {
+            Runnable action = pendingWeGuardAction;
+            pendingWeGuardAction = null;
+            if (resultCode == RESULT_OK && action != null) action.run();
+            else Toast.makeText(this, "اتلغى تأكيد الهوية، فبيانات WE ما اتفتحتش.",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showWeCredentialDialog() {
+        final String[] saved = weStore == null ? null : weStore.load();
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        form.setPadding(dp(20), dp(8), dp(20), dp(8));
+        TextView explain = new TextView(this);
+        explain.setText("اسم المستخدم وكلمة مرور WE بيتحفظوا مشفرين بمفتاح Android Keystore "
+                + "على هاتفك فقط، عشان البرنامج يفضل عامل كونكت وما يطلبش الدخول كل شوية. "
+                + "مش بيتبعتوا لأي حتة غير صفحة WE الرسمية my.te.eg، ومش بيظهروا في سجل "
+                + "أو تصدير التشخيص، ومفيش نسخ احتياطي سحابي. إعادة تثبيت التطبيق بتمسحهم.");
+        explain.setTextSize(14);
+        explain.setTextColor(col(R.color.text_dim));
+        form.addView(explain);
+        final EditText user = new EditText(this);
+        user.setHint("اسم مستخدم WE / رقم الخدمة");
+        user.setSingleLine(true);
+        user.setInputType(InputType.TYPE_CLASS_TEXT);
+        noAutofill(user);
+        if (saved != null && saved.length > 0 && saved[0] != null) user.setText(saved[0]);
+        form.addView(user);
+        final EditText pass = new EditText(this);
+        pass.setHint(saved != null ? "كلمة المرور (سيبها فاضية للإبقاء على المحفوظة)"
+                : "كلمة مرور WE");
+        pass.setSingleLine(true);
+        pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        noAutofill(pass);
+        form.addView(pass);
+        final Switch keep = new Switch(this);
+        keep.setText("خليك عامل كونكت: حفظ الجلسة وإعادة الدخول تلقائيًا عند انتهائها");
+        keep.setChecked(prefs == null || prefs.weKeepSession());
+        form.addView(keep);
+        new AlertDialog.Builder(this)
+                .setTitle("بيانات WE المحفوظة")
+                .setView(form)
+                .setPositiveButton("حفظ مشفر", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        String u = user.getText().toString().trim();
+                        String p = pass.getText().toString();
+                        if (p.length() == 0 && saved != null && saved.length > 1) p = saved[1];
+                        if (u.length() == 0 || p == null || p.length() == 0) {
+                            Toast.makeText(MainActivity.this,
+                                    "اكتب اسم المستخدم وكلمة المرور الأول.",
+                                    Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        try {
+                            weStore.save(u, p);
+                            prefs.setWeKeepSession(keep.isChecked());
+                            prefs.resetWeAutoAttempts();
+                            discoveryMessage = "اتحفظت بيانات WE مشفرة على هاتفك فقط.";
+                            if (weStatus != null) weStatus.setText(discoveryMessage
+                                    + " افتح WE وهيعمل كونكت تلقائيًا على النطاق الرسمي.");
+                            AppLog.i("we", "credentials saved encrypted");
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this,
+                                    "حفظ بيانات WE فشل؛ ما اتحفظش حاجة.",
+                                    Toast.LENGTH_SHORT).show();
+                            AppLog.e("we", "credential save failed", e);
+                        }
+                        refreshShellData();
+                    }
+                })
+                .setNeutralButton("حذف المحفوظ", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        confirmDeleteWeData();
+                    }
+                })
+                .setNegativeButton("إلغاء", null)
+                .show();
+    }
+
+    private void confirmDeleteWeData() {
+        new AlertDialog.Builder(this)
+                .setTitle("حذف بيانات WE المحفوظة؟")
+                .setMessage("هيتمسح اسم المستخدم وكلمة المرور المشفرين وجلسة WE المحفوظة "
+                        + "من الهاتف. لقطات الباقة وبيانات دخول الراوتر مش هتتأثر، "
+                        + "وهتحتاج تسجل دخول WE بنفسك المرة الجاية.")
+                .setPositiveButton("حذف", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        deleteWeData();
+                    }
+                })
+                .setNegativeButton("إلغاء", null)
+                .show();
+    }
+
+    private void deleteWeData() {
+        if (weStore != null) weStore.forget();
+        if (weCookieStore != null) weCookieStore.forget();
+        if (prefs != null) {
+            prefs.resetWeAutoAttempts();
+            prefs.setWeKeepSession(false);
+            prefs.setWeLastRefresh(0L);
+        }
+        try {
+            CookieManager.getInstance().removeAllCookies(new ValueCallback<Boolean>() {
+                public void onReceiveValue(Boolean value) {
+                    CookieManager.getInstance().flush();
+                    // Removing all cookies also drops the loopback proxy cookie; the router
+                    // start path re-sets it, and discovery uses its own session jar.
+                }
+            });
+            WebStorage.getInstance().deleteOrigin("https://my.te.eg");
+            WebStorage.getInstance().deleteOrigin("https://te.eg");
+            WebStorage.getInstance().deleteOrigin("https://www.te.eg");
+        } catch (Exception ignored) { }
+        if (weWeb != null) {
+            weWeb.clearCache(true);
+            weWeb.clearHistory();
+            weWeb.clearFormData();
+            weWeb.loadUrl(WePortal.START_URL);
+        }
+        discoveryMessage = "اتمسحت بيانات WE المحفوظة والجلسة من الهاتف.";
+        if (weStatus != null) weStatus.setText(discoveryMessage);
+        AppLog.i("we", "saved WE data deleted");
+        refreshShellData();
+    }
+
     // ------------------------------------------------------------------ lifecycle
 
     @Override
@@ -2492,6 +2983,11 @@ private void confirmClearCache() {
         }
         if (logOverlay != null && logOverlay.getVisibility() == View.VISIBLE) {
             logOverlay.setVisibility(View.GONE);
+            return;
+        }
+        if (weOpen) {
+            if (weWeb != null && weWeb.canGoBack()) { weWeb.goBack(); return; }
+            closeWePortal();
             return;
         }
         if (sheetOpen) { closeSheet(); return; }
@@ -2512,6 +3008,7 @@ private void confirmClearCache() {
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putBoolean("routerOpen", routerOpen);
+        out.putBoolean("weOpen", weOpen);
         out.putBoolean("sheetOpen", sheetOpen);
         out.putBoolean("diagOpen", diagOverlay != null && diagOverlay.getVisibility() == View.VISIBLE);
         out.putBoolean("logOpen", logOverlay != null && logOverlay.getVisibility() == View.VISIBLE);
