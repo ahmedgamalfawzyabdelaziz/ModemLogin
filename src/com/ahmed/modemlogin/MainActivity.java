@@ -32,7 +32,6 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -328,6 +327,15 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
         capLp.bottomMargin = dp(96);
         sp.addView(caption, capLp);
+        WavyProgressView wave = new WavyProgressView(this, col(R.color.text_dim), col(R.color.accent));
+        wave.setIndeterminate();
+        wave.setContentDescription("جارٍ تحميل صفحة الراوتر");
+        FrameLayout.LayoutParams waveLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(18), Gravity.BOTTOM);
+        waveLp.leftMargin = dp(32);
+        waveLp.rightMargin = dp(32);
+        waveLp.bottomMargin = dp(64);
+        sp.addView(wave, waveLp);
         splash = sp;
         root.addView(splash, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));

@@ -17,7 +17,6 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -114,7 +113,7 @@ public final class ShellUi {
     private UpdateManager.View updateView;
     private TextView updateStatus;
     private TextView updateDetail;
-    private ProgressBar updateProgress;
+    private WavyProgressView updateProgress;
     private TextView updateProgressText;
     private Button updatePrimary;
     private Button updateSecondary;
@@ -166,11 +165,8 @@ public final class ShellUi {
         updateProgressText.setVisibility(showProgress ? View.VISIBLE : View.GONE);
         if (showProgress) {
             boolean indeterminate = updateView.percent < 0;
-            updateProgress.setIndeterminate(indeterminate);
-            if (!indeterminate) {
-                updateProgress.setMax(100);
-                updateProgress.setProgress(updateView.percent);
-            }
+            if (indeterminate) updateProgress.setIndeterminate();
+            else updateProgress.setPercent(updateView.percent);
             StringBuilder line = new StringBuilder();
             if (indeterminate) line.append("الحجم الكلي غير معروف من السيرفر");
             else line.append(ltr(updateView.percent + "%"));
@@ -215,9 +211,7 @@ public final class ShellUi {
         LinearLayout.LayoutParams detailLp = matchWrap();
         detailLp.topMargin = dp(4);
         card.addView(updateDetail, detailLp);
-        updateProgress = new ProgressBar(activity, null,
-                android.R.attr.progressBarStyleHorizontal);
-        updateProgress.setMax(100);
+        updateProgress = new WavyProgressView(activity, p.surfaceAlt, p.teal);
         LinearLayout.LayoutParams progressLp = matchWrap();
         progressLp.topMargin = dp(12);
         card.addView(updateProgress, progressLp);
@@ -584,8 +578,12 @@ public final class ShellUi {
         connection.addView(valueRow("أجهزة معروفة",
                 data.devices == null ? "غير متاح"
                         : String.valueOf(data.devices.devices.size())), matchWrap());
+        connection.addView(valueRow("حالة الخط",
+                data.dsl == null ? "غير متاح" : textOrUnknown(data.dsl.linkStatus)), matchWrap());
         connection.addView(valueRow("سرعة مزامنة التنزيل",
                 data.dsl == null ? "غير متاح" : rateText(data.dsl.downKbps)), matchWrap());
+        connection.addView(valueRow("سرعة مزامنة الرفع",
+                data.dsl == null ? "غير متاح" : rateText(data.dsl.upKbps)), matchWrap());
         if (data.dsl != null) {
             connection.addView(valueRow("آخر قراءة راوتر", dateText(data.dsl.atMs)
                     + (isStale(data.dsl.atMs) ? " (قديمة)" : "")), matchWrap());
@@ -618,6 +616,7 @@ public final class ShellUi {
         LinearLayout page = pageBody(Page.LANDLINE,
                 "قيم DSL والأجهزة من صفحات الراوتر قراءة فقط — غير المقروء يظهر غير متاح.");
         if (data.message != null) page.addView(noteCard(data.message), spaced());
+        if (data.busy) page.addView(busyWave("جارٍ اكتشاف بيانات الراوتر قراءة فقط…"), spaced());
 
         LinearLayout dslCard = card();
         dslCard.addView(cardTitle("الخط الأرضي وDSL"), matchWrap());
@@ -628,19 +627,28 @@ public final class ShellUi {
             dslCard.addView(note("مفيش قراءة DSL حقيقية محفوظة لسه. افتح صفحة الراوتر "
                     + "وسجّل الدخول، وبعدين شغّل الاكتشاف قراءة فقط."), matchWrap());
         } else {
+            dslCard.addView(statusRow("حالة الخط", textOrUnknown(dsl.linkStatus),
+                    p.ok, p.okBg), matchWrap());
+            dslCard.addView(valueRow("نوع التعديل", textOrUnknown(dsl.modulationType)), matchWrap());
+            dslCard.addView(valueRow("البروفايل Profile", textOrUnknown(dsl.profile)), matchWrap());
             dslCard.addView(valueRow("سرعة مزامنة التنزيل", rateText(dsl.downKbps)), matchWrap());
             dslCard.addView(valueRow("سرعة مزامنة الرفع", rateText(dsl.upKbps)), matchWrap());
             dslCard.addView(valueRow("أقصى تنزيل قابل للتحقيق",
                     rateText(dsl.attainableDownKbps)), matchWrap());
             dslCard.addView(valueRow("أقصى رفع قابل للتحقيق",
                     rateText(dsl.attainableUpKbps)), matchWrap());
-            dslCard.addView(valueRow("SNR تنزيل", dbText(dsl.snrDownDb)), matchWrap());
-            dslCard.addView(valueRow("SNR رفع", dbText(dsl.snrUpDb)), matchWrap());
+            dslCard.addView(valueRow("هامش الضوضاء تنزيل", dbText(dsl.snrDownDb)), matchWrap());
+            dslCard.addView(valueRow("هامش الضوضاء رفع", dbText(dsl.snrUpDb)), matchWrap());
             dslCard.addView(valueRow("توهين التنزيل", dbText(dsl.attenuationDownDb)), matchWrap());
             dslCard.addView(valueRow("توهين الرفع", dbText(dsl.attenuationUpDb)), matchWrap());
-            dslCard.addView(valueRow("أخطاء CRC", longText(dsl.crc)), matchWrap());
-            dslCard.addView(valueRow("أخطاء FEC", longText(dsl.fec)), matchWrap());
-            dslCard.addView(valueRow("أخطاء HEC", longText(dsl.hec)), matchWrap());
+            dslCard.addView(valueRow("قدرة الإرسال تنزيل", dbmText(dsl.outputPowerDownDbm)), matchWrap());
+            dslCard.addView(valueRow("قدرة الإرسال رفع", dbmText(dsl.outputPowerUpDbm)), matchWrap());
+            dslCard.addView(valueRow("مسار البيانات", textOrUnknown(dsl.dataPath)), matchWrap());
+            dslCard.addView(valueRow("أخطاء CRC تنزيل", longText(dsl.crcDown)), matchWrap());
+            dslCard.addView(valueRow("أخطاء CRC رفع", longText(dsl.crcUp)), matchWrap());
+            dslCard.addView(valueRow("أخطاء FEC تنزيل", longText(dsl.fecDown)), matchWrap());
+            dslCard.addView(valueRow("أخطاء FEC رفع", longText(dsl.fecUp)), matchWrap());
+            dslCard.addView(valueRow("مدة الاتصال Showtime", textOrUnknown(dsl.showtime)), matchWrap());
             dslCard.addView(valueRow("وقت القراءة", dateText(dsl.atMs)
                     + (isStale(dsl.atMs) ? " (قديمة — شغّل الاكتشاف تاني)" : "")), matchWrap());
             dslCard.addView(note("المصدر: صفحة الراوتر. الحقول الناقصة غير متاحة على "
@@ -658,10 +666,19 @@ public final class ShellUi {
                     + "استهلاك كل جهاز مش هيتعرض إلا لو الراوتر بيقدمه فعلًا."),
                     matchWrap());
         } else {
+            devicesCard.addView(valueRow("عدد الأجهزة المقروءة",
+                    String.valueOf(data.devices.devices.size())), matchWrap());
             for (RealData.LanDevice device : data.devices.devices) {
-                devicesCard.addView(valueRow(
-                        device.hostname == null ? "جهاز غير معروف الاسم" : device.hostname,
-                        device.ip + " · " + device.maskedMac()), matchWrap());
+                String title = device.hostname == null ? "جهاز غير معروف الاسم" : device.hostname;
+                if (device.connectionType != null) title += " · " + device.connectionType;
+                devicesCard.addView(valueRow(title,
+                        (device.ip == null ? "IP غير متاح" : device.ip)
+                                + " · " + device.maskedMac()), matchWrap());
+                if (device.ssid != null) {
+                    devicesCard.addView(valueRow("شبكة Wi-Fi", device.ssid), matchWrap());
+                }
+                devicesCard.addView(valueRow("IPv6", device.ipv6Present ? "موجود" : "غير متاح"),
+                        matchWrap());
             }
             devicesCard.addView(valueRow("وقت القراءة", dateText(data.devices.atMs)
                     + (isStale(data.devices.atMs) ? " (قديمة)" : "")),
@@ -831,6 +848,27 @@ public final class ShellUi {
                 : String.format(java.util.Locale.US, "%.1f dB", value);
     }
 
+    private LinearLayout busyWave(String label) {
+        LinearLayout box = card();
+        box.addView(text(label, 15, p.text, true), matchWrap());
+        WavyProgressView wave = new WavyProgressView(activity, p.surfaceAlt, p.teal);
+        wave.setIndeterminate();
+        wave.setContentDescription(label);
+        LinearLayout.LayoutParams lp = matchWrap();
+        lp.topMargin = dp(8);
+        box.addView(wave, lp);
+        return box;
+    }
+
+    private static String textOrUnknown(String value) {
+        return value == null ? "غير متاح" : value;
+    }
+
+    private static String dbmText(Double value) {
+        return value == null ? "غير متاح"
+                : String.format(java.util.Locale.US, "%.1f dBm", value);
+    }
+
     private static String longText(Long value) {
         return value == null ? "غير متاح" : String.valueOf(value);
     }
@@ -890,10 +928,10 @@ public final class ShellUi {
         }
 
         if (forState == State.LOADING) {
-            ProgressBar spinner = new ProgressBar(activity);
-            spinner.setIndeterminate(true);
-            spinner.setContentDescription(title);
-            card.addView(spinner, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            WavyProgressView wave = new WavyProgressView(activity, p.surfaceAlt, p.teal);
+            wave.setIndeterminate();
+            wave.setContentDescription(title);
+            card.addView(wave, new LinearLayout.LayoutParams(dp(180), dp(18)));
         } else {
             TextView badge = text(symbol, 26, symbolColor, true);
             badge.setGravity(Gravity.CENTER);

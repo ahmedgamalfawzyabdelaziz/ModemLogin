@@ -268,6 +268,131 @@ public class RealDataTest {
                 mergeStore.latestDsl().downKbps == 30000.0
                         && mergeStore.latestDsl().snrDownDb == null, "newest only");
 
+
+        // Firmware-shaped synthetic fixtures: same labels/structure, invented values only.
+        String firmwareDsl = "<table>"
+                + "<tr><td>Link Status</td><td>Up</td></tr>"
+                + "<tr><td>Modulation Type</td><td>VDSL2</td></tr>"
+                + "<tr><td>Actual Rate(Up/Down)</td><td>3000/24000 kbps</td></tr>"
+                + "<tr><td>Attainable Rate(Up/Down)</td><td>18000/70000 kbps</td></tr>"
+                + "<tr><td>Noise Margin(Up/Down)</td><td>20.0/15.5 dB</td></tr>"
+                + "<tr><td>Line Attenuation(Up/Down)</td><td>1.0/7.5 dB</td></tr>"
+                + "<tr><td>Output Power(Up/Down)</td><td>-2.5/12.0 dBm</td></tr>"
+                + "<tr><td>Data Path(Up/Down)</td><td>Fast/Fast</td></tr>"
+                + "<tr><td>Interleave Depth(Up/Down)</td><td>1/2</td></tr>"
+                + "<tr><td>Interleave Delay(Up/Down)</td><td>0/4 ms</td></tr>"
+                + "<tr><td>INP(Up/Down)</td><td>3/4 symbols</td></tr>"
+                + "<tr><td>Profile</td><td>17a</td></tr>"
+                + "<tr><td>Showtime Start</td><td>1 h 2 min 3 s</td></tr>"
+                + "<tr><td>LinkEncap</td><td>G.993.2_Annex_K_PTM</td></tr>"
+                + "<tr><td>CRC Errors(Up/Down)</td><td>7/11</td></tr>"
+                + "<tr><td>FEC Errors(Up/Down)</td><td>13/17</td></tr></table>";
+        RealData.DslSnapshot fw = RealData.parseDslHtml(firmwareDsl, now,
+                RealData.Source.ROUTER_PAGE);
+        check("firmware DSL up/down order kept", fw.upKbps == 3000.0 && fw.downKbps == 24000.0
+                && fw.attainableUpKbps == 18000.0 && fw.attainableDownKbps == 70000.0,
+                fw.upKbps + "/" + fw.downKbps);
+        check("firmware DSL quality pairs", fw.snrUpDb == 20.0 && fw.snrDownDb == 15.5
+                && fw.attenuationUpDb == 1.0 && fw.attenuationDownDb == 7.5
+                && fw.outputPowerUpDbm == -2.5 && fw.outputPowerDownDbm == 12.0,
+                fw.snrUpDb + "/" + fw.snrDownDb);
+        check("firmware DSL errors pairs", fw.crcUp == 7 && fw.crcDown == 11
+                && fw.fecUp == 13 && fw.fecDown == 17, fw.crcUp + "/" + fw.crcDown);
+        check("firmware DSL identity fields", "Up".equals(fw.linkStatus)
+                && "VDSL2".equals(fw.modulationType) && "17a".equals(fw.profile)
+                && fw.uptimeSec == 3723, fw.linkStatus + "/" + fw.profile);
+        RealData.DslSnapshot missingPair = RealData.parseDslHtml(
+                "<table><tr><td>Actual Rate(Up/Down)</td><td>--</td></tr>"
+                        + "<tr><td>Noise Margin(Up/Down)</td><td>9/8 dB</td></tr></table>",
+                now, RealData.Source.ROUTER_PAGE);
+        check("missing pair does not steal next row", missingPair.downKbps == null
+                && missingPair.snrDownDb == 8.0, "unknown");
+        RealData.SnapshotStore fwStore = new RealData.SnapshotStore(new File(dir, "fw.tsv"));
+        fwStore.addDsl(fw, now);
+        RealData.SnapshotStore fwReload = new RealData.SnapshotStore(new File(dir, "fw.tsv"));
+        fwReload.load(now);
+        check("D2 DSL round-trip", fwReload.latestDsl() != null
+                && fwReload.latestDsl().crcUp == 7
+                && "VDSL2".equals(fwReload.latestDsl().modulationType), "round-trip");
+
+        String clientBlocks = "<div>WLAN Client Status</div><table>"
+                + "<tr><td>Client-1</td></tr>"
+                + "<tr><td>SSID</td><td>SyntheticNet</td><td>Name</td><td>Synthetic Phone</td></tr>"
+                + "<tr><td>IPv4 Address</td><td>192.168.1.60</td><td>MAC Address</td>"
+                + "<td>02:00:00:00:00:60</td></tr>"
+                + "<tr><td>IPv6 Address</td><td>fe80::1</td></tr></table>"
+                + "<div>LAN Client Status</div><table>"
+                + "<tr><td>Client-1</td></tr>"
+                + "<tr><td>SSID</td><td>-</td><td>Name</td><td>Synthetic PC</td></tr>"
+                + "<tr><td>IPv4 Address</td><td>192.168.1.61</td><td>MAC Address</td>"
+                + "<td>02:00:00:00:00:61</td></tr>"
+                + "<tr><td>IPv6 Address</td><td>::</td></tr></table>";
+        List<RealData.LanDevice> clients = RealData.parseDevicesHtml(clientBlocks);
+        check("client blocks parsed per section", clients.size() == 2
+                && "WLAN".equals(clients.get(0).connectionType)
+                && "LAN".equals(clients.get(1).connectionType), "size=" + clients.size());
+        check("client block pairing stays inside block",
+                clients.size() == 2 && clients.get(0).mac.endsWith(":60")
+                && clients.get(1).mac.endsWith(":61")
+                && "Synthetic Phone".equals(clients.get(0).hostname)
+                && "SyntheticNet".equals(clients.get(0).ssid), "paired");
+        check("IPv6 presence only", clients.size() == 2 && clients.get(0).ipv6Present
+                && !clients.get(1).ipv6Present, "presence");
+        RealData.SnapshotStore clientStore = new RealData.SnapshotStore(new File(dir, "clients.tsv"));
+        clientStore.addDevices(new RealData.DeviceSnapshot(now, RealData.Source.ROUTER_PAGE, clients), now);
+        String clientExport = clientStore.exportRedacted();
+        check("export hides ssid/name/ip/ipv6/full mac",
+                !clientExport.contains("SyntheticNet") && !clientExport.contains("Synthetic Phone")
+                && !clientExport.contains("192.168.1.60") && !clientExport.contains("fe80")
+                && !clientExport.contains("02:00:00:00:00:60"), "redacted");
+        RealData.SnapshotStore clientReload = new RealData.SnapshotStore(new File(dir, "clients.tsv"));
+        clientReload.load(now);
+        check("V2 device round-trip without full IPv6", clientReload.latestDevices() != null
+                && clientReload.latestDevices().devices.size() == 2
+                && clientReload.latestDevices().devices.get(0).ipv6Present, "round-trip");
+        check("login yields no client blocks", RealData.parseDevicesHtml(login + clientBlocks).isEmpty(),
+                "empty");
+
+        // Depth-two safe href following with exact pid, action links rejected.
+        final List<String> requested3 = new ArrayList<String>();
+        RealData.Discovery deep = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                requested3.add(path);
+                if ("/".equals(path)) return page(
+                        "<a href='/getpage.gch?pid=2001&nextpage=status_internet_t.gch'>Internet</a>"
+                        + "<a href='/getpage.gch?pid=2002&nextpage=status_local_t.gch'>Local Network</a>"
+                        + "<a href='/getpage.gch?pid=9&nextpage=status_dsl_t.gch&action=reset'>DSL</a>");
+                if (path.contains("status_internet")) return page(
+                        "<a href='/getpage.gch?pid=3001&nextpage=status_dsl_link_t.gch'>DSL</a>");
+                if (path.contains("status_local")) return page(
+                        "<a href='/getpage.gch?pid=3002&nextpage=status_wlan_client_t.gch'>WLAN Client Status</a>");
+                if (path.contains("status_dsl_link")) return page(firmwareDsl);
+                if (path.contains("status_wlan_client")) return page(clientBlocks);
+                return new LegacyTlsProxy.Page(404, "missing", "HTTP 404", false);
+            }
+        }, Arrays.asList("/getpage.gch?pid=4001&nextpage=status_dsl_link_t.gch",
+                "/logout.gch", "/getpage.gch?pid=1&nextpage=status_wlan_client_t.gch&token=secret"), now);
+        check("depth-two DSL and clients discovered", deep.dsl != null && deep.dsl.downKbps == 24000.0
+                && deep.devices != null && deep.devices.devices.size() == 2,
+                deep.message);
+        check("exact pid preserved, action query dropped/rejected",
+                requested3.toString().contains("pid=3001")
+                && !requested3.toString().contains("action=reset")
+                && !requested3.toString().contains("token=secret")
+                && !requested3.toString().contains("logout"), requested3.toString());
+        check("safe status path rejects external and js",
+                RealData.safeStatusPath("https://example.invalid/status_dsl_t.gch", "DSL") == null
+                && RealData.safeStatusPath("javascript:status_dsl_t.gch", "DSL") == null, "rejected");
+
+        // Wavy progress geometry: 0/50/100, indeterminate sentinel, wave bounds.
+        check("wavy 0/50/100 clamp", WavyProgressMath.clampFraction(0f) == 0f
+                && WavyProgressMath.clampFraction(0.5f) == 0.5f
+                && WavyProgressMath.clampFraction(1f) == 1f
+                && WavyProgressMath.clampFraction(2f) == 1f
+                && WavyProgressMath.clampFraction(Float.NaN) == -1f, "clamp");
+        check("wavy amplitude bounded", Math.abs(WavyProgressMath.waveY(10f, 40f, 3f, 0.5f)) <= 3f,
+                "bounded");
+
         System.out.println(bad == 0 ? "ALL REAL DATA TESTS PASSED" : bad + " FAILED");
         if (bad != 0) System.exit(1);
     }

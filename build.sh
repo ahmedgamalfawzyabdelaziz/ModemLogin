@@ -27,8 +27,8 @@
 #   ANDROID_JAR         android.jar override     (default: $SDK/platforms/$PLATFORM/android.jar)
 #   API_VERSIONS_XML    api-versions.xml override
 #                        (default: $SDK/platforms/$PLATFORM/data/api-versions.xml)
-#   VERSION_CODE        versionCode              (default: 40)
-#   VERSION_NAME        base versionName         (default: 4.3.5; the pagepack
+#   VERSION_CODE        versionCode              (default: 41)
+#   VERSION_NAME        base versionName         (default: 4.3.6; the pagepack
 #                        label is appended unless it is already there)
 #   PACK                page pack path           (default: ./pagepack.mpk;
 #                        if PACK is set explicitly the file MUST exist)
@@ -39,8 +39,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 EXPECTED_BC_VERSION=${EXPECTED_BC_VERSION:-1.78.1}
-VERSION_CODE=${VERSION_CODE:-40}
-VERSION_NAME=${VERSION_NAME:-4.3.5}
+VERSION_CODE=${VERSION_CODE:-41}
+VERSION_NAME=${VERSION_NAME:-4.3.6}
 SDK=${SDK:-${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/sdk/android}}}
 LIB=${LIB:-$HOME/sdk/lib}
 BUILD_TOOLS_VERSION=${BUILD_TOOLS_VERSION:-34.0.0}

@@ -70,7 +70,7 @@ never appear in the log.
 - A speed test that runs only when tapped, a network check (router, DNS, internet), and a settings
   check that reads the router's own pages and suggests improvements. The settings check never
   changes anything on the router.
-- A redacted, shareable log includes the build line `start version 4.3.5-no-pagepack (40)`, so you can identify the installed build.
+- A redacted, shareable log includes the build line `start version 4.3.6-no-pagepack (41)`, so you can identify the installed build.
 - Modem file responses are captured and saved locally. On Android 10 and later they go to Downloads; on earlier versions they go to the app-specific Downloads folder.
 - In-app update on the Account page: a throttled check on open plus an always-available
   «التحقق من التحديثات» button against the public GitHub Releases of this repository (no token).
@@ -242,6 +242,7 @@ no cookie values.
 | 4.1 | Captures modem file responses and saves them instead of letting the WebView drop them. |
 | 4.2 | Phase 1 foundation: five-page Arabic RTL shell with labelled mock data (light/dark, teal/navy), original router page behind a button; loopback proxy now requires a per-process session secret, autofill/click limited to the confirmed login form, session cookies never cached, connection pool keyed by TLS identity; frozen build (never generates a signing key, no-pagepack labelled) with CI workflow and a portable test runner. New signing key: installing 4.2 over 4.1 requires uninstalling first, which clears the saved login. |
 | 4.2.1 | Narrow experience fixes before first install: router-page failure now reopens on a clear retry card instead of a blank WebView; leaving/re-entering during load or login resumes without reloading or consuming an auto-login attempt; the demo state switcher is hidden in normal use (mock label and designed states remain); diagnostics before the router page was opened once explains that clearly in Arabic. |
+| 4.3.6 | Read-only discovery follows safe Internet/Local Network status links to depth two and parses the firmware DSL Link Information Up/Down pairs and WLAN/LAN Client-N blocks (IPv6 presence only, MAC masked in display/export); wavy teal progress for update download percent and indeterminate checks/discovery/router loading, respecting reduced motion. |
 | 4.3.5 | In-app update button on the Account page with percent/speed download, cancel/resume, and SHA-256 + pinned-certificate + package + versionCode verification before the system installer opens on tap. |
 | 4.3.4 | The original router page now has an always-visible Arabic top bar: «رجوع للوحة» exits to the shell without signing out of the router or killing the proxy session, and «اكتشاف قراءة فقط» returns to the shell and starts read-only discovery once the signed-in page has settled. |
 | 4.3.3 | Static audit/diagnostics busy guards across recreation, cache-clear/save excluded during any check, and a locked single-start guard so recreation cannot launch duplicate router starts. |
