@@ -2817,11 +2817,11 @@ private void confirmClearCache() {
         bar.setPadding(dp(8), dp(8), dp(8), dp(8));
         bar.setBackgroundColor(col(R.color.card));
         TextView back = pill("رجوع", R.drawable.btn_ghost, R.color.text);
-        routerBackButton.setPadding(dp(16), dp(10), dp(16), dp(10));
-        routerBackButton.setOnClickListener(new View.OnClickListener() {
+        back.setPadding(dp(16), dp(10), dp(16), dp(10));
+        back.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { closeWePortal(); }
         });
-        bar.addView(routerBackButton, new LinearLayout.LayoutParams(
+        bar.addView(back, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
         TextView read = pill("قراءة الباقة", R.drawable.btn_primary, R.color.accent_ink);
         read.setPadding(dp(16), dp(10), dp(16), dp(10));

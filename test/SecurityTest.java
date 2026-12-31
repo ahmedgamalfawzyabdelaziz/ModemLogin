@@ -236,6 +236,10 @@ public class SecurityTest {
                         && main.contains("routerBackButton.setMinHeight(dp(48))") && main.contains("compact") && main.contains("onConfigurationChanged")
                         && main.contains("setContentDescription(\"رجوع للوحة التطبيق من صفحة الراوتر\")"),
                 "router page always shows a labelled 48dp exit to the shell");
+        check(main.indexOf("bar.addView(routerBackButton")
+                        == main.lastIndexOf("bar.addView(routerBackButton")
+                        && main.contains("bar.addView(back, new LinearLayout.LayoutParams("),
+                "cold start: WE back button is its own view, router back view has one parent");
         check(main.contains("loginWithSaved") && main.contains("routerKnown")
                         && main.contains("showWifiChangeDialog")
                         && main.contains("الاسترجاع غير مثبت بعد")
