@@ -61,6 +61,13 @@ final class WePortal {
                 && !containsAny(s, "المتبقي", "remaining quota", "remaining balance");
     }
 
+    /** Signed-in markers only; a login shell must never count as authenticated. */
+    static boolean looksAuthenticated(String visibleText) {
+        String s = lower(visibleText);
+        return containsAny(s, "تسجيل الخروج", "log out", "logout", "sign out",
+                "your current plan", "usage overview", "الباقة الحالية");
+    }
+
     static boolean looksLikeCaptcha(String visibleText) {
         String s = lower(visibleText);
         return containsAny(s, "captcha", "recaptcha", "hcaptcha", "رمز التحقق",

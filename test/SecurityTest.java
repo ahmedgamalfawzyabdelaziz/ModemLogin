@@ -232,7 +232,7 @@ public class SecurityTest {
                         && main.contains("clearOldSharedFiles"),
                 "shared diagnostics file grants read and is not deleted under the target");
         check(main.contains("رجوع للوحة") && main.contains("buildRouterBar()")
-                        && main.contains("routerBar.setVisibility(routerOpen ? View.VISIBLE : View.GONE)")
+                        && main.contains("routerBar.setVisibility(routerOpen && !overlayOpen ? View.VISIBLE : View.GONE)")
                         && main.contains("routerBackButton.setMinHeight(dp(48))") && main.contains("compact") && main.contains("onConfigurationChanged")
                         && main.contains("setContentDescription(\"رجوع للوحة التطبيق من صفحة الراوتر\")"),
                 "router page always shows a labelled 48dp exit to the shell");
@@ -246,6 +246,22 @@ public class SecurityTest {
                         && !shell.contains("توصيات تجريبية")
                         && !shell.contains("فحوصات تجريبية"),
                 "self-discovery identity gate, wifi rollback gate, real settings/diagnostics");
+        check(main.contains("root.getWidth()") && main.contains("widthDp < 420")
+                        && main.contains("onScaleChanged")
+                        && main.contains("compact ? \"إلغاء\" : \"إلغاء الاكتشاف\"")
+                        && main.contains("routerOpen && !overlayOpen"),
+                "router bar uses window width and survives shrink/zoom without label overflow");
+        check(main.contains("weAuthenticated") && main.contains("scheduleWeInspect")
+                        && main.contains("Only a real submission counts")
+                        && main.contains("Never clobber a live/rotated session")
+                        && main.contains("overwrite the good authenticated backup")
+                        && !main.contains("prefs.setWeLastRefresh(now);\n        restoreWeCookieBackup();"),
+                "WE session backup/restore and auto-login retry survive expiry and SPA shell");
+        String prefsSrc = new String(Files.readAllBytes(
+                new File(System.getProperty("modemlogin.root", "."),
+                        "src/com/ahmed/modemlogin/Prefs.java").toPath()), StandardCharsets.UTF_8);
+        check(prefsSrc.contains("KEY_WE_ATTEMPT_GEN") && prefsSrc.contains("bogus six-hour pause"),
+                "pre-fix bogus WE auto-login pause is cleared once on upgrade");
         check(main.indexOf("buildRouterBar();") > main.indexOf("root.addView(shellRoot")
                         && main.indexOf("buildRouterBar();") < main.indexOf("buildSheet();"),
                 "router bar layers above page/splash/error and below sheet/overlays");

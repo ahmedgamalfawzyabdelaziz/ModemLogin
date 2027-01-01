@@ -173,6 +173,9 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private long weLastInspectAt;
     private String weLastInspectUrl;
     private boolean weAutoSubmittedThisLoad;
+    private boolean weAuthenticated;
+    private int weInspectRetries;
+    private long weSilentAttemptAt;
     private static final int REQ_WE_CREDENTIAL_GUARD = 4319;
     private Runnable pendingWeGuardAction;
     private boolean autofillPending;
@@ -274,7 +277,13 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         root = new FrameLayout(this);
         root.setBackgroundColor(col(R.color.bg));
 
-        web = new WebView(this);
+        web = new WebView(this) {
+            @Override protected void onScrollChanged(int l, int t, int ol, int ot) {
+                super.onScrollChanged(l, t, ol, ot);
+                if (routerOpen && routerBar != null
+                        && routerBar.getVisibility() != View.VISIBLE) refreshRouterBar();
+            }
+        };
         web.setVisibility(View.INVISIBLE);
         noAutofill(web);
         WebSettings s = web.getSettings();
@@ -297,6 +306,13 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 + Math.round(getResources().getDisplayMetrics().widthPixels / density)
                 + " dp wide, android " + Build.VERSION.RELEASE);
         web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onScaleChanged(WebView v, float oldScale, float newScale) {
+                super.onScaleChanged(v, oldScale, newScale);
+                // Pinch zoom inside the page must never bury the native exit bar.
+                refreshRouterBar();
+            }
+
             @Override
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
                 routerState.pageStarted();
@@ -558,6 +574,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
         routerTitle.setTextSize(16);
         routerTitle.setTextColor(col(R.color.text));
         routerTitle.setGravity(Gravity.CENTER);
+        routerTitle.setSingleLine(true);
+        routerTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
         bar.addView(routerTitle, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
         routerDiscoverButton = pill("اكتشاف قراءة فقط", R.drawable.btn_ghost, R.color.text);
@@ -582,17 +600,30 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
 
     private void refreshRouterBar() {
         if (routerBar == null) return;
-        routerBar.setVisibility(routerOpen ? View.VISIBLE : View.GONE);
-        if (routerOpen) { routerBar.bringToFront(); routerBar.setTranslationZ(dp(12)); }
-        int widthDp = (int) (getResources().getDisplayMetrics().widthPixels / density);
-        boolean compact = widthDp < 380;
-        if (routerTitle != null) routerTitle.setVisibility(compact ? View.GONE : View.VISIBLE);
+        boolean overlayOpen = sheetOpen || weOpen
+                || (diagOverlay != null && diagOverlay.getVisibility() == View.VISIBLE)
+                || (logOverlay != null && logOverlay.getVisibility() == View.VISIBLE);
+        // Below overlays means hidden under them: translationZ alone kept the bar
+        // drawn (and tappable) above sheet/diagnostics/log despite child order.
+        routerBar.setVisibility(routerOpen && !overlayOpen ? View.VISIBLE : View.GONE);
+        routerBar.setTranslationZ(overlayOpen ? 0 : dp(12));
+        if (routerOpen && !overlayOpen) routerBar.bringToFront();
+        // Window width, not display width: in split-screen / a shrunk window the display
+        // metrics still report the full screen, so full-length labels overflowed the bar
+        // and pushed its buttons off-screen (user: bar vanishes when shrinking, returns
+        // when enlarging). Root width is the truth; config/display only before layout.
+        int widthPx = root != null ? root.getWidth() : 0;
+        int widthDp = widthPx > 0 ? (int) (widthPx / density)
+                : getResources().getConfiguration().screenWidthDp;
+        if (widthDp <= 0)
+            widthDp = (int) (getResources().getDisplayMetrics().widthPixels / density);
+        boolean compact = widthDp < 420;
+        if (routerTitle != null)
+            routerTitle.setVisibility(widthDp < 340 ? View.GONE : View.VISIBLE);
         if (routerBackButton != null) {
             routerBackButton.setText(compact ? "رجوع" : "رجوع للوحة");
             routerBackButton.setPadding(dp(compact ? 10 : 14), 0, dp(compact ? 10 : 14), 0);
         }
-        if (routerDiscoverButton != null && !discoveryBusy)
-            routerDiscoverButton.setText(compact ? "اكتشاف" : "اكتشاف قراءة فقط");
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) routerBar.getLayoutParams();
         lp.topMargin = topInset;
         routerBar.setLayoutParams(lp);
@@ -605,9 +636,14 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                     && routerState.isShown() && !routerState.isStarting()
                     && !routerState.isLoading() && !routerState.isFailed()
                     && !auditBusy && !diagBusy;
-            routerDiscoverButton.setEnabled(ready);
-            routerDiscoverButton.setAlpha(ready ? 1f : 0.45f);
-            routerDiscoverButton.setText(discoveryBusy ? "إلغاء الاكتشاف" : "اكتشاف قراءة فقط");
+            routerDiscoverButton.setEnabled(ready || discoveryBusy);
+            routerDiscoverButton.setAlpha(ready || discoveryBusy ? 1f : 0.45f);
+            // Compact text must survive this refresh too; full text here re-overflowed
+            // the shrunk bar even after the compact branch above shortened it.
+            routerDiscoverButton.setText(discoveryBusy
+                    ? (compact ? "إلغاء" : "إلغاء الاكتشاف")
+                    : (compact ? "اكتشاف" : "اكتشاف قراءة فقط"));
+            routerDiscoverButton.setPadding(dp(compact ? 10 : 12), 0, dp(compact ? 10 : 12), 0);
         }
     }
 
@@ -1500,7 +1536,7 @@ private void confirmClearCache() {
         });
         TextView close = pill(getString(R.string.act_close), R.drawable.btn_primary, R.color.accent_ink);
         close.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { diagOverlay.setVisibility(View.GONE); }
+            public void onClick(View v) { diagOverlay.setVisibility(View.GONE); refreshRouterBar(); }
         });
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(110), dp(44));
         clp.setMarginStart(dp(10));
@@ -1560,7 +1596,7 @@ private void confirmClearCache() {
         bottom.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         TextView close = pill(getString(R.string.act_close), R.drawable.btn_primary, R.color.accent_ink);
         close.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { logOverlay.setVisibility(View.GONE); }
+            public void onClick(View v) { logOverlay.setVisibility(View.GONE); refreshRouterBar(); }
         });
         TextView clear = pill(getString(R.string.act_clear), R.drawable.btn_ghost, R.color.text_dim);
         clear.setOnClickListener(new View.OnClickListener() {
@@ -1598,6 +1634,7 @@ private void confirmClearCache() {
         String text = AppLog.dump();
         logText.setText(text.length() == 0 ? getString(R.string.log_empty) : text);
         logOverlay.setVisibility(View.VISIBLE);
+        refreshRouterBar();
         logScroll.post(new Runnable() {
             public void run() { logScroll.fullScroll(View.FOCUS_DOWN); }
         });
@@ -1740,6 +1777,7 @@ private void confirmClearCache() {
     private void openSheet() {
         if (sheetOpen) return;
         sheetOpen = true;
+        refreshRouterBar();
         refreshSheet();
         scrim.animate().withEndAction(null).cancel();
         panel.animate().withEndAction(null).cancel();
@@ -1758,6 +1796,7 @@ private void confirmClearCache() {
     private void closeSheet() {
         if (!sheetOpen) return;
         sheetOpen = false;
+        refreshRouterBar();
         panel.animate().translationY(panel.getHeight()).setDuration(SHEET_ANIM_MS)
                 .setInterpolator(new DecelerateInterpolator()).start();
         scrim.animate().alpha(0f).setDuration(SHEET_ANIM_MS).withEndAction(new Runnable() {
@@ -2310,6 +2349,7 @@ private void confirmClearCache() {
 
     private void showDiagnostics() {
         diagOverlay.setVisibility(View.VISIBLE);
+        refreshRouterBar();
         if (diagBusy || discoveryBusy || auditBusy) {
             if (!diagBusy) diagText.setText("في فحص شغال دلوقتي؛ استنى لما يخلص وبعدين شغّل التشخيص.");
             return;
@@ -2894,6 +2934,9 @@ private void confirmClearCache() {
             @Override
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
                 weAutoSubmittedThisLoad = false;
+                // A new load may be an expired-session redirect to login; until an
+                // inspection confirms authentication again, never save cookies.
+                weAuthenticated = false;
                 if (weStatus != null && WePortal.allowedUrl(url))
                     weStatus.setText("جارٍ فتح WE الرسمي…");
             }
@@ -2901,11 +2944,14 @@ private void confirmClearCache() {
             @Override
             public void onPageFinished(WebView v, String url) {
                 if (!WePortal.allowedUrl(url)) return;
-                saveWeCookieBackup();
-                // Give the portal's own scripts a moment to render the quota/login state.
-                v.postDelayed(new Runnable() {
-                    public void run() { inspectWePage(false); }
-                }, 1200);
+                // Never back up cookies here: a login/expired page finishing used to
+                // overwrite the good authenticated backup with cleared session cookies.
+                // Backup happens only after a quota/authenticated page is confirmed.
+                // The portal is a SPA shell (trace: 95 visible chars, login shell):
+                // one inspection at 1.2s can run before the form/quota renders, so
+                // inspect repeatedly until a definitive state is seen.
+                weInspectRetries = 0;
+                scheduleWeInspect(1200);
             }
 
             @Override
@@ -2922,11 +2968,19 @@ private void confirmClearCache() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
+    private void scheduleWeInspect(long delayMs) {
+        if (weWeb == null) return;
+        weWeb.postDelayed(new Runnable() {
+            public void run() { inspectWePage(false); }
+        }, delayMs);
+    }
+
     private void openWePortal() {
         if (weRoot == null) return;
         weOpen = true;
         weRoot.setVisibility(View.VISIBLE);
         restoreWeCookieBackup();
+        refreshRouterBar();
         String url = weWeb.getUrl();
         if (url == null || !WePortal.allowedUrl(url)) {
             weWeb.loadUrl(WePortal.START_URL);
@@ -2939,7 +2993,9 @@ private void confirmClearCache() {
     private void closeWePortal() {
         weOpen = false;
         if (weRoot != null) weRoot.setVisibility(View.GONE);
-        saveWeCookieBackup();
+        if (weAuthenticated) saveWeCookieBackup();
+        CookieManager.getInstance().flush();
+        refreshRouterBar();
         refreshShellData();
     }
 
@@ -2949,7 +3005,11 @@ private void confirmClearCache() {
         if (weStore == null || !weStore.exists()) return;
         long now = System.currentTimeMillis();
         if (now - prefs.weLastRefresh() < 6L * 60L * 60L * 1000L) return;
-        prefs.setWeLastRefresh(now);
+        // Do not stamp the six-hour window before success: a failed/expired silent
+        // refresh used to block every retry for six hours. Last-refresh is stamped
+        // only when a quota is actually read; this in-memory guard stops loops.
+        if (now - weSilentAttemptAt < 10L * 60L * 1000L) return;
+        weSilentAttemptAt = now;
         restoreWeCookieBackup();
         if (weWeb.getUrl() == null) weWeb.loadUrl(WePortal.START_URL);
         else weWeb.reload();
@@ -2957,6 +3017,7 @@ private void confirmClearCache() {
     }
 
     private void saveWeCookieBackup() {
+        if (!weAuthenticated) return;
         if (prefs == null || !prefs.weKeepSession() || weCookieStore == null) return;
         try {
             String cookie = CookieManager.getInstance().getCookie(WePortal.START_URL);
@@ -2974,10 +3035,27 @@ private void confirmClearCache() {
             String[] saved = weCookieStore.load();
             if (saved == null || saved.length < 2 || saved[1] == null) return;
             CookieManager cookies = CookieManager.getInstance();
+            // Never clobber a live/rotated session with the older backup on every
+            // open: restoring stale pairs over a valid session invalidated it and
+            // forced a fresh login. Backup is only for a cold/empty cookie store.
+            String live = cookies.getCookie(WePortal.START_URL);
+            java.util.Set<String> liveNames = new java.util.HashSet<String>();
+            if (live != null) for (String pair : live.split(";")) {
+                String p = pair.trim();
+                int eq = p.indexOf('=');
+                if (eq > 0) liveNames.add(p.substring(0, eq).trim());
+            }
             for (String pair : saved[1].split(";")) {
                 String p = pair.trim();
-                if (p.indexOf('=') > 0)
+                int eq = p.indexOf('=');
+                // Add only names the live store lacks: a tracking/expired cookie
+                // must not block restoring the session cookie, and a rotated live
+                // value must never be overwritten by the older backup.
+                if (eq > 0 && !liveNames.contains(p.substring(0, eq).trim())) {
                     cookies.setCookie(WePortal.START_URL, p + "; Path=/; Secure");
+                    cookies.setCookie("https://te.eg/", p + "; Path=/; Secure");
+                    cookies.setCookie("https://www.te.eg/", p + "; Path=/; Secure");
+                }
             }
             cookies.flush();
         } catch (Exception ignored) { }
@@ -2997,7 +3075,7 @@ private void confirmClearCache() {
             return;
         }
         long now = System.currentTimeMillis();
-        if (!userPressed && url.equals(weLastInspectUrl) && now - weLastInspectAt < 8000) return;
+        if (!userPressed && url.equals(weLastInspectUrl) && now - weLastInspectAt < 1500) return;
         weLastInspectUrl = url;
         weLastInspectAt = now;
         weInspectBusy = true;
@@ -3026,6 +3104,8 @@ private void confirmClearCache() {
         RealData.QuotaSnapshot quota = RealData.parseQuotaText(
                 text, now, RealData.Source.WE_OFFICIAL);
         if (quota != null) {
+            weAuthenticated = true;
+            weInspectRetries = 0;
             boolean saved = snapshots != null && snapshots.addQuota(quota, now);
             prefs.resetWeAutoAttempts();
             prefs.setWeLastRefresh(now);
@@ -3058,6 +3138,22 @@ private void confirmClearCache() {
         boolean captcha = WePortal.looksLikeCaptcha(text);
         boolean rejected = WePortal.looksLikeRejectedLogin(text);
         boolean login = WePortal.looksLikeLogin(text, hasPassword);
+        if (login || rejected) weAuthenticated = false;
+        if (!login && !captcha && !rejected && WePortal.looksAuthenticated(text)) {
+            // Signed-in page without a parseable quota card still proves the session:
+            // reset the auto-login counter and back up the live cookies.
+            weAuthenticated = true;
+            prefs.resetWeAutoAttempts();
+            saveWeCookieBackup();
+        }
+        if (!login && !captcha && !rejected && !hasPassword
+                && text.trim().length() < 2000 && weInspectRetries < 4) {
+            // SPA shell not rendered yet (trace: 95 chars): wait and look again
+            // instead of declaring login/no-quota from an empty shell.
+            weInspectRetries++;
+            scheduleWeInspect(2000);
+            return;
+        }
         String reason = captcha ? "captcha_or_2fa_needs_user"
                 : rejected ? "login_rejected"
                 : login ? "login_page_no_quota" : RealData.quotaFailureReason(text);
@@ -3075,6 +3171,13 @@ private void confirmClearCache() {
             return;
         }
         if (login) {
+            if (weAutoSubmittedThisLoad && weInspectRetries < 4) {
+                weInspectRetries++;
+                if (weStatus != null) weStatus.setText(
+                        "بعيد تسجيل الدخول تلقائيًا على WE الرسمي، مستني الصفحة تكمل…");
+                scheduleWeInspect(3000);
+                return;
+            }
             if (tryWeAutoLogin(url)) return;
             if (weStatus != null) weStatus.setText(weStore != null && weStore.exists()
                     ? "الجلسة انتهت وإعادة الدخول التلقائية واقفة مؤقتًا عشان الحساب ما يتقفلش. "
@@ -3105,7 +3208,6 @@ private void confirmClearCache() {
         String[] creds = weStore.load();
         if (creds == null || creds.length < 2 || creds[0] == null || creds[1] == null
                 || creds[0].trim().length() == 0 || creds[1].length() == 0) return false;
-        prefs.recordWeAutoAttempt(now);
         weAutoSubmittedThisLoad = true;
         if (weStatus != null) weStatus.setText("الجلسة انتهت؛ بعيد تسجيل الدخول تلقائيًا على WE الرسمي…");
         // The script contains the credentials: evaluate it, never log it.
@@ -3114,9 +3216,24 @@ private void confirmClearCache() {
                     public void onReceiveValue(String value) {
                         String result = WePortal.decodeJsString(value);
                         AppLog.i("we", "auto-login fill result=" + result);
-                        if (!"submitted".equals(result) && weStatus != null)
-                            weStatus.setText("ما لقيتش نموذج دخول واضح في الصفحة؛ "
-                                    + "سجّل دخولك بنفسك هنا المرة دي.");
+                        if ("submitted".equals(result)) {
+                            // Only a real submission counts against the bounded
+                            // policy; a not-yet-rendered form used to burn an
+                            // attempt and then block retry for ten minutes.
+                            prefs.recordWeAutoAttempt(System.currentTimeMillis());
+                            scheduleWeInspect(2500);
+                            scheduleWeInspect(6000);
+                            scheduleWeInspect(11000);
+                        } else {
+                            weAutoSubmittedThisLoad = false;
+                            if (weInspectRetries < 4) {
+                                weInspectRetries++;
+                                scheduleWeInspect(2000);
+                            } else if (weStatus != null) {
+                                weStatus.setText("ما لقيتش نموذج دخول واضح في الصفحة؛ "
+                                        + "سجّل دخولك بنفسك هنا المرة دي.");
+                            }
+                        }
                     }
                 });
         return true;
@@ -3245,6 +3362,7 @@ private void confirmClearCache() {
     }
 
     private void deleteWeData() {
+        weAuthenticated = false;
         if (weStore != null) weStore.forget();
         if (weCookieStore != null) weCookieStore.forget();
         if (prefs != null) {
@@ -3282,10 +3400,12 @@ private void confirmClearCache() {
     public void onBackPressed() {
         if (diagOverlay != null && diagOverlay.getVisibility() == View.VISIBLE) {
             diagOverlay.setVisibility(View.GONE);
+            refreshRouterBar();
             return;
         }
         if (logOverlay != null && logOverlay.getVisibility() == View.VISIBLE) {
             logOverlay.setVisibility(View.GONE);
+            refreshRouterBar();
             return;
         }
         if (weOpen) {
@@ -3340,6 +3460,8 @@ private void confirmClearCache() {
     @Override
     protected void onPause() {
         foreground = false;
+        if (weAuthenticated) saveWeCookieBackup();
+        try { CookieManager.getInstance().flush(); } catch (Exception ignored) { }
         autoRefreshHandler.removeCallbacks(autoRefreshTick);
         if (autoRefreshRunning && discoveryBusy) {
             discoveryCancel.set(true);

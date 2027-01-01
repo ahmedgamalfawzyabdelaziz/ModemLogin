@@ -159,6 +159,8 @@ public class WePortalTest {
         check("login detected", WePortal.looksLikeLogin("تسجيل الدخول كلمة المرور", true));
         check("captcha detected", WePortal.looksLikeCaptcha("أدخل رمز التحقق captcha"));
         check("rejected detected", WePortal.looksLikeRejectedLogin("كلمة المرور غير صحيحة"));
+        check("authenticated markers", WePortal.looksAuthenticated("Your Current Plan Usage Overview تسجيل الخروج"));
+        check("login shell not authenticated", !WePortal.looksAuthenticated("تسجيل الدخول كلمة المرور"));
         check("quota page not login",
                 !WePortal.looksLikeLogin("المتبقي 75 جيجا تسجيل الدخول", false));
 

@@ -19,12 +19,22 @@ final class Prefs {
     private static final String KEY_WE_ATTEMPTS = "we_auto_attempts";
     private static final String KEY_WE_LAST_ATTEMPT = "we_auto_last_attempt";
     private static final String KEY_WE_LAST_REFRESH = "we_last_refresh";
+    private static final String KEY_WE_ATTEMPT_GEN = "we_attempt_gen";
     private static final String KEY_ROUTER_KNOWN = "router_known";
 
     private final SharedPreferences sp;
 
     Prefs(Context ctx) {
         sp = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        // 4.5.2: pre-fix builds counted an auto-login attempt before the form was
+        // even found/submitted, so a phone can carry a bogus six-hour pause
+        // (trace 2027-01-01: login_page_no_quota, 291 chars, saved data present).
+        // Clear that counter once; real submissions count from now on.
+        if (sp.getInt(KEY_WE_ATTEMPT_GEN, 0) < 2) {
+            sp.edit().putInt(KEY_WE_ATTEMPT_GEN, 2)
+                    .putInt(KEY_WE_ATTEMPTS, 0).putLong(KEY_WE_LAST_ATTEMPT, 0L)
+                    .putLong(KEY_WE_LAST_REFRESH, 0L).apply();
+        }
     }
 
     /** Bumped when the probe or the connector order changes: an old hint must not hide a new attempt. */
