@@ -56,6 +56,12 @@ public class SecurityTest {
                         .getBytes(StandardCharsets.UTF_8)),
                 "a relogin form without the login token is not the login document");
 
+        check(LoginPolicy.mayAutoLogin(0, 2) && LoginPolicy.mayAutoLogin(1, 2)
+                        && !LoginPolicy.mayAutoLogin(2, 2),
+                "auto-login cap counts confirmed forms only and stays bounded");
+        check(LoginPolicy.afterConfirmedForm(1) == 2 && LoginPolicy.afterLanded() == 0,
+                "landed login resets the episode for a later session expiry");
+
         File dir = Files.createTempDirectory("modemlogin-security").toFile();
         DiskCache cache = new DiskCache(dir);
         cache.put("a:/x.css", "HTTP/1.1 200 OK", 200,

@@ -106,6 +106,20 @@ final class LoginPolicy {
         return true;
     }
 
+    /** Only a confirmed login form consumes an automatic attempt; dashboard pages never do. */
+    static boolean mayAutoLogin(int confirmedAttempts, int maxAttempts) {
+        return confirmedAttempts < maxAttempts;
+    }
+
+    static int afterConfirmedForm(int confirmedAttempts) {
+        return confirmedAttempts + 1;
+    }
+
+    /** A landed login ends the episode, so a later session expiry gets a fresh bounded retry. */
+    static int afterLanded() {
+        return 0;
+    }
+
     /** Back to the known-good path, which is what clearing the cache means. */
     void reset() {
         refusals = 0;

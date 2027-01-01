@@ -103,6 +103,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private boolean credRetried;
     private String autoTriedUrl;
     private boolean autoCapped;
+    private boolean autoInFlight;
     private LoginPolicy policy;
     private boolean packChecked;
     private boolean packAsset;
@@ -1818,7 +1819,11 @@ private void confirmClearCache() {
         userField.setText(c != null ? c[0] : "admin");
         passField.setText("");
         autoSwitch.setChecked(prefs.autoLogin());
-        note.setVisibility(View.INVISIBLE);
+        note.setText(c != null
+                ? "بيانات الراوتر محفوظة مشفرة على الهاتف؛ كلمة المرور لا تظهر بعد الحفظ."
+                : "اكتب بيانات الراوتر هنا داخل التطبيق واحفظها؛ هتتخزن مشفرة على الهاتف.");
+        note.setTextColor(col(R.color.text_dim));
+        note.setVisibility(View.VISIBLE);
         plainRow.setVisibility(tlsFailedOnce ? View.VISIBLE : View.GONE);
     }
 
@@ -1857,6 +1862,11 @@ private void confirmClearCache() {
         try {
             store.save(u, p);
             passField.setText("");
+            autoTries = 0;
+            autoCapped = false;
+            autoInFlight = false;
+            prefs.setAutoLogin(true);
+            autoSwitch.setChecked(true);
             showNote(R.string.saved_ok);
             if (routerOpen && routerState.isShown()) autofill();
         } catch (Exception e) {
@@ -1914,6 +1924,12 @@ private void confirmClearCache() {
 
     /** Opens the original router page surface; starts the existing flow on first use. */
     private void openRouterPage() {
+        if (!routerOpen && System.currentTimeMillis() - lastRouterCloseAt > 60000L) {
+            // A later explicit reopen is a new bounded episode; an old cap must not leave
+            // the form merely filled forever. Rapid close/reopen keeps the cap.
+            autoTries = 0;
+            autoCapped = false;
+        }
         routerOpen = true;
         if (shellRoot != null) shellRoot.setVisibility(View.GONE);
         refreshRouterBar();
@@ -1945,6 +1961,7 @@ private void confirmClearCache() {
 
     private void closeRouterPage() {
         routerOpen = false;
+        autoInFlight = false;
         lastRouterCloseAt = System.currentTimeMillis();
         hideSplash();
         web.setVisibility(View.INVISIBLE);
@@ -2204,6 +2221,7 @@ private void confirmClearCache() {
      * password from bouncing between the form and the error page on every load.
      */
     private void autofill() {
+        if (autoInFlight) return; // overlapping calls must not burn both attempts on one form
         final String[] c = store.load();
         if (c == null) {
             // This used to return without a word, and his 20:35 start shows what that costs: the first page
@@ -2227,9 +2245,15 @@ private void confirmClearCache() {
         // Fixed once per start, so a refusal counted now cannot change this start's own path.
         policy.beginRun();
         final String shownPath = url.split("\\?", 2)[0]; // never the query: a login attempt carries the password in it
+        autoCapped = false;
+        if (auto && proxy != null && proxy.pageCameFromCache(shownPath)) {
+            auto = false; // a cached form may carry a stale token; never burn an attempt on it
+            AppLog.i("login", "cached login form: filled only, no automatic attempt consumed");
+        }
+        final int attemptNo = autoTries + 1;
         if (auto) {
-            if (shownPath.equals(autoTriedUrl)) autoTries++; else { autoTriedUrl = shownPath; autoTries = 1; }
-            if (autoTries > AUTO_LOGIN_MAX) {
+            autoTriedUrl = shownPath;
+            if (!LoginPolicy.mayAutoLogin(autoTries, AUTO_LOGIN_MAX)) {
                 auto = false;
                 autoCapped = true; // reported below, where the page itself says whether the form is gone
             } else {
@@ -2237,7 +2261,7 @@ private void confirmClearCache() {
                 // comes back as the login page even with a fresh token and the session cookie in hand
                 // (19:33:51 and 19:34:20), while the page's own submit goes through. There is nothing
                 // worth trying first, and nothing left to skip.
-                AppLog.i("login", "auto login attempt " + autoTries + " of " + AUTO_LOGIN_MAX + " on "
+                AppLog.i("login", "auto login attempt " + attemptNo + " of " + AUTO_LOGIN_MAX + " on "
                         + shownPath + ": the click, nothing posted by the app");
             }
         }
@@ -2283,14 +2307,16 @@ private void confirmClearCache() {
                 + "})(" + js(c[0]) + "," + js(c[1]) + "," + (auto ? "true" : "false") + ");";
         final boolean wasAuto = auto;
         final boolean cappedNow = autoCapped;
-        final int tries = autoTries;
-        final boolean clickedFirst = auto && autoTries == 1;
+        final int tries = attemptNo;
+        final boolean clickedFirst = auto && attemptNo == 1;
         ValueCallback<String> after = new ValueCallback<String>() {
             public void onReceiveValue(String v) {
+                autoInFlight = false;
                 String shown = v == null ? "?" : v.replace("\"", "");
                 boolean form = !shown.contains("nofield");
                 boolean fromCache = proxy != null && proxy.pageCameFromCache(shownPath);
-                if (shown.contains("nofield") && tries > 0) {
+                if (form && wasAuto) autoTries = LoginPolicy.afterConfirmedForm(autoTries);
+                if (shown.contains("nofield")) {
                     if (fromCache) {
                         // Our own cached copy: a page with no form on it says nothing about the session.
                         AppLog.i("login", "the page has no login form, but it came from our own cache: not a login");
@@ -2298,10 +2324,15 @@ private void confirmClearCache() {
                         // The modem answered this session with a page that has no form: the login landed.
                         AppLog.i("login", "the login form is gone after " + tries + " attempt(s): the login landed");
                         policy.landed();
+                        autoTries = LoginPolicy.afterLanded();
+                        autoCapped = false;
                     }
                 } else if (cappedNow) {
                     AppLog.i("login", "auto login stopped after " + AUTO_LOGIN_MAX + " attempts on " + shownPath
                             + "; the form is still there, leaving it to him");
+                    Toast.makeText(MainActivity.this,
+                            "الدخول التلقائي وقف بعد محاولتين؛ البيانات مملوءة، دوس دخول يدوي أو احفظ البيانات من الإعدادات لمحاولة جديدة.",
+                            Toast.LENGTH_LONG).show();
                 }
                 AppLog.i("login", "login form: " + shown);
                 if (clickedFirst && form) web.postDelayed(new Runnable() {
@@ -2309,6 +2340,7 @@ private void confirmClearCache() {
                 }, SKIP_CHECK_MS);
             }
         };
+        autoInFlight = true;
         web.evaluateJavascript(script, after);
         if (wasAuto) {
             // The page reports where its own login flow stopped. Without this a token fetch that never
