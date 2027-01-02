@@ -624,7 +624,11 @@ public final class ShellUi {
         LinearLayout connection = card();
         connection.addView(cardTitle("الراوتر والخط"), matchWrap());
         connection.addView(statusRow("قراءة الراوتر",
-                data.dsl != null || data.devices != null ? "بيانات حقيقية محفوظة" : "لسه ما اتصلتش",
+                data.dsl != null ? RealData.freshnessLabel(data.dsl.atMs,
+                        System.currentTimeMillis())
+                        : data.devices != null ? RealData.freshnessLabel(
+                                data.devices.atMs, System.currentTimeMillis())
+                        : "لسه ما اتصلتش",
                 data.dsl != null || data.devices != null ? p.ok : p.info,
                 data.dsl != null || data.devices != null ? p.okBg : p.infoBg), matchWrap());
         connection.addView(valueRow("عنوان الراوتر", "192.168.1.1"), matchWrap());
@@ -638,8 +642,9 @@ public final class ShellUi {
                 data.dsl == null ? "غير متاح" : rateText(data.dsl.downKbps),
                 data.dsl == null ? "غير متاح" : rateText(data.dsl.upKbps)), matchWrap());
         if (data.dsl != null) {
-            connection.addView(valueRow("آخر قراءة راوتر", dateText(data.dsl.atMs)
-                    + (isStale(data.dsl.atMs) ? " (قديمة)" : "")), matchWrap());
+            connection.addView(valueRow("وقت قراءة الخط",
+                    RealData.freshnessLabel(data.dsl.atMs,
+                            System.currentTimeMillis())), matchWrap());
         }
         page.addView(connection, spaced());
 
@@ -701,8 +706,9 @@ public final class ShellUi {
                     longText(dsl.fecUp)), matchWrap());
             dslCard.addView(valueRow("مسار البيانات", textOrUnknown(dsl.dataPath)), matchWrap());
             dslCard.addView(valueRow("مدة الاتصال Showtime", textOrUnknown(dsl.showtime)), matchWrap());
-            dslCard.addView(valueRow("وقت القراءة", dateText(dsl.atMs)
-                    + (isStale(dsl.atMs) ? " (قديمة — شغّل الاكتشاف تاني)" : "")), matchWrap());
+            dslCard.addView(valueRow("وقت القراءة",
+                    RealData.freshnessLabel(dsl.atMs, System.currentTimeMillis())),
+                    matchWrap());
             dslCard.addView(note("المصدر: صفحة الراوتر. الحقول الناقصة غير متاحة على "
                     + "هذا الراوتر أو لم تُقرأ بعد، ولا تُستنتج من قراءة واحدة."),
                     matchWrap());
@@ -734,9 +740,9 @@ public final class ShellUi {
                 devicesCard.addView(valueRow("IPv6", device.ipv6Present ? "موجود" : "غير متاح"),
                         matchWrap());
             }
-            devicesCard.addView(valueRow("وقت القراءة", dateText(data.devices.atMs)
-                    + (isStale(data.devices.atMs) ? " (قديمة)" : "")),
-                    matchWrap());
+            devicesCard.addView(valueRow("وقت القراءة",
+                    RealData.freshnessLabel(data.devices.atMs,
+                            System.currentTimeMillis())), matchWrap());
         }
         page.addView(devicesCard, spaced());
 
@@ -749,7 +755,8 @@ public final class ShellUi {
         page.addView(discover, spaced());
         page.addView(note("بعد تسجيل دخول الراوتر، البيانات بتتحدث تلقائيًا كل دقيقة "
                 + "طول ما التطبيق مفتوح في المقدمة، وبتقف في الخلفية. "
-                + "لو التحديث فشل، آخر قراءة صحيحة بتفضل معروضة."), spaced());
+                + "لو التحديث فشل، آخر قراءة صحيحة بتفضل معروضة موسومة "
+                + "«محفوظة من كذا» بعمرها، ومش بتتقدم كأنها حية."), spaced());
         Button router = ghostButton("صفحة الراوتر");
         router.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {

@@ -1208,6 +1208,98 @@ public class RealDataTest {
                         && deadline455.trace.size() <= 4,
                 deadline455.stopReason + "/" + deadline455.trace.size());
 
+        // 4.5.7 freshness same-case: old saved reading + successful refresh
+        // replaces it (time + Showtime advance); failed refresh keeps the old
+        // one labelled with its age, never as live.
+        {
+            long t0 = now - 43L * 60000L;
+            RealData.SnapshotStore fresh =
+                    new RealData.SnapshotStore(new File(dir, "fresh.tsv"));
+            RealData.DslSnapshot oldRead = new RealData.DslSnapshot(t0,
+                    RealData.Source.ROUTER_PAGE, 21500.0, 2560.0, 66000.0, 16000.0,
+                    12.0, 12.0, 18.0, 18.0, null, null, 1L, 2L, 0L, null, null,
+                    1L, 0L, 2L, 0L, null, null, null, null, null, null,
+                    "Up", "VDSL2", "Interleaved", "17a", "0h32m", null);
+            fresh.addDsl(oldRead, t0);
+            String oldLabel = RealData.freshnessLabel(fresh.latestDsl().atMs, now);
+            check("43-minute reading labelled saved with age, not live",
+                    oldLabel.contains("محفوظة") && oldLabel.contains("43")
+                            && oldLabel.contains("مش قراءة حية")
+                            && !RealData.isLiveReading(t0, now), oldLabel);
+            // Same line values, newer Showtime: must replace, not dedupe away.
+            RealData.DslSnapshot newRead = new RealData.DslSnapshot(now,
+                    RealData.Source.ROUTER_PAGE, 21500.0, 2560.0, 66000.0, 16000.0,
+                    12.0, 12.0, 18.0, 18.0, null, null, 1L, 2L, 0L, null, null,
+                    1L, 0L, 2L, 0L, null, null, null, null, null, null,
+                    "Up", "VDSL2", "Interleaved", "17a", "1h15m", null);
+            fresh.addDsl(newRead, now);
+            check("successful refresh replaces stale reading and Showtime",
+                    fresh.latestDsl().atMs == now
+                            && "1h15m".equals(fresh.latestDsl().showtime),
+                    fresh.latestDsl().atMs + "/" + fresh.latestDsl().showtime);
+            check("fresh reading labelled live with 12-hour time",
+                    RealData.freshnessLabel(now, now + 30000L).contains("حية")
+                            && (RealData.freshnessLabel(now, now + 30000L).contains("ص")
+                            || RealData.freshnessLabel(now, now + 30000L).contains("م")),
+                    RealData.freshnessLabel(now, now + 30000L));
+            // Identical values re-read a minute later still advance the time.
+            RealData.DslSnapshot sameAgain = new RealData.DslSnapshot(now + 60000L,
+                    RealData.Source.ROUTER_PAGE, 21500.0, 2560.0, 66000.0, 16000.0,
+                    12.0, 12.0, 18.0, 18.0, null, null, 1L, 2L, 0L, null, null,
+                    1L, 0L, 2L, 0L, null, null, null, null, null, null,
+                    "Up", "VDSL2", "Interleaved", "17a", "1h15m", null);
+            fresh.addDsl(sameAgain, now + 60000L);
+            check("identical re-read advances reading time (no stale dedupe)",
+                    fresh.latestDsl().atMs == now + 60000L,
+                    String.valueOf(fresh.latestDsl().atMs));
+        }
+        // 4.5.7 devices same-case: home getpage/pid/nextpage device link is
+        // accepted and outranks guessed seeds that answer 404 session_error.
+        {
+            final java.util.List<String> req457 = new ArrayList<String>();
+            String home457 = "<html><body>"
+                    + "<a href=\"/getpage.gch?pid=1002&nextpage=home_device_t.gch\">Devices</a>"
+                    + "<a href=\"/getpage.gch?pid=1002&nextpage=status_dsl_t.gch\">DSL</a>"
+                    + "</body></html>";
+            String dev457 = "<table><tr><th>Hostname</th><th>IP Address</th><th>MAC</th></tr>"
+                    + "<tr><td>Phone457</td><td>192.168.1.60</td>"
+                    + "<td>02:00:00:00:00:57</td></tr></table>";
+            RealData.Discovery disc457 = RealData.discover(new RealData.PageReader() {
+                public LegacyTlsProxy.Page read(String path) {
+                    req457.add(path);
+                    if (path.equals("/")) return page(home457);
+                    if (path.contains("home_device")) return page(dev457);
+                    if (path.contains("status_dsl")) return page(dslPage);
+                    return new LegacyTlsProxy.Page(404,
+                            "<IF_ERRORSTR>session_error</IF_ERRORSTR>",
+                            "HTTP 404", false);
+                }
+            }, null, now);
+            check("home device getpage link accepted and devices read",
+                    disc457.devices != null && disc457.devices.devices.size() == 1,
+                    req457.toString());
+            check("device link read before guessed seed pages",
+                    req457.indexOf("/getpage.gch?pid=1002&nextpage=home_device_t.gch") >= 0
+                            && (req457.indexOf("/internet_dsl_interface_lua.lua") < 0
+                            || req457.indexOf("/getpage.gch?pid=1002&nextpage=home_device_t.gch")
+                            < req457.indexOf("/internet_dsl_interface_lua.lua")),
+                    req457.toString());
+            check("devices-missing reason is specific in trace",
+                    disc457.traceText().contains("devicesMissingReason=none"),
+                    "trace");
+            RealData.Discovery noDev = RealData.discover(new RealData.PageReader() {
+                public LegacyTlsProxy.Page read(String path) {
+                    return new LegacyTlsProxy.Page(404,
+                            "<IF_ERRORSTR>session_error</IF_ERRORSTR>",
+                            "HTTP 404", false);
+                }
+            }, null, now);
+            check("all-404 discovery names session_error routing reason",
+                    noDev.devicesMissingReason().contains("session_error")
+                            && noDev.traceText().contains("devicesMissingReason="),
+                    noDev.devicesMissingReason());
+        }
+
         // Wavy progress geometry: 0/50/100, indeterminate sentinel, wave bounds.
         check("wavy 0/50/100 clamp", WavyProgressMath.clampFraction(0f) == 0f
                 && WavyProgressMath.clampFraction(0.5f) == 0.5f

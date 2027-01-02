@@ -406,6 +406,44 @@ final class RealData {
         boolean hasReal() { return quota != null || dsl != null || devices != null || wifi != null; }
     }
 
+    /** A reading is "live" only within one refresh cycle; older is saved, never live. */
+    static final long LIVE_WINDOW_MS = 90000L;
+
+    static boolean isLiveReading(long atMs, long nowMs) {
+        return atMs > 0 && nowMs - atMs >= 0 && nowMs - atMs <= LIVE_WINDOW_MS;
+    }
+
+    /** Arabic age: "منذ 43 دقيقة" / "منذ ساعتين" / "منذ 3 أيام". */
+    static String ageText(long atMs, long nowMs) {
+        long diff = Math.max(0, nowMs - atMs);
+        long minutes = diff / 60000L;
+        if (minutes < 1) return "منذ أقل من دقيقة";
+        if (minutes == 1) return "منذ دقيقة";
+        if (minutes == 2) return "منذ دقيقتين";
+        if (minutes < 60) return "منذ " + minutes + " دقيقة";
+        long hours = minutes / 60;
+        if (hours == 1) return "منذ ساعة";
+        if (hours == 2) return "منذ ساعتين";
+        if (hours < 24) return "منذ " + hours + " ساعة";
+        long days = hours / 24;
+        if (days == 1) return "منذ يوم";
+        if (days == 2) return "منذ يومين";
+        return "منذ " + days + " يوم";
+    }
+
+    /**
+     * The one freshness label for home/line/devices: live readings say so with
+     * their 12-hour ص/م time; anything older is explicitly saved with its age
+     * and is never presented as live.
+     */
+    static String freshnessLabel(long atMs, long nowMs) {
+        if (atMs <= 0) return "غير متاح";
+        if (isLiveReading(atMs, nowMs))
+            return "قراءة حية من الراوتر " + TimeText.time(atMs);
+        return "محفوظة من " + TimeText.time(atMs) + " (" + ageText(atMs, nowMs)
+                + ") — مش قراءة حية";
+    }
+
     // ------------------------------------------------------------------ snapshot store
 
     /**
@@ -482,7 +520,14 @@ final class RealData {
                             || (latest.fieldCount() >= 8
                                     && s.fieldCount() * 2 < latest.fieldCount())))
                 return true; // kept last complete reading; not a save failure
-            if (latest != null && sameDsl(latest, s)) return true; // no duplicate history
+            if (latest != null && sameDsl(latest, s)) {
+                // Same line values, newer read: replace the latest in place so its
+                // time and Showtime advance. Returning early kept a 7:41 م reading
+                // (Showtime 0h32m) on screen at 8:24 م while the router said 1h15m.
+                dsls.remove(latest); dsls.add(s); prune(nowMs);
+                if (save()) return true;
+                dsls.remove(s); dsls.add(latest); return false;
+            }
             dsls.add(s);
             prune(nowMs);
             if (save()) return true;
@@ -495,7 +540,11 @@ final class RealData {
                     || s.source == Source.SYNTHETIC_FIXTURE || s.atMs <= 0
                     || s.atMs > nowMs + DAY_MS) return false;
             DeviceSnapshot latest = latestDevices();
-            if (latest != null && sameDevices(latest, s)) return true;
+            if (latest != null && sameDevices(latest, s)) {
+                deviceLists.remove(latest); deviceLists.add(s); prune(nowMs);
+                if (save()) return true;
+                deviceLists.remove(s); deviceLists.add(latest); return false;
+            }
             deviceLists.add(s);
             prune(nowMs);
             if (save()) return true;
@@ -513,7 +562,11 @@ final class RealData {
                     && eq(latest.guestEnabled, s.guestEnabled)
                     && eq(latest.guestSpeedLimit, s.guestSpeedLimit)
                     && eq(latest.guestDataLimit, s.guestDataLimit)
-                    && eq(latest.guestTimeLimit, s.guestTimeLimit)) return true;
+                    && eq(latest.guestTimeLimit, s.guestTimeLimit)) {
+                wifis.remove(latest); wifis.add(s); prune(nowMs);
+                if (save()) return true;
+                wifis.remove(s); wifis.add(latest); return false;
+            }
             wifis.add(s);
             prune(nowMs);
             if (save()) return true;
@@ -2707,6 +2760,28 @@ final class RealData {
         String summary = "unknown";
         String message;
 
+        /** Why no device list resulted, from the traces alone (no body/query). */
+        String devicesMissingReason() {
+            if (devices != null && !devices.devices.isEmpty()) return "none";
+            if (trace.isEmpty()) return "discovery_not_started";
+            int sessionErrors = 0, read = 0, clientTables = 0, safe = 0, rejected = 0;
+            for (PageTrace t : trace) {
+                if (t.sessionError) sessionErrors++;
+                if ("read".equals(t.outcome)) read++;
+                clientTables += t.clientBlocks;
+                safe += t.safeLinks; rejected += t.rejectedLinks;
+            }
+            if (sessionDropped) return "session_dropped_login_document";
+            if (read == 0 && sessionErrors > 0)
+                return "all_pages_session_error_http404_routing";
+            if (read == 0) return "no_page_readable";
+            if (safe == 0 && rejected > 0)
+                return "home_links_all_rejected_by_allowlist";
+            if (clientTables == 0)
+                return "pages_read_but_no_client_table_found";
+            return "client_table_present_but_no_device_rows_parsed";
+        }
+
         String traceText() {
             StringBuilder out = new StringBuilder();
             out.append(DiagnosticsExport.TRACE_HEADER).append('\n');
@@ -2735,6 +2810,7 @@ final class RealData {
                     .append(wifi != null && wifi.guestLimitKnown())
                     .append('\n');
             out.append("stopReason=").append(stopReason).append('\n');
+            out.append("devicesMissingReason=").append(devicesMissingReason()).append('\n');
             out.append("summary=").append(summary).append('\n');
             for (PageTrace p : trace) {
                 out.append("page[").append(p.index).append("] name=").append(p.page)
@@ -2862,7 +2938,11 @@ final class RealData {
         return lower.contains("dsl") || lower.contains("wan") || lower.contains("wlan")
                 || lower.contains("dhcp") || lower.contains("client") || lower.contains("lan")
                 || lower.contains("status") || lower.contains("internet")
-                || lower.contains("network") || lower.equals("/");
+                || lower.contains("network") || lower.contains("device")
+                || lower.contains("localnet") || lower.contains("local_net")
+                || lower.contains("eth") || lower.contains("arp")
+                || lower.contains("terminal") || lower.contains("host")
+                || lower.contains("home_") || lower.equals("/");
     }
 
     static Discovery discover(final PageReader reader, List<String> visited, long nowMs,
@@ -2923,8 +3003,10 @@ final class RealData {
             String[] seeds = {"/internet_dsl_interface_lua.lua", "/wlanStatus_lua.lua",
                     "/Localnet_WLAN_AccessDev_lua.lua", "/home_wlanDevice_lua.lua",
                     "/home_lanDevice_lua.lua"};
+            // Seeds are guesses (bare .lua paths answered 404 session_error on
+            // his phone); the home page's own links outrank them below.
             for (int i = 0; i < seeds.length; i++)
-                enqueue(queue, queued, seeds[i], 1, 500 - i, "seed", "status page");
+                enqueue(queue, queued, seeds[i], 1, 400 - i, "seed", "status page");
         }
         if (visited != null) {
             result.visitedSeen = visited.size();
@@ -2978,7 +3060,7 @@ final class RealData {
         int done = 0;
         boolean homeRetried = false;
         try {
-            while (!queue.isEmpty() && done < 12) {
+            while (!queue.isEmpty() && done < 14) {
                 if (System.currentTimeMillis() >= overallDeadline) {
                     result.stopReason = "overall_deadline";
                     break;
@@ -3100,9 +3182,9 @@ final class RealData {
                             : "shell_without_frames_no_dsl_labels_or_values";
                     trace.reason += "; home shell incomplete (" + trace.homeShellReason + ")";
                 }
-                // No early stop: DSL+devices alone used to end the run before the
-                // WLAN page carrying the real SSID/guest state was read. The
-                // allowlisted queue is bounded (12 pages, overall deadline).
+                // No early stop: DSL+devices+SSID in hand still leaves guest
+                // state/limits and visited content pages unread. The bounded
+                // queue (14 pages, overall deadline) is the limit.
                 if (entry.depth < 3) {
                     LinkScan scan = linkedStatusPages(page.body);
                     trace.linkCandidates = scan.candidates;
@@ -3117,11 +3199,15 @@ final class RealData {
                             trace.rejectedLinks++;
                             continue;
                         }
-                        if (queue.size() + done >= 12) {
+                        if (queue.size() + done >= 14) {
                             trace.reason += "; page cap reached before all safe links queued";
                             break;
                         }
-                        int linkedScore = linked.score
+                        // The router's own menu links are authoritative routing
+                        // (getpage/pid/nextpage); guessed seeds and visited
+                        // replays must not consume the cap before them. His
+                        // export: 79 home links, 1 accepted, cap eaten by seeds.
+                        int linkedScore = 650 + linked.score
                                 + (trace.homeShell && "frame".equals(linked.source) ? 500 : 0);
                         if (enqueue(queue, queued, linked.path, entry.depth + 1, linkedScore,
                                 linked.source, linked.label)) trace.queuedLinks++;
@@ -3141,7 +3227,7 @@ final class RealData {
                 }
             }
             if (result.stopReason.equals("unknown")) {
-                result.stopReason = done >= 12 && !queue.isEmpty()
+                result.stopReason = done >= 14 && !queue.isEmpty()
                         ? "page_cap_reached" : "queue_exhausted";
             }
         } finally {
@@ -3158,10 +3244,16 @@ final class RealData {
                     + "سجل آخر اكتشاف محفوظ وتقدر تصدّره من صفحة التشخيص.";
             return result;
         }
-        result.dsl = bestDsl;
-        result.wifi = bestWifi;
+        // Stamp at finish, not start: the reading is as old as when the router
+        // answered, and the freshness label must not age it by the run length.
+        long readAt = result.finishedAtMs > 0 ? result.finishedAtMs : nowMs;
+        result.dsl = bestDsl == null ? null : copyDslAt(bestDsl, readAt);
+        result.wifi = bestWifi == null ? null : new WifiSnapshot(readAt,
+                bestWifi.source, bestWifi.ssid, bestWifi.guestSsid,
+                bestWifi.guestEnabled, bestWifi.guestSpeedLimit,
+                bestWifi.guestDataLimit, bestWifi.guestTimeLimit);
         if (!devices.isEmpty())
-            result.devices = new DeviceSnapshot(nowMs, Source.ROUTER_PAGE,
+            result.devices = new DeviceSnapshot(readAt, Source.ROUTER_PAGE,
                     new ArrayList<LanDevice>(devices.values()));
         result.summary = discoverySummary(result, bestDsl, devices.size());
         String slow = result.timedOutPages > 0
@@ -3194,6 +3286,18 @@ final class RealData {
                     + "وفيه كل صفحة اتجربت وسبب رفضها من غير بيانات حساسة.";
         }
         return result;
+    }
+
+    private static DslSnapshot copyDslAt(DslSnapshot d, long atMs) {
+        return new DslSnapshot(atMs, d.source, d.downKbps, d.upKbps,
+                d.attainableDownKbps, d.attainableUpKbps, d.snrDownDb, d.snrUpDb,
+                d.attenuationDownDb, d.attenuationUpDb, d.outputPowerDownDbm,
+                d.outputPowerUpDbm, d.crc, d.fec, d.hec, d.uptimeSec,
+                d.resyncCount, d.crcDown, d.crcUp, d.fecDown, d.fecUp,
+                d.interleaveDepthDown, d.interleaveDepthUp,
+                d.interleaveDelayDownMs, d.interleaveDelayUpMs, d.inpDown,
+                d.inpUp, d.linkStatus, d.modulationType, d.dataPath, d.profile,
+                d.showtime, d.linkEncap);
     }
 
     private static LanDevice mergeDevice(LanDevice a, LanDevice b) {
@@ -3547,6 +3651,8 @@ final class RealData {
                     || nameLow.contains("dsl") || nameLow.contains("internet")
                     || nameLow.contains("local") || nameLow.contains("wlan")
                     || nameLow.contains("lan") || nameLow.contains("wan")
+                    || nameLow.contains("device") || nameLow.contains("home_")
+                    || nameLow.contains("eth") || nameLow.contains("arp")
                     || nameLow.contains("dhcp"))) {
                 scan.candidates++;
                 scan.rejected++;
@@ -3593,6 +3699,8 @@ final class RealData {
         String hay = (path + " " + label).toLowerCase(Locale.ROOT);
         int score = 0;
         if (hay.contains("dsl")) score += 50;
+        if (hay.contains("device") || hay.contains("أجهزة")
+                || hay.contains("الاجهزة")) score += 60;
         if (hay.contains("client")) score += 45;
         if (hay.contains("wlan")) score += 30;
         if (hay.contains("internet")) score += 25;
@@ -3643,7 +3751,11 @@ final class RealData {
         boolean status = hay.contains("internet") || hay.contains("local network")
                 || hay.contains("dsl") || hay.contains("wlan") || hay.contains("client")
                 || hay.contains("status") || hay.contains("_lan") || hay.contains("lan_")
-                || hay.contains("dhcp") || hay.contains("wan");
+                || hay.contains("dhcp") || hay.contains("wan")
+                || hay.contains("device") || hay.contains("localnet")
+                || hay.contains("eth") || hay.contains("arp")
+                || hay.contains("terminal") || hay.contains("home_")
+                || hay.contains("أجهزة");
         if (!status && !allowOpaqueVisited) return null;
         String path = value.split("#", 2)[0];
         String query = "";
@@ -3768,7 +3880,9 @@ final class RealData {
                 && eq(a.crcDown,b.crcDown) && eq(a.crcUp,b.crcUp)
                 && eq(a.fecDown,b.fecDown) && eq(a.fecUp,b.fecUp) && eq(a.hec,b.hec)
                 && eq(a.linkStatus,b.linkStatus) && eq(a.modulationType,b.modulationType)
-                && eq(a.profile,b.profile) && eq(a.dataPath,b.dataPath);
+                && eq(a.profile,b.profile) && eq(a.dataPath,b.dataPath)
+                && eq(a.showtime,b.showtime) && eq(a.uptimeSec,b.uptimeSec)
+                && eq(a.linkEncap,b.linkEncap);
     }
 
     private static boolean sameDevices(DeviceSnapshot a, DeviceSnapshot b) {

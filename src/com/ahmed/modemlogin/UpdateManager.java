@@ -28,8 +28,9 @@ import javax.net.ssl.SSLException;
 /**
  * In-app updater state machine. Process-static on purpose: recreation (theme/font) and
  * page navigation must not lose a check or a download, and the shell is only a mirror of
- * this state. Nothing here installs silently: downloading needs an explicit tap, and the
- * system installer opens only from the install button after full verification.
+ * this state. Nothing here installs silently: downloading needs an explicit tap; after
+ * download + SHA-256/signature verification the system installer opens automatically
+ * (user request, 4.5.7) and Android's own confirmation is always required.
  */
 final class UpdateManager {
 
@@ -97,6 +98,7 @@ final class UpdateManager {
     private long speed;
     private boolean cancelRequested;
     private boolean installing;
+    private boolean autoInstallPending; // verified, waiting only for install permission
     private int generation;
     private long lastManualCheckAt;
     private final HttpURLConnection[] active = new HttpURLConnection[1];
@@ -494,7 +496,7 @@ final class UpdateManager {
         switch (current) {
             case AVAILABLE:
             case PAUSED:
-                download();
+                download(activity);
                 break;
             case READY:
                 if ("permission".equals(install(activity))) {
@@ -520,7 +522,7 @@ final class UpdateManager {
                 || current == State.READY) checkManually();
     }
 
-    private void download() {
+    private void download(final Activity activity) {
         final UpdaterCore.Release target;
         final int gen;
         synchronized (LOCK) {
@@ -617,9 +619,27 @@ final class UpdateManager {
                         total = apk.length();
                         state = State.READY;
                         status = "التحديث " + target.version + " جاهز للتثبيت.";
-                        detail = "التحقق نجح. التثبيت مش بيبدأ إلا بضغطتك، وهيقفل التطبيق لحظة التثبيت.";
+                        detail = "التحقق نجح (SHA-256 والتوقيع). هنفتح مثبّت النظام "
+                                + "دلوقتي، وتأكيد التثبيت نفسه من شاشة النظام.";
                     }
                     notifyListener();
+                    // Open the system installer automatically after verification.
+                    // Android still requires the user's confirmation there; this
+                    // is never a silent install. Once only: a cancelled install
+                    // is not relaunched (installing guard + no retry loop).
+                    if (activity != null && !activity.isFinishing()
+                            && !activity.isDestroyed()) {
+                        if (canInstall()) {
+                            install(activity);
+                        } else {
+                            synchronized (LOCK) { autoInstallPending = true; }
+                            setState(State.READY,
+                                    "التحديث " + target.version + " جاهز، ولسه محتاج سماح التثبيت.",
+                                    "Android محتاج تسمح لـModemLogin بتثبيت التطبيقات مرة واحدة. "
+                                            + "دوس الزر وهنفتح إعدادات النظام، وبعد ما ترجع "
+                                            + "هنفتح مثبّت النظام تلقائيًا.");
+                        }
+                    }
                 } catch (SecurityException e) {
                     synchronized (LOCK) {
                         if (gen != generation) return;
@@ -771,6 +791,7 @@ final class UpdateManager {
         synchronized (LOCK) {
             if (installing) return "busy";
             installing = true;
+            autoInstallPending = false;
         }
         notifyListener();
         // Record the attempt before handing the APK to the system, so a return
@@ -936,6 +957,21 @@ final class UpdateManager {
                         ? "التثبيت ما كملش أو اتلغى. "
                         : "آخر محاولة تثبيت فشلت: " + failure + " ")
                         + "الملف المتحقق منه جاهز ومش هيتنزّل تاني؛ دوس تثبيت تاني.");
+    }
+
+    /**
+     * On return from the unknown-sources settings: if a verified update was
+     * waiting only for that permission and it is now granted, open the system
+     * installer. Never relaunches after a cancelled/failed install.
+     */
+    void maybeAutoInstall(Activity activity) {
+        synchronized (LOCK) {
+            if (!autoInstallPending || installing || state != State.READY) return;
+            autoInstallPending = false;
+        }
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        if (canInstall()) install(activity);
+        else synchronized (LOCK) { autoInstallPending = true; }
     }
 
     void openInstallPermissionSettings(Activity activity) {

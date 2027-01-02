@@ -115,6 +115,11 @@ final class LoginPolicy {
         return confirmedAttempts + 1;
     }
 
+    /** An attempt exists only when a login POST actually reached the router. */
+    static int afterActualPost(int attempts) {
+        return attempts + 1;
+    }
+
     /** A landed login ends the episode, so a later session expiry gets a fresh bounded retry. */
     static int afterLanded() {
         return 0;

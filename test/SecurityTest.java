@@ -205,7 +205,7 @@ public class SecurityTest {
                         && main.contains("autoRefreshRunning && discoveryBusy")
                         && shell.contains("تحديث الآن")
                         && shell.contains("كل دقيقة") && main.contains("60000L")
-                        && main.contains("آخر تحديث ناجح")
+                        && main.contains("freshnessLabel")
                         && main.contains("آخر قراءة صحيحة لسه معروضة"),
                 "router auto-refresh is foreground-only, cancellable and keeps last good data");
         check(main.contains("guestToggleDecision(false, false)")

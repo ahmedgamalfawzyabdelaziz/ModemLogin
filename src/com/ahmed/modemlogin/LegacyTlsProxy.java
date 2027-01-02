@@ -244,6 +244,10 @@ public class LegacyTlsProxy {
     private volatile DiskCache disk;
     /** Set when a login lands in this run: from then on a page is always fetched, never served stale. */
     private volatile boolean loggedInThisRun;
+    /** Login POSTs actually sent to the modem. Attempts count only from here. */
+    private final java.util.concurrent.atomic.AtomicInteger loginPostsSeen =
+            new java.util.concurrent.atomic.AtomicInteger();
+    public int loginPostsSeen() { return loginPostsSeen.get(); }
     private int diskHitCount;
     private final java.util.Set<String> refreshing = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
@@ -975,6 +979,8 @@ public class LegacyTlsProxy {
             long t0 = System.currentTimeMillis();
             try {
                 r = fetchFollowing(method, rl[1], fwd, body);
+                if (method.equals("POST") && isLoginForm(body))
+                    loginPostsSeen.incrementAndGet();
             } catch (ProxyException e) {
                 // A login that arrives as GET /?Frm_Username=... is closed by this firmware. Send it
                 // the way the page's own script would have: token first, then POST / with the fields.
@@ -1502,6 +1508,15 @@ public class LegacyTlsProxy {
         }
         if (user != null) b.append(user);
         if (pass != null) { if (b.length() > 0) b.append('&'); b.append(pass); }
+        // The page's own POST carries the decoy field empty; a POST without it
+        // is not the shape this firmware accepts. Add it empty when absent;
+        // never fill it, and never rewrite a filled decoy (that refusal is
+        // the firmware's own signal and must survive).
+        boolean fakeSeen = false;
+        for (String part : rest)
+            if (part.split("=", 2)[0].equalsIgnoreCase("FakePasPassword"))
+                fakeSeen = true;
+        if (!fakeSeen) rest.add("FakePasPassword=");
         for (String part : rest) { if (b.length() > 0) b.append('&'); b.append(part); }
         if (token != null && token.length() > 0 && field != null) {
             if (b.length() > 0) b.append('&');
@@ -1523,6 +1538,7 @@ public class LegacyTlsProxy {
                 + (loginTokenSent ? "filled" : "missing") + ", cookies carried: " + keys(sessionCookies));
         AppLog.i("login", "login POST body: " + fieldSummary(body) + " (name and length, never the value)");
         Resp r = fetchFollowing("POST", "/", h, body, false);
+        loginPostsSeen.incrementAndGet(); // counted only once it reached the router
         if (looksLikeLoginPage(r)) {
             AppLog.w("login", "the modem answered the login POST with the login page again (" + r.body.length
                     + "B); page text: " + visibleText(r.body));

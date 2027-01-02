@@ -162,6 +162,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private final Runnable autoRefreshTick = new Runnable() {
         public void run() {
             if (!foreground) return;
+            refreshShellData(); // age labels advance even between reads
             if (canAutoRefreshRouter()) discoverRouterData(true);
             scheduleAutoRefresh();
         }
@@ -256,7 +257,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                     .setTitle("السماح بتثبيت التحديث")
                     .setMessage("Android محتاج تسمح لـModemLogin بتثبيت التطبيقات مرة واحدة "
                             + "عشان يقدر يفتح مثبّت التحديث المتحقق منه. "
-                            + "هنفتح إعدادات النظام، وبعد ما ترجع دوس «تثبيت» بنفسك.")
+                            + "هنفتح إعدادات النظام، وبعد ما ترجع هنفتح مثبّت النظام تلقائيًا.")
                     .setPositiveButton("فتح الإعدادات", new DialogInterface.OnClickListener() {
                         public void onClick(DialogInterface dialog, int which) {
                             updateManager.openInstallPermissionSettings(MainActivity.this);
@@ -2408,55 +2409,78 @@ private void confirmClearCache() {
         // Confirmed login form only: Frm_Username + Frm_Password in the same form, and the click
         // target inside that form. A password field elsewhere (change-password, Wi-Fi) is never
         // filled or clicked.
+        // Match the manual tap that works, exactly. Diagnosis (4.5.6 phone):
+        // fields filled, auto stopped after two, manual Login entered. The old
+        // script searched for the click target INSIDE the form only and fell
+        // back to f.submit() -- but on this firmware the Login control and
+        // Frm_Logintoken live OUTSIDE the form, so f.submit()/a bare submit
+        // input bypassed the page handler that fetches/copies the token, and
+        // the POST went out tokenless and was refused. It also burned an
+        // attempt for a click that may never have submitted. Now: find the
+        // real Login control anywhere in the document, replay the manual
+        // event order (focus/keys/input/change/blur, then mousedown/mouseup/
+        // click on the button), never f.submit(), keep the FakePasPassword
+        // decoy empty, and count an attempt only when the proxy sees the
+        // login POST actually reach the router.
         final String script = "(function(u,p,auto){"
                 + "function q(s){try{return document.querySelector(s);}catch(e){return null;}}"
-                + "function setv(e,v){var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');"
+                + "function qa(s){try{return document.querySelectorAll(s);}catch(e){return [];}}"
+                + "function fire(e,t){try{e.dispatchEvent(new Event(t,{bubbles:true,cancelable:true}));}catch(x){}}"
+                + "function setv(e,v){try{e.focus();}catch(x){}"
+                + "fire(e,'keydown');var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');"
                 + "if(d&&d.set)d.set.call(e,v);else e.value=v;"
-                + "e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}"
+                + "fire(e,'input');fire(e,'keyup');fire(e,'change');try{e.blur();}catch(x){}fire(e,'blur');}"
                 + "if(window.__ml_started)return 'already-started';window.__ml_started=true;"
-                + "window.__ml_state='start';window.__ml_posted=false;"
+                + "window.__ml_state='start';window.__ml_posted=false;window.__ml_clicks=0;"
                 + "var pw=document.getElementById('Frm_Password')||q('input[name=Frm_Password]');"
                 + "var us=document.getElementById('Frm_Username')||q('input[name=Frm_Username]');"
                 + "if(!pw||!us||!pw.form||pw.form!==us.form){window.__ml_state='nofield';return 'nofield';}"
                 + "var f=pw.form;"
-                // This firmware's form is method=get: a click put the password in the URL and
-                // the modem reset it. Force POST to the clean path before any click, and scrub
-                // any credential-bearing URL already showing.
                 + "try{f.method='post';f.setAttribute('method','post');"
                 + "f.action=location.pathname;f.setAttribute('action',location.pathname);"
                 + "if(location.search.indexOf('Frm_Password')>=0)"
                 + "history.replaceState(null,'',location.pathname);}catch(e){}"
                 + "setv(us,u);setv(pw,p);"
-                // ZTE puts the token input OUTSIDE the form on this firmware; form-only lookup
-                // always missed it and the script re-clicked while the token fetch was in flight.
-                + "function tf(){try{return f.querySelector('input[id*=oken i],input[name*=oken i]')"
-                + "||document.querySelector('input[id*=oken i],input[name*=oken i]');}catch(e){return null;}}"
+                + "var fakes=qa('input[name*=Fake i],input[id*=Fake i]');"
+                + "for(var fi=0;fi<fakes.length;fi++){if(fakes[fi]!==pw&&fakes[fi].value)setv(fakes[fi],'');}"
+                + "function tf(){try{return document.querySelector('input[id*=oken i],input[name*=oken i]');}catch(e){return null;}}"
                 + "if(!auto){window.__ml_state='filled';return 'filled';}"
-                + "var sel=['input[type=submit]','button[type=submit]','#loginBtn',"
-                + "'input[name*=ogin i]','button[name*=ogin i]'];"
-                + "function ctl(){for(var k=0;k<sel.length;k++){try{var c=f.querySelectorAll(sel[k]);"
-                + "for(var m=0;m<c.length;m++){var e=c[m];var ty=(e.type||'').toLowerCase();"
-                + "if(ty==='hidden'||e.disabled)continue;return e;}}catch(e){}}return null;}"
-                + "function bound(){try{var e=ctl();var oc=e&&(e.onclick||(e.getAttribute&&e.getAttribute('onclick')));"
-                + "if(oc)return true;var jq=window.jQuery;if(!jq||!jq._data)return false;"
-                + "var a1=jq._data(f,'events'),a2=e?jq._data(e,'events'):null;"
-                + "return !!((a1&&a1.submit&&a1.submit.length)||(a2&&a2.click&&a2.click.length));}catch(e){return false;}}"
-                + "function clk(){try{if(!document.body||!document.body.contains(pw))return;var e=ctl();"
-                + "if(e){e.click();window.__ml_state='clicked';}else{f.submit();window.__ml_state='clicked-submit';}}"
-                + "catch(e){window.__ml_state='click-failed';}}"
-                // Match the manual click that works: the user presses after the page has fully
-                // loaded, its handler is bound and its token script has run. Auto used to click
-                // at 100ms-2s, before that, and then click AGAIN mid-token-fetch. Now: wait for
-                // readyState complete + (handler bound or token filled), at least 1.5s, cap 15s
-                // on this slow router, then exactly ONE click, like the hand.
-                + "var where0=location.href,waited=0;"
-                + "function ready(){var tv=tf();var tok=!!(tv&&tv.value&&tv.value.length);"
-                + "return document.readyState==='complete'&&(bound()||tok);}"
+                + "try{f.addEventListener('submit',function(){window.__ml_state='submitted';window.__ml_posted=true;},true);}catch(e){}"
+                + "function vis(e){try{if(!e||e.disabled)return false;var r=e.getBoundingClientRect();return r.width>0&&r.height>0;}catch(x){return !!e;}}"
+                + "function label(e){return ((e.id||'')+' '+(e.name||'')+' '+(e.value||'')+' '+(e.textContent||'')+' '+(e.className||'')).toLowerCase();}"
+                + "function bound(e){try{if(!e)return false;"
+                + "if(e.onclick||(e.getAttribute&&e.getAttribute('onclick')))return true;"
+                + "var jq=window.jQuery;if(!jq||!jq._data)return false;"
+                + "var a=jq._data(e,'events'),b=jq._data(f,'events');"
+                + "return !!((a&&a.click&&a.click.length)||(b&&b.submit&&b.submit.length));}catch(x){return false;}}"
+                + "function ctl(){var all=qa('input,button,a,[onclick]'),best=null,bs=-1;"
+                + "for(var i=0;i<all.length;i++){var e=all[i];if(e===pw||e===us)continue;"
+                + "var ty=(e.type||'').toLowerCase();"
+                + "if(ty==='hidden'||ty==='password'||ty==='text'||ty==='checkbox')continue;"
+                + "if(!vis(e))continue;var lb=label(e);"
+                + "if(e.tagName==='A'&&!bound(e))continue;"
+                + "if(/logout|log out|reset|cancel|forgot|register/.test(lb))continue;"
+                + "var sc=0;if(/login|log in|sign in/.test(lb))sc+=50;"
+                + "if(ty==='submit')sc+=20;if(ty==='button')sc+=15;"
+                + "if(bound(e))sc+=30;if(e.form===f)sc+=10;"
+                + "if(sc>bs){bs=sc;best=e;}}return bs>=20?best:null;}"
+                + "function clickSeq(e){try{e.scrollIntoView();}catch(x){}"
+                + "try{e.focus();}catch(x){}fire(e,'mousedown');fire(e,'mouseup');"
+                + "window.__ml_clicks++;e.click();window.__ml_state='clicked-'+window.__ml_clicks;}"
+                + "var where0=location.href,waited=0,clickedAt=-1;"
                 + "function tick(){try{"
                 + "if(!document.body||!document.body.contains(pw))return;"
-                + "if(location.href!==where0)return;"
-                + "if((ready()&&waited>=1500)||waited>=15000){clk();return;}"
-                + "waited+=100;setTimeout(tick,100);}catch(e){window.__ml_state='click-failed';}}"
+                + "if(location.href!==where0||window.__ml_posted)return;"
+                + "var e=ctl(),tv=tf(),tok=!!(tv&&tv.value&&tv.value.length);"
+                + "if(clickedAt>=0){"
+                + "if(waited-clickedAt>=12000&&window.__ml_clicks<2&&e){clickSeq(e);clickedAt=waited;}"
+                + "else if(waited-clickedAt>=24000){window.__ml_state='click-no-submit';return;}"
+                + "waited+=100;setTimeout(tick,100);return;}"
+                + "var ready=document.readyState==='complete'&&e&&waited>=2000&&(tok||bound(e)||waited>=7000);"
+                + "if(ready||waited>=20000){"
+                + "if(e){clickSeq(e);clickedAt=waited;waited+=100;setTimeout(tick,100);}"
+                + "else window.__ml_state='no-button';return;}"
+                + "waited+=100;setTimeout(tick,100);}catch(x){window.__ml_state='click-failed';}}"
                 + "setTimeout(tick,100);"
                 + "return 'click mode, confirmed login form';"
                 + "})(" + js(c[0]) + "," + js(c[1]) + "," + (auto ? "true" : "false") + ");";
@@ -2470,7 +2494,9 @@ private void confirmClearCache() {
                 String shown = v == null ? "?" : v.replace("\"", "");
                 boolean form = !shown.contains("nofield");
                 boolean fromCache = proxy != null && proxy.pageCameFromCache(shownPath);
-                if (form && wasAuto && !shown.contains("already-started")) autoTries = LoginPolicy.afterConfirmedForm(autoTries);
+                // No attempt is counted here: a filled form / a click that never
+                // submits burns nothing. readLoginState counts only a login POST
+                // the proxy actually sent to the router.
                 if (shown.contains("nofield")) {
                     if (fromCache) {
                         // Our own cached copy: a page with no form on it says nothing about the session.
@@ -2496,25 +2522,41 @@ private void confirmClearCache() {
             }
         };
         autoInFlight = true;
+        final int postsBefore = proxy == null ? 0 : proxy.loginPostsSeen();
+        final boolean[] counted = { false };
         web.evaluateJavascript(script, after);
         if (wasAuto) {
-            // The page reports where its own login flow stopped. Without this a token fetch that never
-            // becomes a POST leaves no trace at all, which is exactly what happened on 3.2.1.
-            web.postDelayed(new Runnable() { public void run() { readLoginState(2); } }, 2000);
-            web.postDelayed(new Runnable() { public void run() { readLoginState(6); } }, 6000);
+            // Poll the page state and the proxy's actual-POST counter together:
+            // the attempt exists only when a login POST reached the router.
+            final int[] polls = { 3, 8, 15, 25, 40 };
+            for (final int sec : polls) {
+                web.postDelayed(new Runnable() {
+                    public void run() { readLoginState(sec, postsBefore, counted); }
+                }, sec * 1000L);
+            }
         }
     }
 
-    /** Reads the page's own report of where its login flow stopped, and logs it. */
-    private void readLoginState(final int afterSeconds) {
+    /**
+     * Reads the page state and counts the attempt iff a login POST actually
+     * reached the router since this episode began (proxy counter). A click
+     * that never submitted counts nothing, however long it waited.
+     */
+    private void readLoginState(final int afterSeconds, final int postsBefore,
+                                final boolean[] counted) {
+        int posts = proxy == null ? postsBefore : proxy.loginPostsSeen();
+        if (!counted[0] && posts > postsBefore) {
+            counted[0] = true;
+            autoTries = LoginPolicy.afterActualPost(autoTries);
+            AppLog.i("login", "login POST reached the router: auto attempt "
+                    + autoTries + " of " + AUTO_LOGIN_MAX + " counted");
+        }
         if (web == null) return;
         web.evaluateJavascript("window.__ml_state||'gone'", new ValueCallback<String>() {
             public void onReceiveValue(String v) {
                 String st = v == null ? "?" : v.replace("\"", "");
-                // "clicked" and "posted" mean the page took it and moved on by itself, which needs no line.
-                // Anything else, including a second click because the first did nothing, is worth saying.
-                if (st.startsWith("posted") || st.equals("clicked") || st.equals("clicked-submit")) return;
-                AppLog.i("login", "auto login state after " + afterSeconds + "s: " + st);
+                AppLog.i("login", "auto login state after " + afterSeconds + "s: " + st
+                        + " counted=" + counted[0]);
             }
         });
     }
@@ -2650,7 +2692,16 @@ private void confirmClearCache() {
 
     private void scheduleAutoRefresh() {
         autoRefreshHandler.removeCallbacks(autoRefreshTick);
-        if (foreground) autoRefreshHandler.postDelayed(autoRefreshTick, 60000L);
+        if (!foreground) return;
+        // One real read a minute from attempt start, not a minute after a
+        // long discovery finishes (that stretched the period past a minute
+        // and let the home page age silently).
+        long delay = 60000L;
+        if (lastAutoAttemptAt > 0) {
+            long elapsed = System.currentTimeMillis() - lastAutoAttemptAt;
+            delay = Math.max(5000L, 60000L - elapsed);
+        }
+        autoRefreshHandler.postDelayed(autoRefreshTick, delay);
     }
 
     private void discoverRouterData(final boolean automatic) {
@@ -2878,12 +2929,23 @@ private void confirmClearCache() {
                         || diagnosticsTrace.save(result.traceText());
                 boolean readSomething = result.dsl != null || result.devices != null
                         || result.wifi != null;
-                if (readSomething && saved) lastRouterRefreshAt = now;
+                if (readSomething && saved) {
+                    long latest = 0;
+                    if (snapshots.latestDsl() != null)
+                        latest = Math.max(latest, snapshots.latestDsl().atMs);
+                    if (snapshots.latestDevices() != null)
+                        latest = Math.max(latest, snapshots.latestDevices().atMs);
+                    if (latest > 0) lastRouterRefreshAt = latest;
+                }
                 String refreshState = readSomething && saved
-                        ? " آخر تحديث ناجح: " + TimeText.dateTime(lastRouterRefreshAt) + "."
+                        ? " " + RealData.freshnessLabel(lastRouterRefreshAt,
+                                System.currentTimeMillis()) + "."
                         : " التحديث ما جابش قراءة جديدة؛ آخر قراءة صحيحة لسه معروضة"
                                 + (lastRouterRefreshAt > 0
-                                        ? " من " + TimeText.dateTime(lastRouterRefreshAt) + "." : ".");
+                                        ? " (" + RealData.freshnessLabel(
+                                                lastRouterRefreshAt,
+                                                System.currentTimeMillis()) + ")."
+                                        : ".");
                 String finalMessage = (saved ? result.message
                         : result.message + " لكن حفظ اللقطة محليًا فشل.") + refreshState;
                 if (!traceSaved) finalMessage += " وحفظ سجل التشخيص محليًا فشل.";
@@ -3672,6 +3734,7 @@ private void confirmClearCache() {
         // Returning from unknown-sources settings or the installer: refresh the card
         // only. Never launch the installer automatically on return.
         if (updateManager != null) updateManager.noteReturnedFromInstaller();
+        if (updateManager != null) updateManager.maybeAutoInstall(this);
         if (updateManager != null && shell != null) shell.setUpdateView(updateManager.view());
     }
 
