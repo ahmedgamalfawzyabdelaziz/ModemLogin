@@ -130,7 +130,7 @@ public class LegacyServer {
         if(why==null){ body=((SESS||HOSTILE) ? dashboardPage() : "<html><body>WELCOME DASHBOARD</body></html>").getBytes();
           if(SESS) LOGGED=true;
           hd="HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "+body.length+"\r\n"
-             +((SESS||HOSTILE)?"Set-Cookie: SESSION=on; Path=/\r\n":"")+"\r\n";
+             +"Set-Cookie: SESSION=on; Path=/\r\n"+"\r\n";
           System.out.println("server accepted POST / login: userlen="+u.length()+" passlen="+p.length()+" tokenlen="+t.length()+" cookie=true"); }
         else { body=loginPage().getBytes();
           // A refusal is where his modem hands the session out: the next token read carries it, which
@@ -169,7 +169,7 @@ public class LegacyServer {
         int half=z.length/2; o.write((Integer.toHexString(half)+"\r\n").getBytes()); o.write(z,0,half); o.write("\r\n".getBytes());
         o.write((Integer.toHexString(z.length-half)+"\r\n").getBytes()); o.write(z,half,z.length-half); o.write("\r\n0\r\n\r\n".getBytes()); o.flush(); s.close(); return; }
     else if(path.equals("/")) { lastRootCookie=cookie; rootCount++;
-        boolean live = HOSTILE ? cookie.indexOf("SESSION=on")>=0 : (SESS && LOGGED);
+        boolean live = HOSTILE ? cookie.indexOf("SESSION=on")>=0 : (SESS ? LOGGED : cookie.indexOf("SESSION=on")>=0);
         body=(live ? dashboardPage() : loginPage()).getBytes();
         // His firmware's login page is what hands the session out: "modem set _TESTCOOKIESUPPORT,SID
         // on GET /" in his 3.8 log, before any POST. Under -Dtoken.session the mock does the same.

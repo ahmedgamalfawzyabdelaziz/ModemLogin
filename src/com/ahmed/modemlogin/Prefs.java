@@ -21,6 +21,7 @@ final class Prefs {
     private static final String KEY_WE_LAST_REFRESH = "we_last_refresh";
     private static final String KEY_WE_ATTEMPT_GEN = "we_attempt_gen";
     private static final String KEY_ROUTER_KNOWN = "router_known";
+    private static final String KEY_WE_SERVICE_TYPE = "we_service_type";
 
     private final SharedPreferences sp;
 
@@ -92,6 +93,8 @@ final class Prefs {
     void resetWeAutoAttempts() {
         sp.edit().putInt(KEY_WE_ATTEMPTS, 0).putLong(KEY_WE_LAST_ATTEMPT, 0L).apply();
     }
+    String weServiceType() { return sp.getString(KEY_WE_SERVICE_TYPE, "LandLine"); }
+    void setWeServiceType(String v) { sp.edit().putString(KEY_WE_SERVICE_TYPE, v).apply(); }
     boolean routerKnown() { return sp.getBoolean(KEY_ROUTER_KNOWN, false); }
     void setRouterKnown(boolean v) { sp.edit().putBoolean(KEY_ROUTER_KNOWN, v).apply(); }
     long weLastRefresh() { return sp.getLong(KEY_WE_LAST_REFRESH, 0L); }

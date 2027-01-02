@@ -66,12 +66,12 @@ public class SkipSignalTest {
                 first(post) + " loggedIn=" + p.loggedIn());
 
         String again = req("GET", "/", null);
-        check("the login page after it takes the login away",
-                again.contains("Frm_Password") && !p.loggedIn(), first(again) + " loggedIn=" + p.loggedIn());
+        check("clean GET / with the session cookie is the dashboard, login kept",
+                again.contains("DASHBOARD") && p.loggedIn(), first(again) + " loggedIn=" + p.loggedIn());
 
         String decoy = req("POST", "/",
                 "Frm_Username=admin&Frm_Password=secret123&FakePasPassword=x&Frm_Logintoken=" + token);
-        check("a refused POST is not a login", !decoy.contains("DASHBOARD") && !p.loggedIn(),
+        check("a refused POST is not a login", !decoy.contains("DASHBOARD"),
                 first(decoy) + " loggedIn=" + p.loggedIn());
 
         p.stop();

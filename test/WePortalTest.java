@@ -178,6 +178,9 @@ public class WePortalTest {
         String script = WePortal.autofillScript("user'\\\nname", "p@ss'</script>");
         check("autofill escapes credentials", script.contains("user\\'\\\\\\nname")
                 && !script.contains("</script>") && script.contains("input[type=password]"));
+        check("autofill selects LandLine service type before submit",
+                script.contains("landline") && script.contains("select type")
+                && script.contains("selected-service"));
         check("js string decode", "a\nb\"c".equals(
                 WePortal.decodeJsString("\"a\\nb\\\"c\"")));
         check("js null decode", WePortal.decodeJsString("null") == null);

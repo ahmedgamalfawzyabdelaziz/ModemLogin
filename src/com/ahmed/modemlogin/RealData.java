@@ -3624,6 +3624,12 @@ final class RealData {
     private static String safePagePath(String href, String label, boolean allowOpaqueVisited) {
         if (href == null) return null;
         String value = href.trim().replace("&amp;", "&");
+        // Live-DOM links carry the loopback origin the proxy rewrote in; strip exactly that
+        // (and the router's own origin) so real getpage/pid/nextpage menu links are not all
+        // rejected as external. Any other absolute origin stays rejected below.
+        value = value.replaceFirst("(?i)^https?://(127\\.0\\.0\\.1|192\\.168\\.1\\.1)(:\\d+)?", "");
+        if (value.startsWith("../")) value = value.replaceFirst("^(\\.\\./)+", "/");
+        if (value.startsWith("./")) value = "/" + value.substring(2);
         String low = value.toLowerCase(Locale.ROOT);
         if (value.length() == 0 || value.length() > 512 || value.indexOf('%') >= 0
                 || value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0

@@ -615,6 +615,15 @@ public class RealDataTest {
         check("safe status path rejects external and js",
                 RealData.safeStatusPath("https://example.invalid/status_dsl_t.gch", "DSL") == null
                 && RealData.safeStatusPath("javascript:status_dsl_t.gch", "DSL") == null, "rejected");
+        check("loopback getpage menu link keeps pid/nextpage (live DOM home links)",
+                "/getpage.lua?pid=1002&nextpage=home_wlanDevice_lua.lua".equals(
+                        RealData.safeStatusPath(
+                                "http://127.0.0.1:33977/getpage.lua?pid=1002&nextpage=home_wlanDevice_lua.lua",
+                                "WLAN"))
+                && "/getpage.lua?pid=1003&nextpage=Localnet_WLAN_AccessDev_lua.lua".equals(
+                        RealData.safeStatusPath(
+                                "../getpage.lua?pid=1003&nextpage=Localnet_WLAN_AccessDev_lua.lua",
+                                "Local Network")), "normalized");
 
         // Slow page: hard per-page deadline, discovery moves on instead of hanging.
         long slowStart = System.currentTimeMillis();

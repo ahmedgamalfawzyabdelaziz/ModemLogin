@@ -136,7 +136,7 @@ public class ClickFirstTest {
         LegacyTlsProxy p2 = proxy(up, dir2);
         port = p2.start(); authSecret = p2.authSecret();
         String refused = submit();
-        check("with no session, the first submit is refused", isLogin(refused), first(refused));
+        check("with no session, fresh-token retry rescues the first submit", isDashboard(refused), first(refused));
         String landed = submit();
         check("and the submit after it lands", isDashboard(landed), first(landed));
         p2.stop();

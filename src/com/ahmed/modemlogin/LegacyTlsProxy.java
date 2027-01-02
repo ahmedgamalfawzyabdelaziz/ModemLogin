@@ -375,7 +375,8 @@ public class LegacyTlsProxy {
         if (user == null || pass == null) return false;
         try {
             prewarm();
-            readPage("/");
+            // No page read here: loginByPost resolves the token field first, then fetches the
+            // token, then posts immediately. Any extra read in between rotates SID.
             String target = "/?Frm_Username=" + urlEncode(user)
                     + "&Frm_Password=" + urlEncode(pass);
             Resp r = loginByPost(target);
@@ -897,6 +898,35 @@ public class LegacyTlsProxy {
             }
 
             captureSessionToken(rl[1]);
+            if (method.equals("GET") && isLoginAttempt(rl[1])) {
+                // NEVER forward a credential-bearing GET: this firmware resets it, and the
+                // WebView error page then shows the credentials in the URL. Convert here to
+                // the correct token POST, then redirect to a clean "/" so neither the address
+                // nor any error/history entry carries the password.
+                long t0 = System.currentTimeMillis();
+                try {
+                    Resp r = loginByPost(rl[1]);
+                    loggedInThisRun = (r.status == 200 || r.status == 302 || r.status == 303)
+                            && !looksLikeLoginPage(r);
+                    AppLog.w("login", "intercepted a GET login before it reached the modem; "
+                            + "sent POST with token (" + (loginTokenSent ? "yes" : "no")
+                            + "), answered " + r.status + ", redirecting to clean /");
+                    Resp redir = new Resp();
+                    redir.status = 303;
+                    redir.statusLine = "HTTP/1.1 303 See Other";
+                    redir.body = new byte[0];
+                    redir.headers.add(new String[] { "Location", "/" });
+                    for (String[] h : r.headers)
+                        if (h[0].equalsIgnoreCase("set-cookie")) redir.headers.add(h);
+                    recordSlow("POST / (converted GET login)", System.currentTimeMillis() - t0);
+                    rewriteAndSend(redir, cout, loopOrigin);
+                } catch (ProxyException e) {
+                    AppLog.e("login", "converted POST login failed kind=" + e.kind, e.getCause());
+                    if (listener != null) listener.onProxyError(e.kind, true);
+                    sendStatus(cout, 502, "Bad Gateway");
+                }
+                return;
+            }
             String pageKey = method.equals("GET") ? safeCacheKey(targetPath(rl[1])) : null;
             if (pageKey != null) {
                 Cached ph = null;
@@ -980,7 +1010,8 @@ public class LegacyTlsProxy {
                 AppLog.i("login", "the page's own login POST body: " + fieldSummary(body)
                         + " (name and length, never the value)");
                 try {
-                    Resp r2 = loginByPost("/?" + new String(body, StandardCharsets.ISO_8859_1));
+                    // The page's own POST was attempt one; this retry is attempt two, no third.
+                    Resp r2 = loginByPost("/?" + new String(body, StandardCharsets.ISO_8859_1), false);
                     if (!looksLikeLoginPage(r2)) {
                         r = r2;
                         AppLog.w("login", "the token retry answered " + r2.status + " (" + r2.body.length + "B)");
@@ -1435,9 +1466,17 @@ public class LegacyTlsProxy {
     private String tokenField;
 
     private Resp loginByPost(String target) throws ProxyException {
+        return loginByPost(target, true);
+    }
+
+    private Resp loginByPost(String target, boolean retryOnce) throws ProxyException {
         loginTokenSent = false;
         int q = target.indexOf('?');
         String query = q >= 0 ? target.substring(q + 1) : target;
+        // Resolve the token FIELD before fetching the token VALUE. tokenFieldName() may have to
+        // read the login page, and that read rotates SID; doing it after the token fetch bound
+        // the token to the previous session, so correct credentials were refused.
+        String field = tokenFieldName();
         String token = null;
         try {
             Page t = readPage(LOGIN_TOKEN_PATH);
@@ -1445,10 +1484,29 @@ public class LegacyTlsProxy {
         } catch (Exception ignored) {
             token = null; // no token: still worth trying the POST, some builds do not ask for one
         }
-        StringBuilder b = new StringBuilder(query);
-        if (token != null && token.length() > 0) {
-            String field = tokenFieldName();
-            if (field != null) { b.append('&').append(field).append('=').append(urlEncode(token)); loginTokenSent = true; }
+        // Rebuild canonically: credentials first, other non-token fields next, exactly one fresh
+        // token last. The page-POST retry used to append a second token after the stale one the
+        // page had already sent, and this firmware reads the first.
+        StringBuilder b = new StringBuilder();
+        String user = null, pass = null;
+        List<String> rest = new ArrayList<String>();
+        for (String part : query.split("&")) {
+            if (part.length() == 0) continue;
+            int eq = part.indexOf('=');
+            String name = eq > 0 ? part.substring(0, eq) : part;
+            String low = name.toLowerCase(Locale.ROOT);
+            if (low.contains("token")) continue;
+            if (name.equals("Frm_Username")) user = part;
+            else if (name.equals("Frm_Password")) pass = part;
+            else rest.add(part);
+        }
+        if (user != null) b.append(user);
+        if (pass != null) { if (b.length() > 0) b.append('&'); b.append(pass); }
+        for (String part : rest) { if (b.length() > 0) b.append('&'); b.append(part); }
+        if (token != null && token.length() > 0 && field != null) {
+            if (b.length() > 0) b.append('&');
+            b.append(field).append('=').append(urlEncode(token));
+            loginTokenSent = true;
         }
         byte[] body = b.toString().getBytes(StandardCharsets.ISO_8859_1);
         List<String[]> h = new ArrayList<String[]>();
@@ -1465,9 +1523,17 @@ public class LegacyTlsProxy {
                 + (loginTokenSent ? "filled" : "missing") + ", cookies carried: " + keys(sessionCookies));
         AppLog.i("login", "login POST body: " + fieldSummary(body) + " (name and length, never the value)");
         Resp r = fetchFollowing("POST", "/", h, body, false);
-        if (looksLikeLoginPage(r))
+        if (looksLikeLoginPage(r)) {
             AppLog.w("login", "the modem answered the login POST with the login page again (" + r.body.length
                     + "B); page text: " + visibleText(r.body));
+            if (retryOnce) {
+                // A refusal is where this firmware hands out the session the next token must be
+                // read under. One bounded retry with a fresh token in that session; never a loop.
+                AppLog.w("login", "retrying once with a fresh token in the refusal session");
+                Resp r2 = loginByPost(target, false);
+                if (!looksLikeLoginPage(r2)) return r2;
+            }
+        }
         return r;
     }
 
@@ -2331,7 +2397,12 @@ public class LegacyTlsProxy {
             // Only a real document gets the meta. The token file is text/html on this firmware and has
             // no <head>; injecting there put a <meta> in front of the token and the page's own script
             // then read the meta's quotes instead of the token.
-            if (ct.contains("text/html") && looksLikeDocument(s)) s = fit(s);
+            if (ct.contains("text/html") && looksLikeDocument(s)) {
+                // Login form must never submit GET (credentials in URL, modem resets it).
+                if (isLoginDocument(body))
+                    s = s.replaceAll("(?i)(<form[^>]*\\bmethod\\s*=\\s*[\"']?)get\\b", "$1post");
+                s = fit(s);
+            }
             body = s.getBytes(StandardCharsets.ISO_8859_1);
         }
         StringBuilder sb = new StringBuilder();

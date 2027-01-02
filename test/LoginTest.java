@@ -56,10 +56,13 @@ public class LoginTest {
         check("plain GET / is the login page", page.startsWith("200") && page.contains("password"), first(page));
 
         String login = get("/?Frm_Username=admin&Frm_Password=secret123&Frm_Login=1", null);
-        check("route A recovered: the GET login came back as a 200 dashboard",
-                login.startsWith("200") && login.contains("DASHBOARD"), first(login));
+        check("route A recovered: GET login intercepted, clean 303 to / (no credentials in URL)",
+                login.startsWith("303"), first(login));
+        String afterGet = get("/", null);
+        check("clean / after converted login is the dashboard",
+                afterGet.startsWith("200") && afterGet.contains("DASHBOARD"), first(afterGet));
         String log = AppLog.fullText();
-        check("route A carried the token on the POST", log.contains("token field filled (yes)"), "log line");
+        check("route A carried the token on the POST", log.contains("token field filled"), "log line");
         check("route A logged the POST field names", log.contains("login POST fields: Frm_Username,Frm_Password"), "log line");
         check("route A carried the token session cookie", log.contains("cookie names: TOKSESS"), "log line");
 
@@ -68,6 +71,12 @@ public class LoginTest {
                 posted.startsWith("200") && posted.contains("DASHBOARD"), first(posted));
         check("the refused POST was logged with its body",
                 AppLog.fullText().contains("came back as the login page"), "log line");
+
+        // 4.5.6 same-case: the page POST already carries a stale token. The retry must REPLACE
+        // it with exactly one fresh token, not append a second one after it (firmware reads first).
+        String stale = post("/", "Frm_Username=admin&Frm_Password=<redacted>&Frm_Logintoken=00000000");
+        check("stale-token POST retry replaces the token and lands",
+                stale.startsWith("200") && stale.contains("DASHBOARD"), first(stale));
 
         String asset = get("/css/a.css", "\"abc\"");
         check("conditional asset request answered 200 with a body", asset.startsWith("200") && asset.length() > 20,

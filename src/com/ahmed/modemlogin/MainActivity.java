@@ -2413,13 +2413,24 @@ private void confirmClearCache() {
                 + "function setv(e,v){var d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');"
                 + "if(d&&d.set)d.set.call(e,v);else e.value=v;"
                 + "e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));}"
+                + "if(window.__ml_started)return 'already-started';window.__ml_started=true;"
                 + "window.__ml_state='start';window.__ml_posted=false;"
                 + "var pw=document.getElementById('Frm_Password')||q('input[name=Frm_Password]');"
                 + "var us=document.getElementById('Frm_Username')||q('input[name=Frm_Username]');"
                 + "if(!pw||!us||!pw.form||pw.form!==us.form){window.__ml_state='nofield';return 'nofield';}"
                 + "var f=pw.form;"
+                // This firmware's form is method=get: a click put the password in the URL and
+                // the modem reset it. Force POST to the clean path before any click, and scrub
+                // any credential-bearing URL already showing.
+                + "try{f.method='post';f.setAttribute('method','post');"
+                + "f.action=location.pathname;f.setAttribute('action',location.pathname);"
+                + "if(location.search.indexOf('Frm_Password')>=0)"
+                + "history.replaceState(null,'',location.pathname);}catch(e){}"
                 + "setv(us,u);setv(pw,p);"
-                + "function tf(){try{return f.querySelector('input[id*=oken i],input[name*=oken i]');}catch(e){return null;}}"
+                // ZTE puts the token input OUTSIDE the form on this firmware; form-only lookup
+                // always missed it and the script re-clicked while the token fetch was in flight.
+                + "function tf(){try{return f.querySelector('input[id*=oken i],input[name*=oken i]')"
+                + "||document.querySelector('input[id*=oken i],input[name*=oken i]');}catch(e){return null;}}"
                 + "if(!auto){window.__ml_state='filled';return 'filled';}"
                 + "var sel=['input[type=submit]','button[type=submit]','#loginBtn',"
                 + "'input[name*=ogin i]','button[name*=ogin i]'];"
@@ -2433,15 +2444,19 @@ private void confirmClearCache() {
                 + "function clk(){try{if(!document.body||!document.body.contains(pw))return;var e=ctl();"
                 + "if(e){e.click();window.__ml_state='clicked';}else{f.submit();window.__ml_state='clicked-submit';}}"
                 + "catch(e){window.__ml_state='click-failed';}}"
-                + "var where0=location.href,waited=0,after=0,clicked1=false;"
+                // Match the manual click that works: the user presses after the page has fully
+                // loaded, its handler is bound and its token script has run. Auto used to click
+                // at 100ms-2s, before that, and then click AGAIN mid-token-fetch. Now: wait for
+                // readyState complete + (handler bound or token filled), at least 1.5s, cap 15s
+                // on this slow router, then exactly ONE click, like the hand.
+                + "var where0=location.href,waited=0;"
+                + "function ready(){var tv=tf();var tok=!!(tv&&tv.value&&tv.value.length);"
+                + "return document.readyState==='complete'&&(bound()||tok);}"
                 + "function tick(){try{"
                 + "if(!document.body||!document.body.contains(pw))return;"
                 + "if(location.href!==where0)return;"
-                + "if(!clicked1){if(bound()||waited>=2000){clk();clicked1=true;setTimeout(tick,100);return;}"
-                + "waited+=100;setTimeout(tick,100);return;}"
-                + "if(after>=1600){var tv=tf();if(tv&&tv.value&&tv.value.length)return;clk();"
-                + "window.__ml_state='clicked-again';return;}"
-                + "after+=100;setTimeout(tick,100);}catch(e){window.__ml_state='click-failed';}}"
+                + "if((ready()&&waited>=1500)||waited>=15000){clk();return;}"
+                + "waited+=100;setTimeout(tick,100);}catch(e){window.__ml_state='click-failed';}}"
                 + "setTimeout(tick,100);"
                 + "return 'click mode, confirmed login form';"
                 + "})(" + js(c[0]) + "," + js(c[1]) + "," + (auto ? "true" : "false") + ");";
@@ -2455,7 +2470,7 @@ private void confirmClearCache() {
                 String shown = v == null ? "?" : v.replace("\"", "");
                 boolean form = !shown.contains("nofield");
                 boolean fromCache = proxy != null && proxy.pageCameFromCache(shownPath);
-                if (form && wasAuto) autoTries = LoginPolicy.afterConfirmedForm(autoTries);
+                if (form && wasAuto && !shown.contains("already-started")) autoTries = LoginPolicy.afterConfirmedForm(autoTries);
                 if (shown.contains("nofield")) {
                     if (fromCache) {
                         // Our own cached copy: a page with no form on it says nothing about the session.
@@ -2627,7 +2642,10 @@ private void confirmClearCache() {
         return foreground
                 && ((p != null && p.loggedIn()) || (store != null && store.exists()))
                 && !discoveryBusy && !auditBusy && !diagBusy
-                && !routerState.isStarting() && !routerState.isLoading();
+                && !routerState.isStarting() && !routerState.isLoading()
+                // Never rotate the session under a visible login form: a background saved-login
+                // POST between the page load and the click invalidates its SID/token pair.
+                && !(routerOpen && routerState.isShown() && (p == null || !p.loggedIn()));
     }
 
     private void scheduleAutoRefresh() {
@@ -3415,6 +3433,11 @@ private void confirmClearCache() {
                             scheduleWeInspect(2500);
                             scheduleWeInspect(6000);
                             scheduleWeInspect(11000);
+                        } else if ("selected-service".equals(result)) {
+                            // Service Type just chosen (LandLine); let the form enable Login,
+                            // then inspect again and fill/submit. Not an attempt.
+                            weAutoSubmittedThisLoad = false;
+                            scheduleWeInspect(1500);
                         } else {
                             weAutoSubmittedThisLoad = false;
                             if (weInspectRetries < 4) {
