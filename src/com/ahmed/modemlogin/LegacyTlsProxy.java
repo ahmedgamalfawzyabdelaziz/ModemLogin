@@ -1070,6 +1070,9 @@ public class LegacyTlsProxy {
                         }
                     }
                     boolean loginPath = pp.equals("/") || pp.toLowerCase(Locale.ROOT).indexOf("login") >= 0;
+                    if (pp.equals("/") && !looksLikeLoginPage(r)
+                            && (hasCookieHeader(fwd) || !sessionCookies.isEmpty()))
+                        loggedInThisRun = true; // valid saved WebView session, no POST needed
                     if (loginPath && looksLikeLoginPage(r)) {
                         // The confirmed login form at the login path is the one page worth keeping,
                         // even though its own response hands out the session cookie. Headers are

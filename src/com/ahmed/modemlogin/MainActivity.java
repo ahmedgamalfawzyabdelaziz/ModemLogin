@@ -153,6 +153,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private static final java.util.concurrent.atomic.AtomicBoolean discoveryCancel =
             new java.util.concurrent.atomic.AtomicBoolean();
     private boolean routerOpen;
+    private boolean backgroundLogin;
+    private int backgroundLoginGeneration;
+    private static boolean sessionReloginUsed;
+    private static long backgroundLoginFailedAt;
     private boolean foreground;
     private static boolean autoRefreshRunning;
     // A pause-cancelled automatic discovery resumes immediately on return;
@@ -1248,8 +1252,10 @@ private void confirmClearCache() {
         if (isFinishing() || !routerState.pageFinished()) return;
         hideSplash();
         errorCard.setVisibility(View.GONE);
-        if (web != null) web.setVisibility(routerOpen ? View.VISIBLE : View.INVISIBLE);
-        if (routerOpen) { autofillPending = false; autofill(); } else autofillPending = true;
+        if (web != null) web.setVisibility(routerOpen || backgroundLogin ? View.VISIBLE : View.INVISIBLE);
+        if (backgroundLogin && shellRoot != null) shellRoot.bringToFront();
+        if (routerOpen || backgroundLogin) { autofillPending = false; autofill(); }
+        else autofillPending = true;
         refreshRouterBar();
         AppLog.i("app", "page shown");
         checkPackOnce();
@@ -2077,6 +2083,12 @@ private void confirmClearCache() {
 
     /** Opens the original router page surface; starts the existing flow on first use. */
     private void openRouterPage() {
+        if (backgroundLogin) {
+            backgroundLoginGeneration++;
+            backgroundLogin = false;
+            discoveryBusy = false; autoRefreshRunning = false;
+            discoveryMessage = "فتحت صفحة الراوتر؛ الدخول اليدوي/التلقائي فيها هو المسار دلوقتي.";
+        }
         if (!routerOpen && System.currentTimeMillis() - lastRouterCloseAt > 60000L) {
             // A later explicit reopen is a new bounded episode; an old cap must not leave
             // the form merely filled forever. Rapid close/reopen keeps the cap.
@@ -2394,7 +2406,7 @@ private void confirmClearCache() {
             AppLog.i("login", "nothing filled in: the page is not the loopback page yet");
             return;
         }
-        boolean auto = prefs.autoLogin();
+        boolean auto = prefs.autoLogin() || backgroundLogin;
         // Fixed once per start, so a refusal counted now cannot change this start's own path.
         policy.beginRun();
         final String shownPath = url.split("\\?", 2)[0]; // never the query: a login attempt carries the password in it
@@ -2732,6 +2744,7 @@ private void confirmClearCache() {
             // wrong saved password is never hammered on every resume.
             if (!autoRefreshPending && nowMs - lastAutoAttemptAt < 55000L) return;
             if (!canAutoRefreshRouter()) return;
+            if (!autoRefreshPending) sessionReloginUsed = false;
             autoRefreshPending = false;
             lastAutoAttemptAt = nowMs;
         }
@@ -2769,7 +2782,11 @@ private void confirmClearCache() {
             boolean ok = false;
             try {
                 p = ensureProxy();
-                ok = p != null && (p.loggedIn() || loginWithSaved(p));
+                // The app's own POST is historically refused by this firmware even
+                // with fresh token+cookies; the page's own Login click is what
+                // works manually. Background self-login therefore uses the
+                // hidden WebView click below, never a doomed POST first.
+                ok = p != null && p.loggedIn();
             } catch (Exception ignored) { ok = false; }
             final LegacyTlsProxy fp = p;
             final boolean loginOk = ok;
@@ -2780,6 +2797,15 @@ private void confirmClearCache() {
                     scheduleAutoRefresh();
                     refreshShellData(); refreshRouterBar();
                     resumePendingAutoRefresh();
+                    return;
+                }
+                if (!loginOk && fp != null && store != null && store.exists()
+                        && prefs != null && prefs.autoLogin()
+                        && (prefs.routerKnown() || prefs.selection() != null)
+                        && !routerOpen
+                        && (!autoRefreshRunning
+                            || System.currentTimeMillis() - backgroundLoginFailedAt > 300000L)) {
+                    startBackgroundRouterLogin(fp);
                     return;
                 }
                 if (!loginOk || fp == null) {
@@ -2795,6 +2821,68 @@ private void confirmClearCache() {
                 captureRouterDom(fp);
             }});
         }}).start();
+    }
+
+    /** Hidden page-login: same WebView, form handler and click as the manual
+     * tap that works, while the shell stays visible. Bounded poll; cancel and
+     * pause stop it, success hands the live session to discovery. */
+    private void startBackgroundRouterLogin(final LegacyTlsProxy p) {
+        final int generation = ++backgroundLoginGeneration;
+        backgroundLogin = true;
+        autoTries = 0;
+        autoCapped = false;
+        autoInFlight = false;
+        discoveryMessage = "جارٍ تسجيل الدخول ذاتيًا من صفحة الراوتر في الخلفية…";
+        refreshShellData(); refreshRouterBar();
+        if (web != null) {
+            // VISIBLE but behind the opaque shell: an INVISIBLE WebView can
+            // have its page timers throttled, and the click script is timer-driven.
+            web.setVisibility(View.VISIBLE);
+            if (shellRoot != null) shellRoot.bringToFront();
+            p.skipPageCacheOnce();
+            web.loadUrl(LOCAL + port + "/");
+        }
+        final long deadline = System.currentTimeMillis() + 45000L;
+        final Runnable[] poll = new Runnable[1];
+        poll[0] = new Runnable() { public void run() {
+            if (generation != backgroundLoginGeneration || !backgroundLogin) return;
+            if (discoveryCancel.get() || !foreground) {
+                backgroundLogin = false;
+                if (web != null) web.stopLoading();
+                discoveryBusy = false; autoRefreshRunning = false;
+                discoveryMessage = "اتلغى الاكتشاف.";
+                scheduleAutoRefresh(); refreshShellData(); refreshRouterBar();
+                resumePendingAutoRefresh();
+                return;
+            }
+            if (p.loggedIn()) {
+                // Let dashboard frames/resources settle on the single modem
+                // connection before discovery reads rotate the session.
+                if (System.currentTimeMillis() < deadline - 42000L) {
+                    autoRefreshHandler.postDelayed(poll[0], 1000L);
+                    return;
+                }
+                backgroundLogin = false;
+                backgroundLoginFailedAt = 0;
+                p.beginDiscovery();
+                captureRouterDom(p);
+                return;
+            }
+            if (System.currentTimeMillis() > deadline) {
+                backgroundLogin = false;
+                backgroundLoginFailedAt = System.currentTimeMillis();
+                if (web != null) web.stopLoading();
+                discoveryBusy = false; autoRefreshRunning = false;
+                discoveryMessage = "تعذر تسجيل الدخول الذاتي بالبيانات المحفوظة؛ "
+                        + "افتح صفحة الراوتر للتحقق منها، وآخر قراءة صحيحة لسه معروضة.";
+                saveDiscoveryTrace(RealData.notStartedDiscovery("saved_login_failed",
+                        discoveryMessage, System.currentTimeMillis()));
+                scheduleAutoRefresh(); refreshShellData(); refreshRouterBar();
+                return;
+            }
+            autoRefreshHandler.postDelayed(poll[0], 1000L);
+        }};
+        autoRefreshHandler.postDelayed(poll[0], 1000L);
     }
 
     /**
@@ -2969,9 +3057,9 @@ private void confirmClearCache() {
                     // trusting a stale loggedIn flag and ageing for 37 minutes.
                     if (result.sessionDropped && !discoveryCancel.get()) {
                         p.markSessionDropped();
-                        if (loginWithSaved(p)) {
-                            p.beginDiscovery();
-                            result = runDiscoveryOnce(p, null, null, generation);
+                        if (!sessionReloginUsed) {
+                            sessionReloginUsed = true;
+                            autoRefreshPending = true;
                         }
                     } else if (result.dsl == null && result.devices == null
                             && result.wifi == null && result.readPages.isEmpty()
