@@ -51,7 +51,9 @@ GUARDED = {('android/view/View', 'setImportantForAutofill(I)V'):
            ('android/content/pm/SigningInfo', 'hasMultipleSigners()Z'):
            'called only when Build.VERSION.SDK_INT >= 28 (UpdateManager.signerSha256)',
            ('android/content/pm/SigningInfo', 'getApkContentsSigners()[Landroid/content/pm/Signature;'):
-           'called only when Build.VERSION.SDK_INT >= 28 (UpdateManager.signerSha256)'}
+           'called only when Build.VERSION.SDK_INT >= 28 (UpdateManager.signerSha256)',
+           ('android/content/pm/PackageInstaller$SessionParams', 'setRequireUserAction(I)V'):
+           'called only when Build.VERSION.SDK_INT >= 31 (UpdateManager.install)'}
 
 
 def class_info(data):

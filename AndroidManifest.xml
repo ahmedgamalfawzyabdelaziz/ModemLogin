@@ -29,6 +29,9 @@
             android:authorities="com.ahmed.modemlogin.update"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <receiver
+            android:name=".InstallResultReceiver"
+            android:exported="false" />
         <provider
             android:name=".LogFileProvider"
             android:authorities="com.ahmed.modemlogin.logs"

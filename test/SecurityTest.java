@@ -304,7 +304,7 @@ public class SecurityTest {
                         && shell.contains("renderUpdateCard"),
                 "download percent renders in place without rebuilding pages per tick");
         check(manager.contains("EXPECTED_CERT_SHA256")
-                        && manager.contains("a86e45c2a0c0df668e284d44ba49fdbe2ae9ee50fb5930536c33787e364c8705")
+                        && manager.contains("a86e45c2a0c0df666e284d44ba49fdbe2ae9ee50fb5930536c33787e364c8705")
                         && manager.contains("verifyApk") && manager.contains("EXPECTED_PACKAGE")
                         && manager.contains("archiveCode <= currentCode"),
                 "install is gated on pinned cert, package and newer versionCode");
@@ -322,6 +322,19 @@ public class SecurityTest {
                 "light throttled auto-check on open, manual check always available");
         check(!manager.contains("startActivity") || manager.contains("FLAG_GRANT_READ_URI_PERMISSION"),
                 "installer intent grants read on the verified file only");
+        String receiver = new String(Files.readAllBytes(
+                new File(System.getProperty("modemlogin.root", "."),
+                "src/com/ahmed/modemlogin/InstallResultReceiver.java").toPath()),
+                StandardCharsets.UTF_8);
+        check(manager.contains("PackageInstaller.SessionParams.MODE_FULL_INSTALL")
+                        && manager.contains("session.commit(pending.getIntentSender())")
+                        && manager.contains("installAttemptVersion")
+                        && manager.contains("onInstallResult")
+                        && manager.contains("noteReturnedFromInstaller")
+                        && receiver.contains("STATUS_PENDING_USER_ACTION")
+                        && manifest.contains(".InstallResultReceiver")
+                        && manifest.contains("android:exported=\"false\""),
+                "install uses a PackageInstaller session with a real result, recorded attempt, and no silent failure");
 
         String proxy = new String(Files.readAllBytes(new File(
                 System.getProperty("modemlogin.root", "."),

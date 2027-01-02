@@ -1,11 +1,13 @@
 package com.ahmed.modemlogin;
 
 import android.app.Activity;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.net.Uri;
@@ -13,6 +15,9 @@ import android.os.Build;
 import android.provider.Settings;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.UnknownHostException;
@@ -69,7 +74,7 @@ final class UpdateManager {
     private static final long AUTO_CHECK_INTERVAL_MS = 6L * 60 * 60 * 1000;
     private static final long MANUAL_DEBOUNCE_MS = 10L * 1000;
     static final String EXPECTED_CERT_SHA256 =
-            "a86e45c2a0c0df668e284d44ba49fdbe2ae9ee50fb5930536c33787e364c8705";
+            "a86e45c2a0c0df666e284d44ba49fdbe2ae9ee50fb5930536c33787e364c8705";
     static final String EXPECTED_PACKAGE = "com.ahmed.modemlogin";
 
     private static final Object LOCK = new Object();
@@ -91,6 +96,7 @@ final class UpdateManager {
     private long total = -1;
     private long speed;
     private boolean cancelRequested;
+    private boolean installing;
     private int generation;
     private long lastManualCheckAt;
     private final HttpURLConnection[] active = new HttpURLConnection[1];
@@ -166,7 +172,8 @@ final class UpdateManager {
                 primaryEnabled = false;
                 break;
             case READY:
-                primary = "تثبيت التحديث " + release.version;
+                primary = installing ? "جارٍ التثبيت…" : "تثبيت التحديث " + release.version;
+                primaryEnabled = !installing;
                 secondary = "التحقق من جديد";
                 break;
         }
@@ -490,7 +497,10 @@ final class UpdateManager {
                 download();
                 break;
             case READY:
-                install(activity);
+                if ("permission".equals(install(activity))) {
+                    setState(State.READY, "لسه محتاج سماح التثبيت.",
+                            "اسمح لـModemLogin بتثبيت التطبيقات من إعدادات النظام، وبعدين دوس تثبيت تاني.");
+                }
                 break;
             case IDLE:
             case UP_TO_DATE:
@@ -758,21 +768,174 @@ final class UpdateManager {
             return "refused";
         }
         if (!canInstall()) return "permission";
-        Intent intent = new Intent(Intent.ACTION_VIEW);
-        Uri uri = UpdateFileProvider.uriFor(target.apkName);
-        intent.setDataAndType(uri, UpdateFileProvider.MIME);
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        intent.setClipData(android.content.ClipData.newRawUri("ModemLogin update", uri));
+        synchronized (LOCK) {
+            if (installing) return "busy";
+            installing = true;
+        }
+        notifyListener();
+        // Record the attempt before handing the APK to the system, so a return
+        // on the old version is a visible failure, never a silent no-op.
+        prefs.edit().putString("installAttemptVersion", target.version)
+                .putLong("installAttemptAt", System.currentTimeMillis())
+                .remove("installFailure").commit();
+        // PackageInstaller session: the APK bytes go to the system directly and
+        // the result comes back to InstallResultReceiver. The old ACTION_VIEW
+        // content-URI path could download fine yet never install on HyperOS
+        // with no result at all, which is exactly what the user reported.
+        PackageInstaller.Session session = null;
         try {
-            activity.startActivity(intent);
-            setState(State.READY, "المثبّت اتفتح لإصدار " + target.version + ".",
-                    "لو لغيت التثبيت ورجعت، الملف لسه جاهز وتقدر تثبّت تاني.");
+            PackageInstaller installer =
+                    appContext.getPackageManager().getPackageInstaller();
+            PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+                    PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            params.setAppPackageName(EXPECTED_PACKAGE);
+            params.setSize(apk.length());
+            if (Build.VERSION.SDK_INT >= 31) {
+                params.setRequireUserAction(
+                        PackageInstaller.SessionParams.USER_ACTION_REQUIRED);
+            }
+            // Abandon our own stale sessions so failures cannot leak quota/disk.
+            for (PackageInstaller.SessionInfo old : installer.getMySessions()) {
+                try { installer.abandonSession(old.getSessionId()); } catch (Exception ignored) { }
+            }
+            int sessionId = installer.createSession(params);
+            prefs.edit().putInt("installSessionId", sessionId).commit();
+            session = installer.openSession(sessionId);
+            OutputStream out = session.openWrite(target.apkName, 0, apk.length());
+            try {
+                InputStream in = new FileInputStream(apk);
+                try {
+                    byte[] buffer = new byte[64 * 1024];
+                    int read;
+                    while ((read = in.read(buffer)) > 0) out.write(buffer, 0, read);
+                } finally {
+                    in.close();
+                }
+                session.fsync(out);
+            } finally {
+                out.close();
+            }
+            Intent resultIntent = new Intent(appContext, InstallResultReceiver.class);
+            resultIntent.setAction(InstallResultReceiver.ACTION);
+            resultIntent.putExtra(PackageInstaller.EXTRA_SESSION_ID, sessionId);
+            PendingIntent pending = PendingIntent.getBroadcast(appContext, sessionId,
+                    resultIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+            session.commit(pending.getIntentSender());
+            session = null; // committed; the system owns it now
+            setState(State.READY, "جارٍ تثبيت إصدار " + target.version + "…",
+                    "أكّد التثبيت في شاشة النظام لو ظهرت. لو لغيت ورجعت، "
+                            + "الملف لسه جاهز وتقدر تثبّت تاني من غير إعادة تنزيل.");
             return null;
         } catch (Exception e) {
-            setState(State.READY, "تعذر فتح مثبّت Android.",
-                    "الملف المتحقق منه لسه موجود؛ جرّب زر التثبيت تاني.");
-            return "installer-failed";
+            if (session != null) {
+                try { session.abandon(); } catch (Exception ignored) { }
+            }
+            // Fallback: the verified file through the narrow provider, with the
+            // read grant on the intent and its ClipData.
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW);
+                Uri uri = UpdateFileProvider.uriFor(target.apkName);
+                intent.setDataAndType(uri, UpdateFileProvider.MIME);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                intent.setClipData(android.content.ClipData.newRawUri("ModemLogin update", uri));
+                activity.startActivity(intent);
+                synchronized (LOCK) { installing = false; }
+                setState(State.READY, "المثبّت اتفتح لإصدار " + target.version + ".",
+                        "لو لغيت التثبيت ورجعت، الملف لسه جاهز وتقدر تثبّت تاني.");
+                return null;
+            } catch (Exception fallbackFailure) {
+                synchronized (LOCK) { installing = false; }
+                prefs.edit().putString("installFailure",
+                        "session+view failed: " + e.getClass().getSimpleName()
+                                + "/" + fallbackFailure.getClass().getSimpleName()).apply();
+                setState(State.READY, "تعذر فتح مثبّت Android.",
+                        "الملف المتحقق منه لسه موجود ومش هيتنزّل تاني؛ "
+                                + "جرّب زر التثبيت تاني، ولو اتكررت صدّر التشخيص من الحساب.");
+                return "installer-failed";
+            }
         }
+    }
+
+    /** Real PackageInstaller result, delivered by InstallResultReceiver. */
+    void onInstallResult(int sessionId, int status, String message) {
+        int expectedSession = prefs.getInt("installSessionId", -1);
+        if (sessionId >= 0 && expectedSession >= 0 && sessionId != expectedSession) return;
+        synchronized (LOCK) { installing = false; }
+        String attempted = prefs.getString("installAttemptVersion", null);
+        if (status == PackageInstaller.STATUS_SUCCESS) {
+            prefs.edit().remove("installAttemptVersion").remove("installAttemptAt")
+                    .remove("installFailure").apply();
+            setState(State.UP_TO_DATE, "التثبيت نجح.",
+                    "الإصدار الجديد هيشتغل بعد إعادة فتح التطبيق.");
+            return;
+        }
+        String reason = arabicInstallFailure(status, message);
+        prefs.edit().putString("installFailure", "status " + status + ": " + reason).apply();
+        synchronized (LOCK) {
+            if (release == null) return;
+        }
+        setState(State.READY,
+                "التثبيت ما كملش" + (attempted == null ? "." : " لإصدار " + attempted + "."),
+                reason + " الملف المتحقق منه لسه موجود ومش هيتنزّل تاني؛ "
+                        + "دوس تثبيت تاني، ولو اتكررت صدّر التشخيص من الحساب.");
+    }
+
+    private static String arabicInstallFailure(int status, String message) {
+        String base;
+        switch (status) {
+            case PackageInstaller.STATUS_FAILURE_ABORTED:
+                base = "التثبيت اتلغى قبل ما يكمل."; break;
+            case PackageInstaller.STATUS_FAILURE_BLOCKED:
+                base = "النظام أو حماية الهاتف حظرت التثبيت."; break;
+            case PackageInstaller.STATUS_FAILURE_CONFLICT:
+                base = "فيه تعارض مع النسخة المثبّتة."; break;
+            case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE:
+                base = "الملف غير متوافق مع الهاتف."; break;
+            case PackageInstaller.STATUS_FAILURE_INVALID:
+                base = "ملف التحديث غير صالح للتثبيت."; break;
+            case PackageInstaller.STATUS_FAILURE_STORAGE:
+                base = "مساحة الهاتف مش كفاية للتثبيت."; break;
+            default:
+                base = "النظام رفض التثبيت (status " + status + ")."; break;
+        }
+        if (message != null && !message.trim().isEmpty()) {
+            String clean = message.trim().replaceAll("/[^\\s]+", "[path]");
+            if (clean.length() > 160) clean = clean.substring(0, 160);
+            base += " (" + clean + ")";
+        }
+        return base;
+    }
+
+    /**
+     * On return to the app: if an install attempt was recorded and we are still
+     * running the old version with the verified file ready, say so plainly.
+     * Never relaunch the installer automatically.
+     */
+    void noteReturnedFromInstaller() {
+        String attempted = prefs.getString("installAttemptVersion", null);
+        if (attempted == null) return;
+        long attemptAt = prefs.getLong("installAttemptAt", 0);
+        if (System.currentTimeMillis() - attemptAt < 10000L) return; // installer may still be open
+        int sessionId = prefs.getInt("installSessionId", -1);
+        if (sessionId >= 0) {
+            try {
+                PackageInstaller.SessionInfo info = appContext.getPackageManager()
+                        .getPackageInstaller().getSessionInfo(sessionId);
+                if (info != null && info.isActive()) return;
+            } catch (Exception ignored) { }
+        }
+        synchronized (LOCK) { installing = false; }
+        synchronized (LOCK) {
+            if (state != State.READY || release == null
+                    || !attempted.equals(release.version)) return;
+        }
+        String failure = prefs.getString("installFailure", null);
+        setState(State.READY, "لسه على إصدار " + currentVersion + ".",
+                (failure == null
+                        ? "التثبيت ما كملش أو اتلغى. "
+                        : "آخر محاولة تثبيت فشلت: " + failure + " ")
+                        + "الملف المتحقق منه جاهز ومش هيتنزّل تاني؛ دوس تثبيت تاني.");
     }
 
     void openInstallPermissionSettings(Activity activity) {

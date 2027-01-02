@@ -3486,6 +3486,7 @@ private void confirmClearCache() {
                 && canAutoRefreshRouter()) discoverRouterData(true);
         // Returning from unknown-sources settings or the installer: refresh the card
         // only. Never launch the installer automatically on return.
+        if (updateManager != null) updateManager.noteReturnedFromInstaller();
         if (updateManager != null && shell != null) shell.setUpdateView(updateManager.view());
     }
 

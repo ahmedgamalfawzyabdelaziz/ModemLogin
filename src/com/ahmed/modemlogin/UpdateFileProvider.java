@@ -60,7 +60,7 @@ public class UpdateFileProvider extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        if (mode != null && !"r".equals(mode)) throw new FileNotFoundException("read only");
+        if (mode != null && !"r".equals(mode) && !"rt".equals(mode)) throw new FileNotFoundException("read only");
         return ParcelFileDescriptor.open(fileFor(uri), ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
