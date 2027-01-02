@@ -486,7 +486,7 @@ public class RealDataTest {
         check("live WLAN DOM yields devices without replaying that page",
                 liveDom.devices != null && liveDom.devices.devices.size() == 3
                         && liveDom.dsl != null
-                        && !liveRequested.toString().contains("home_wlanDevice"),
+                        && !liveRequested.toString().contains("pid=1002"),
                 liveDom.summary + " requested=" + liveRequested);
         check("live DOM trace is explicit and secret-free",
                 liveDom.trace.get(0).source.equals("live-dom")
@@ -872,7 +872,7 @@ public class RealDataTest {
             public LegacyTlsProxy.Page read(String path) { return page("<html>menu</html>"); }
         }, manyVisited, now);
         check("visited pages capped and home attempted", capped.visitedQueued == 5
-                && capped.trace.size() == 8
+                && capped.trace.size() == 9
                 && capped.traceText().contains("name=/"), capped.summary);
 
 
@@ -1100,6 +1100,104 @@ public class RealDataTest {
                     "ok=" + after.ok());
             server.close();
         }
+
+
+        // ---- 4.5.5: SSID1 label, real Wi-Fi name, guest + guest limits ----
+        check("SSID1 interface label rejected as device ssid",
+                new RealData.LanDevice("Synthetic", "192.168.1.9",
+                        "02:00:00:00:00:09", "SSID1", "WLAN", false).ssid == null
+                        && RealData.cleanSsidValue("SSID-2") == null
+                        && "HomeNet".equals(RealData.cleanSsidValue("HomeNet")),
+                "label");
+        String wlanPage = "<html><table>"
+                + "<tr><td>SSID</td><td><input name='SSID' value='SyntheticHome'></td></tr>"
+                + "<tr><td>Guest SSID</td><td><input name='GuestSSID' value='SyntheticGuest'></td></tr>"
+                + "<tr><td>Guest Network</td><td><input type='checkbox' name='GuestEnable' checked></td></tr>"
+                + "<tr><td>Guest Bandwidth Limit</td><td><input name='GuestBandwidthLimit' value='5 Mbps'></td></tr>"
+                + "<tr><td>Guest Data Limit</td><td><input name='GuestDataLimit' value='10 GB'></td></tr>"
+                + "<tr><td>Guest Time Limit</td><td><input name='GuestTimeLimit' value='2 hours'></td></tr>"
+                + "<tr><td>Password</td><td><input type='password' name='GuestPassword' value='CANARY_GUEST_PASS'></td></tr>"
+                + "</table></html>";
+        RealData.WifiSnapshot wifi = RealData.parseWifiHtml(wlanPage, now,
+                RealData.Source.ROUTER_PAGE);
+        check("real SSID/guest/limits parsed from explicit fields",
+                wifi != null && "SyntheticHome".equals(wifi.ssid)
+                        && "SyntheticGuest".equals(wifi.guestSsid)
+                        && Boolean.TRUE.equals(wifi.guestEnabled)
+                        && "5 Mbps".equals(wifi.guestSpeedLimit)
+                        && "10 GB".equals(wifi.guestDataLimit)
+                        && "2 hours".equals(wifi.guestTimeLimit),
+                wifi == null ? "null" : wifi.ssid + "/" + wifi.guestEnabled);
+        RealData.WifiSnapshot labelOnly = RealData.parseWifiHtml(
+                "<table><tr><td>SSID</td><td>SSID1</td></tr></table>", now,
+                RealData.Source.ROUTER_PAGE);
+        check("label-only SSID stays unavailable, never SSID1",
+                labelOnly == null || labelOnly.ssid == null, "unavailable");
+        RealData.WifiSnapshot ssid2Only = RealData.parseWifiHtml(
+                "<input name='SSID2' value='SecondNet'>", now,
+                RealData.Source.ROUTER_PAGE);
+        check("SSID2 alone is not proof of guest network",
+                ssid2Only != null && ssid2Only.guestEnabled == null
+                        && ssid2Only.guestSsid == null,
+                ssid2Only == null ? "null" : String.valueOf(ssid2Only.guestEnabled));
+        check("guest write gated without proven backup+rollback",
+                RealData.guestToggleDecision(false, false)
+                        == RealData.GuestToggleDecision.OPEN_ORIGINAL_PAGE
+                        && RealData.guestToggleDecision(true, false)
+                        == RealData.GuestToggleDecision.OPEN_ORIGINAL_PAGE
+                        && RealData.guestToggleDecision(true, true)
+                        == RealData.GuestToggleDecision.EXECUTE_WITH_VERIFY,
+                "gate");
+        // Discovery: seeds run even when visited pages exist, no early stop
+        // before the WLAN page, wifi/guest read, trace carries no names/secrets.
+        final List<String> req455 = new ArrayList<String>();
+        RealData.Discovery disc455 = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                req455.add(path);
+                if ("/".equals(path)) return page(firmwareDsl);
+                if (path.contains("wlanStatus")) return page(wlanPage);
+                if (path.contains("home_wlanDevice")) return page(clientBlocks);
+                return new LegacyTlsProxy.Page(404, "missing", "HTTP 404", false);
+            }
+        }, Arrays.asList("/getpage.lua?pid=1002&nextpage=home_lanDevice_lua.lua"), now);
+        check("seeds run despite visited pages; wifi read without early stop",
+                req455.contains("/wlanStatus_lua.lua")
+                        && req455.contains("/internet_dsl_interface_lua.lua")
+                        && disc455.wifi != null
+                        && "SyntheticHome".equals(disc455.wifi.ssid)
+                        && disc455.dsl != null && disc455.devices != null,
+                req455.toString());
+        check("discovery trace has no SSID/guest/password values",
+                !disc455.traceText().contains("SyntheticHome")
+                        && !disc455.traceText().contains("SyntheticGuest")
+                        && !disc455.traceText().contains("CANARY_GUEST_PASS")
+                        && disc455.traceText().contains("resultWifiSsid=true"),
+                "redacted");
+        // Wifi snapshot persistence + redacted export.
+        RealData.SnapshotStore wifiStore =
+                new RealData.SnapshotStore(new File(dir, "wifi.tsv"));
+        wifiStore.addWifi(wifi, now);
+        RealData.SnapshotStore wifiReload =
+                new RealData.SnapshotStore(new File(dir, "wifi.tsv"));
+        wifiReload.load(now);
+        check("wifi/guest/limits persist locally, export redacted",
+                wifiReload.latestWifi() != null
+                        && "SyntheticHome".equals(wifiReload.latestWifi().ssid)
+                        && "5 Mbps".equals(wifiReload.latestWifi().guestSpeedLimit)
+                        && !wifiReload.exportRedacted().contains("SyntheticHome")
+                        && !wifiReload.exportRedacted().contains("SyntheticGuest"),
+                "persist");
+        // Overall deadline bounds a run of slow pages.
+        RealData.Discovery deadline455 = RealData.discover(new RealData.PageReader() {
+            public LegacyTlsProxy.Page read(String path) {
+                try { Thread.sleep(400); } catch (Exception ignored) { }
+                return page("<html>menu</html>");
+            }
+        }, null, now, 5000L, null, null, null, null, 900L);
+        check("overall discovery deadline stops starting new pages",
+                "overall_deadline".equals(deadline455.stopReason)
+                        && deadline455.trace.size() <= 4,
+                deadline455.stopReason + "/" + deadline455.trace.size());
 
         // Wavy progress geometry: 0/50/100, indeterminate sentinel, wave bounds.
         check("wavy 0/50/100 clamp", WavyProgressMath.clampFraction(0f) == 0f

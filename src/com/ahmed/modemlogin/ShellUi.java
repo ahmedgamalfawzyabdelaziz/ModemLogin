@@ -97,6 +97,10 @@ public final class ShellUi {
         default void onUpdateSecondary() { }
         /** Request Wi-Fi name/password change; coordinator enforces backup/rollback gate. */
         default void onWifiChangeRequest() { }
+        /** Request guest-network toggle; coordinator enforces backup/rollback gate. */
+        default void onGuestToggleRequest() { }
+        /** Request guest-network limit; coordinator enforces backup/rollback gate. */
+        default void onGuestLimitRequest() { }
     }
 
     public enum Page { HOME, LANDLINE, DIAGNOSTICS, ROUTER, ACCOUNT }
@@ -531,6 +535,8 @@ public final class ShellUi {
         LinearLayout page = pageBody(Page.HOME,
                 "باقة WE الرسمية وحالة الراوتر — الحقيقي فقط، وغير المعروف يظهر غير متاح.");
         if (data.message != null) page.addView(noteCard(data.message), spaced());
+        if (data.busy) page.addView(busyWave(data.message != null ? data.message
+                : "جارٍ اكتشاف بيانات الراوتر قراءة فقط…"), spaced());
 
         LinearLayout hero = new LinearLayout(activity);
         hero.setOrientation(LinearLayout.VERTICAL);
@@ -709,8 +715,8 @@ public final class ShellUi {
             devicesCard.addView(statusRow("قائمة الأجهزة", "غير متاح", p.info, p.infoBg),
                     matchWrap());
             devicesCard.addView(note("لسه مفيش جدول أجهزة معروف اتقرأ من الراوتر. "
-                    + "افتح صفحة الراوتر ثم Local Network ثم WLAN Client Status، "
-                    + "وبعد ما الجدول يظهر دوس «اكتشاف قراءة فقط» من الشريط العلوي. "
+                    + "الاكتشاف الذاتي بيقرأ صفحات الراوتر الآمنة في الخلفية عند فتح "
+                    + "التطبيق وكل دقيقة في المقدمة، من غير زيارة صفحات يدويًا. "
                     + "استهلاك كل جهاز مش هيتعرض إلا لو الراوتر بيقدمه فعلًا."),
                     matchWrap());
         } else {
@@ -837,10 +843,23 @@ public final class ShellUi {
 
         LinearLayout wifi = card();
         wifi.addView(cardTitle("الواي فاي"), matchWrap());
-        String ssid = null;
-        if (data.devices != null) for (RealData.LanDevice d : data.devices.devices)
-            if (d.ssid != null) { ssid = d.ssid; break; }
-        wifi.addView(valueRow("اسم الشبكة الحالي", ssid == null ? "غير مقروء بعد" : ssid), matchWrap());
+        String ssid = data.wifi != null ? data.wifi.ssid : null;
+        if (ssid == null && data.devices != null)
+            for (RealData.LanDevice d : data.devices.devices)
+                if (d.ssid != null) { ssid = d.ssid; break; }
+        wifi.addView(valueRow("اسم الشبكة الحالي", ssid == null ? "غير متاح" : ssid), matchWrap());
+        String guestName = data.wifi != null && data.wifi.guestSsid != null
+                ? data.wifi.guestSsid : "غير متاح";
+        String guestState = data.wifi == null || data.wifi.guestEnabled == null
+                ? "غير متاح" : data.wifi.guestEnabled ? "مفعّلة" : "ملغاة";
+        wifi.addView(valueRow("شبكة الزائر", guestName), matchWrap());
+        wifi.addView(valueRow("حالة شبكة الزائر", guestState), matchWrap());
+        wifi.addView(valueRow("حد سرعة الزائر", limitText(
+                data.wifi == null ? null : data.wifi.guestSpeedLimit)), matchWrap());
+        wifi.addView(valueRow("حد بيانات الزائر", limitText(
+                data.wifi == null ? null : data.wifi.guestDataLimit)), matchWrap());
+        wifi.addView(valueRow("حد وقت الزائر", limitText(
+                data.wifi == null ? null : data.wifi.guestTimeLimit)), matchWrap());
         wifi.addView(statusRow("تغيير الاسم/كلمة المرور", "محظور حتى يثبت الاسترجاع",
                 p.warn, p.warnBg), matchWrap());
         wifi.addView(note("لن ننفذ تغييرًا قد يقطع الاتصال قبل إثبات نسخ إعدادات الراوتر "
@@ -855,6 +874,29 @@ public final class ShellUi {
             }
         });
         page.addView(wifiChange, spaced());
+        Button guestToggle = ghostButton(data.wifi != null
+                && Boolean.TRUE.equals(data.wifi.guestEnabled)
+                ? "إلغاء شبكة الزائر" : "تفعيل شبكة الزائر");
+        guestToggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onGuestToggleRequest();
+            }
+        });
+        page.addView(guestToggle, spaced());
+        Button guestLimit = ghostButton("حد شبكة الزائر (سرعة/بيانات/وقت)");
+        guestLimit.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (listener != null) listener.onGuestLimitRequest();
+            }
+        });
+        page.addView(guestLimit, spaced());
+        page.addView(note("تفعيل/إلغاء الزائر أو وضع حد لها كتابة في إعدادات الراوتر: "
+                + "لا تنفيذ من التطبيق قبل إثبات النسخ الاحتياطي والاسترجاع على هذا "
+                + "الفيرموير. حدود الزائر المعروضة هي ما قرأه الاكتشاف فعلًا من حقول "
+                + "صريحة في صفحات الراوتر الآمنة؛ غير المقروء «غير متاح» ولا يعني "
+                + "بالضرورة أن الفيرموير لا يدعمه، ولن نخترع حدًا غير مدعوم. الزر يعرض "
+                + "الحالة الحالية والمقترحة والمخاطرة، وبعد تأكيدك الصريح يفتح صفحة "
+                + "الراوتر الأصلية بدل تغيير غير آمن."), spaced());
         LinearLayout appSettings = card();
         appSettings.addView(cardTitle("إعدادات التطبيق والبيانات"), matchWrap());
         appSettings.addView(valueRow("اكتشاف الراوتر", "ذاتي قراءة فقط بالبيانات المحفوظة"), matchWrap());
@@ -882,6 +924,8 @@ public final class ShellUi {
         LinearLayout page = pageBody(Page.ACCOUNT,
                 "ربط WE الرسمي والبيانات المحلية.");
         if (data.message != null) page.addView(noteCard(data.message), spaced());
+        if (data.busy) page.addView(busyWave(data.message != null ? data.message
+                : "جارٍ اكتشاف بيانات الراوتر قراءة فقط…"), spaced());
 
         LinearLayout account = card();
         account.addView(cardTitle("حساب WE"), matchWrap());
@@ -1027,6 +1071,10 @@ public final class ShellUi {
         lp.topMargin = dp(8);
         box.addView(wave, lp);
         return box;
+    }
+
+    private static String limitText(String value) {
+        return value == null ? "غير متاح" : value;
     }
 
     private static String textOrUnknown(String value) {

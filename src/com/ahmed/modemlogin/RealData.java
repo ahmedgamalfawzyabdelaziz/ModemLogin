@@ -302,7 +302,7 @@ final class RealData {
             this.hostname = clean(hostname);
             this.ip = clean(ip);
             this.mac = mac == null ? null : mac.toUpperCase(Locale.ROOT);
-            this.ssid = clean(ssid);
+            this.ssid = cleanSsidValue(ssid);
             this.connectionType = clean(connectionType);
             this.ipv6Present = ipv6Present;
         }
@@ -330,30 +330,80 @@ final class RealData {
         }
     }
 
+    /** Real Wi-Fi names/state read from the router; local display only, never exported. */
+    static final class WifiSnapshot {
+        final long atMs;
+        final Source source;
+        final String ssid;          // null = not read; never an SSID<digit> interface label
+        final String guestSsid;     // null = not read
+        final Boolean guestEnabled; // null = not read
+        // Guest limits exactly as read from explicit firmware fields; null = not
+        // read on the safe pages (never invented, never claimed unsupported).
+        final String guestSpeedLimit;
+        final String guestDataLimit;
+        final String guestTimeLimit;
+        WifiSnapshot(long atMs, Source source, String ssid, String guestSsid,
+                     Boolean guestEnabled) {
+            this(atMs, source, ssid, guestSsid, guestEnabled, null, null, null);
+        }
+        WifiSnapshot(long atMs, Source source, String ssid, String guestSsid,
+                     Boolean guestEnabled, String guestSpeedLimit,
+                     String guestDataLimit, String guestTimeLimit) {
+            this.atMs = atMs;
+            this.source = source;
+            this.ssid = cleanSsidValue(ssid);
+            this.guestSsid = cleanSsidValue(guestSsid);
+            this.guestEnabled = guestEnabled;
+            this.guestSpeedLimit = cleanLimitValue(guestSpeedLimit);
+            this.guestDataLimit = cleanLimitValue(guestDataLimit);
+            this.guestTimeLimit = cleanLimitValue(guestTimeLimit);
+        }
+        boolean hasAny() {
+            return ssid != null || guestSsid != null || guestEnabled != null
+                    || guestSpeedLimit != null || guestDataLimit != null
+                    || guestTimeLimit != null;
+        }
+        boolean guestLimitKnown() {
+            return guestSpeedLimit != null || guestDataLimit != null
+                    || guestTimeLimit != null;
+        }
+    }
+
+    /** Guest toggle is a router WRITE: executable only with proven backup AND rollback. */
+    enum GuestToggleDecision { EXECUTE_WITH_VERIFY, OPEN_ORIGINAL_PAGE }
+    static GuestToggleDecision guestToggleDecision(boolean backupProven,
+                                                   boolean rollbackProven) {
+        return backupProven && rollbackProven
+                ? GuestToggleDecision.EXECUTE_WITH_VERIFY
+                : GuestToggleDecision.OPEN_ORIGINAL_PAGE;
+    }
+
     /** What the shell renders. Null snapshot = not connected / unknown, never a mock substitute. */
     static final class View {
         final QuotaSnapshot quota;
         final Forecast forecast;
         final DslSnapshot dsl;
         final DeviceSnapshot devices;
+        final WifiSnapshot wifi;
         final String message;
         final int snapshotCount;
         final boolean busy;
         View(QuotaSnapshot quota, Forecast forecast, DslSnapshot dsl, DeviceSnapshot devices,
              String message, int snapshotCount) {
-            this(quota, forecast, dsl, devices, message, snapshotCount, false);
+            this(quota, forecast, dsl, devices, null, message, snapshotCount, false);
         }
         View(QuotaSnapshot quota, Forecast forecast, DslSnapshot dsl, DeviceSnapshot devices,
-             String message, int snapshotCount, boolean busy) {
+             WifiSnapshot wifi, String message, int snapshotCount, boolean busy) {
             this.quota = quota;
             this.forecast = forecast;
             this.dsl = dsl;
             this.devices = devices;
+            this.wifi = wifi;
             this.message = message;
             this.snapshotCount = snapshotCount;
             this.busy = busy;
         }
-        boolean hasReal() { return quota != null || dsl != null || devices != null; }
+        boolean hasReal() { return quota != null || dsl != null || devices != null || wifi != null; }
     }
 
     // ------------------------------------------------------------------ snapshot store
@@ -368,13 +418,14 @@ final class RealData {
         final List<QuotaSnapshot> quotas = new ArrayList<QuotaSnapshot>();
         final List<DslSnapshot> dsls = new ArrayList<DslSnapshot>();
         final List<DeviceSnapshot> deviceLists = new ArrayList<DeviceSnapshot>();
+        final List<WifiSnapshot> wifis = new ArrayList<WifiSnapshot>();
         int corruptLines;
         boolean corruptBackedUp;
 
         SnapshotStore(File file) { this.file = file; }
 
         synchronized void load(long nowMs) {
-            quotas.clear(); dsls.clear(); deviceLists.clear(); corruptLines = 0;
+            quotas.clear(); dsls.clear(); deviceLists.clear(); wifis.clear(); corruptLines = 0;
             if (file == null || !file.isFile()) return;
             BufferedReader in = null;
             try {
@@ -452,6 +503,24 @@ final class RealData {
             return false;
         }
 
+        synchronized boolean addWifi(WifiSnapshot s, long nowMs) {
+            if (s == null || !s.hasAny() || s.source == null
+                    || s.source == Source.SYNTHETIC_FIXTURE || s.atMs <= 0
+                    || s.atMs > nowMs + DAY_MS) return false;
+            WifiSnapshot latest = latestWifi();
+            if (latest != null && eq(latest.ssid, s.ssid)
+                    && eq(latest.guestSsid, s.guestSsid)
+                    && eq(latest.guestEnabled, s.guestEnabled)
+                    && eq(latest.guestSpeedLimit, s.guestSpeedLimit)
+                    && eq(latest.guestDataLimit, s.guestDataLimit)
+                    && eq(latest.guestTimeLimit, s.guestTimeLimit)) return true;
+            wifis.add(s);
+            prune(nowMs);
+            if (save()) return true;
+            wifis.remove(s);
+            return false;
+        }
+
         synchronized boolean deleteAll() {
             // File first: if deletion fails, memory and UI must keep telling the truth.
             // The corrupt backup and temp file carry the same data, so they go too.
@@ -462,12 +531,12 @@ final class RealData {
                         new File(file.getPath() + ".corrupt"), file };
                 for (File f : all) if (f.exists() && !f.delete()) return false;
             }
-            quotas.clear(); dsls.clear(); deviceLists.clear();
+            quotas.clear(); dsls.clear(); deviceLists.clear(); wifis.clear();
             corruptLines = 0; corruptBackedUp = false;
             return true;
         }
 
-        synchronized int count() { return quotas.size() + dsls.size() + deviceLists.size(); }
+        synchronized int count() { return quotas.size() + dsls.size() + deviceLists.size() + wifis.size(); }
 
         synchronized QuotaSnapshot latestQuota() {
             QuotaSnapshot best = null;
@@ -489,11 +558,17 @@ final class RealData {
             return best;
         }
 
+        synchronized WifiSnapshot latestWifi() {
+            WifiSnapshot best = null;
+            for (WifiSnapshot w : wifis) if (best == null || w.atMs >= best.atMs) best = w;
+            return best;
+        }
+
         synchronized View view(String message) { return view(message, false); }
 
         synchronized View view(String message, boolean busy) {
             return new View(latestQuota(), forecast(new ArrayList<QuotaSnapshot>(quotas)),
-                    latestDsl(), latestDevices(), message, count(), busy);
+                    latestDsl(), latestDevices(), latestWifi(), message, count(), busy);
         }
 
         synchronized String exportRedacted() {
@@ -568,14 +643,18 @@ final class RealData {
             for (int i = dsls.size() - 1; i >= 0; i--) if (dsls.get(i).atMs < cutoff) dsls.remove(i);
             for (int i = deviceLists.size() - 1; i >= 0; i--)
                 if (deviceLists.get(i).atMs < cutoff) deviceLists.remove(i);
+            for (int i = wifis.size() - 1; i >= 0; i--)
+                if (wifis.get(i).atMs < cutoff) wifis.remove(i);
             while (count() > 5000) {
                 // Oldest first across kinds; history is useful, unbounded growth is not.
                 long q = quotas.isEmpty() ? Long.MAX_VALUE : quotas.get(0).atMs;
                 long d = dsls.isEmpty() ? Long.MAX_VALUE : dsls.get(0).atMs;
                 long v = deviceLists.isEmpty() ? Long.MAX_VALUE : deviceLists.get(0).atMs;
-                if (q <= d && q <= v) quotas.remove(0);
-                else if (d <= v) dsls.remove(0);
-                else deviceLists.remove(0);
+                long w = wifis.isEmpty() ? Long.MAX_VALUE : wifis.get(0).atMs;
+                if (q <= d && q <= v && q <= w) quotas.remove(0);
+                else if (d <= v && d <= w) dsls.remove(0);
+                else if (v <= w) deviceLists.remove(0);
+                else wifis.remove(0);
             }
         }
 
@@ -621,6 +700,15 @@ final class RealData {
                                 .append(',').append(d.ipv6Present ? "1" : "0");
                     }
                     out.write(line.toString());
+                    out.newLine();
+                }
+                for (WifiSnapshot s : wifis) {
+                    out.write("W2|" + s.atMs + "|" + s.source + "|" + esc(s.ssid)
+                            + "|" + esc(s.guestSsid) + "|"
+                            + (s.guestEnabled == null ? "" : s.guestEnabled ? "1" : "0")
+                            + "|" + esc(s.guestSpeedLimit)
+                            + "|" + esc(s.guestDataLimit)
+                            + "|" + esc(s.guestTimeLimit));
                     out.newLine();
                 }
                 out.flush();
@@ -706,6 +794,21 @@ final class RealData {
                 Source source = Source.valueOf(f[2]);
                 if (!devices.isEmpty() && source != Source.SYNTHETIC_FIXTURE)
                     deviceLists.add(new DeviceSnapshot(Long.parseLong(f[1]), source, devices));
+                else corruptLines++;
+            } else if ("W2".equals(f[0]) && f.length == 9) {
+                WifiSnapshot s = new WifiSnapshot(Long.parseLong(f[1]),
+                        Source.valueOf(f[2]), unesc(f[3]), unesc(f[4]),
+                        "1".equals(f[5]) ? Boolean.TRUE
+                                : "0".equals(f[5]) ? Boolean.FALSE : null,
+                        unesc(f[6]), unesc(f[7]), unesc(f[8]));
+                if (s.hasAny() && s.source != Source.SYNTHETIC_FIXTURE) wifis.add(s);
+                else corruptLines++;
+            } else if ("W1".equals(f[0]) && f.length == 6) {
+                WifiSnapshot s = new WifiSnapshot(Long.parseLong(f[1]),
+                        Source.valueOf(f[2]), unesc(f[3]), unesc(f[4]),
+                        "1".equals(f[5]) ? Boolean.TRUE
+                                : "0".equals(f[5]) ? Boolean.FALSE : null);
+                if (s.hasAny() && s.source != Source.SYNTHETIC_FIXTURE) wifis.add(s);
                 else corruptLines++;
             } else {
                 corruptLines++;
@@ -1739,6 +1842,9 @@ final class RealData {
         String cleaned = value.trim();
         if (cleaned.length() == 0 || cleaned.length() > 64 || "--".equals(cleaned)
                 || "n/a".equalsIgnoreCase(cleaned)) return null;
+        // Interface labels are not values for any device field either.
+        if (cleaned.toLowerCase(Locale.ROOT).replace(" ", "")
+                .matches("(e?ssid)[-_]?[0-9]+")) return null;
         return cleaned;
     }
 
@@ -1747,6 +1853,175 @@ final class RealData {
         String v = value.trim();
         return v.contains(":") && !"::".equals(v)
                 && Pattern.compile("(?i)^[0-9a-f:]+(?:/[0-9]+)?$").matcher(v).matches();
+    }
+
+    static String cleanLimitValue(String value) {
+        String cleaned = cleanDeviceValue(value);
+        if (cleaned == null || "-".equals(cleaned)) return null;
+        String low = cleaned.toLowerCase(Locale.ROOT);
+        if (low.equals("unlimited") || low.equals("no limit") || low.equals("none")
+                || low.equals("0")) return "بدون حد (كما قرأه الراوتر: " + cleaned + ")";
+        return cleaned;
+    }
+
+    /** SSID1/SSID-2 etc. are interface labels on this firmware, never a network name. */
+    static String cleanSsidValue(String value) {
+        String cleaned = cleanDeviceValue(value);
+        if (cleaned == null) return null;
+        String low = cleaned.toLowerCase(Locale.ROOT).replace(" ", "");
+        if (low.matches("(e?ssid|wlan|guestssid)[-_]?[0-9]*")
+                || low.equals("ssid") || low.equals("essid")
+                || low.equals("networkname") || low.equals("guest")
+                || "-".equals(cleaned)) return null;
+        return cleaned;
+    }
+
+    private static Boolean parseEnabledValue(String value) {
+        if (value == null) return null;
+        String v = value.trim().toLowerCase(Locale.ROOT);
+        if (v.equals("1") || v.equals("true") || v.equals("enable") || v.equals("enabled")
+                || v.equals("on") || v.equals("yes") || v.equals("checked")) return Boolean.TRUE;
+        if (v.equals("0") || v.equals("false") || v.equals("disable") || v.equals("disabled")
+                || v.equals("off") || v.equals("no")) return Boolean.FALSE;
+        return null;
+    }
+
+    /**
+     * Real Wi-Fi / guest names and guest state from explicit fields only. Input
+     * name/id SSID/ESSID (optionally indexed) carries the value; the client
+     * table's SSID column carries only the interface label and is rejected by
+     * cleanSsidValue. Guest state requires an explicit guest field: SSID2 alone
+     * is not proof of a guest network. Secret inputs are never read.
+     */
+    static WifiSnapshot parseWifiHtml(String html, long atMs, Source source) {
+        if (html == null || isLoginDocument(html)) return null;
+        // Fast guard: visibleText/embedded extraction is expensive on huge
+        // shell pages; a page with no ssid/guest word cannot carry these fields.
+        String htmlLow = html.toLowerCase(Locale.ROOT);
+        if (!htmlLow.contains("ssid") && !htmlLow.contains("guest")
+                && !htmlLow.contains("essid") && !htmlLow.contains("network name"))
+            return null;
+        String ssid = null, guestSsid = null;
+        Boolean guestEnabled = null;
+        String guestSpeedLimit = null, guestDataLimit = null, guestTimeLimit = null;
+        Matcher inputs = Pattern.compile("(?is)<(?:input|select)\\b[^>]*>").matcher(html);
+        while (inputs.find()) {
+            String tag = inputs.group();
+            String type = attrValue(tag, "type");
+            boolean checkbox = type != null && (type.equalsIgnoreCase("checkbox")
+                    || type.equalsIgnoreCase("radio"));
+            if (type != null && (type.equalsIgnoreCase("password")
+                    || type.equalsIgnoreCase("button") || type.equalsIgnoreCase("submit")
+                    || type.equalsIgnoreCase("file"))) continue;
+            String name = attrValue(tag, "name");
+            String id = attrValue(tag, "id");
+            if (isSecretName(name) || isSecretName(id)) continue;
+            String key = normalizeKey(name != null ? name : id);
+            if (key.length() == 0) continue;
+            boolean guest = key.contains("guest");
+            String value = attrValue(tag, "value");
+            if (tag.toLowerCase(Locale.ROOT).startsWith("<select")) {
+                int end = html.toLowerCase(Locale.ROOT).indexOf("</select>",
+                        inputs.start());
+                String block = end > inputs.start()
+                        ? html.substring(inputs.start(), end) : tag;
+                Matcher options = Pattern.compile("(?is)<option\\b([^>]*)>(.*?)</option>")
+                        .matcher(block);
+                String chosen = null;
+                while (options.find()) {
+                    String ov = attrValue(options.group(1), "value");
+                    if (ov == null) ov = visibleText(options.group(2)).trim();
+                    if (chosen == null) chosen = ov;
+                    if (options.group(1).toLowerCase(Locale.ROOT).contains("selected")) {
+                        chosen = ov;
+                        break;
+                    }
+                }
+                value = chosen;
+            }
+            if (guest && (key.contains("bandwidth") || key.contains("ratelimit")
+                    || key.contains("speedlimit") || key.contains("datalimit")
+                    || key.contains("quota") || key.contains("timelimit")
+                    || key.contains("duration") || key.contains("schedule"))) {
+                String cleaned = cleanLimitValue(jsUnescape(value));
+                if (cleaned != null) {
+                    if ((key.contains("bandwidth") || key.contains("ratelimit")
+                            || key.contains("speedlimit")) && guestSpeedLimit == null)
+                        guestSpeedLimit = cleaned;
+                    else if ((key.contains("datalimit") || key.contains("quota"))
+                            && guestDataLimit == null) guestDataLimit = cleaned;
+                    else if (guestTimeLimit == null) guestTimeLimit = cleaned;
+                }
+                continue;
+            }
+            if (guest && (key.contains("enable") || key.contains("switch")
+                    || key.contains("status") || checkbox
+                    || key.equals("guestnetwork") || key.equals("guestwlan"))) {
+                Boolean parsed = checkbox
+                        ? Boolean.valueOf(tag.toLowerCase(Locale.ROOT).contains("checked"))
+                        : parseEnabledValue(value);
+                if (parsed != null && guestEnabled == null) guestEnabled = parsed;
+                continue;
+            }
+            if (checkbox) continue;
+            boolean ssidKey = key.matches("(wlan|wifi|wireless)?(e?ssid)(name)?[0-9]*")
+                    || key.matches("(e?ssid)(name)?[0-9]*")
+                    || key.equals("networkname") || key.equals("wifiname");
+            if (guest && key.contains("ssid")) {
+                String cleaned = cleanSsidValue(jsUnescape(value));
+                if (cleaned != null && guestSsid == null) guestSsid = cleaned;
+            } else if (!guest && ssidKey && !key.contains("hide")
+                    && !key.contains("broadcast")) {
+                String cleaned = cleanSsidValue(jsUnescape(value));
+                if (cleaned != null && ssid == null) ssid = cleaned;
+            }
+        }
+        if (ssid == null || guestSsid == null || guestEnabled == null
+                || guestSpeedLimit == null || guestDataLimit == null
+                || guestTimeLimit == null) {
+            String[] lines = visibleText(html).split("\\n");
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i].trim();
+                String low = line.toLowerCase(Locale.ROOT);
+                String next = nextNonEmpty(lines, i + 1);
+                if (next == null) continue;
+                if (guestEnabled == null && (low.equals("guest network")
+                        || low.equals("guest wlan") || low.equals("guest ssid status")
+                        || low.equals("guest network status"))) {
+                    guestEnabled = parseEnabledValue(next);
+                } else if (guestSsid == null && (low.equals("guest ssid")
+                        || low.equals("guest network name"))) {
+                    guestSsid = cleanSsidValue(next);
+                } else if (guestSpeedLimit == null && (low.equals("guest bandwidth limit")
+                        || low.equals("guest speed limit")
+                        || low.equals("guest rate limit"))) {
+                    guestSpeedLimit = cleanLimitValue(next);
+                } else if (guestDataLimit == null && (low.equals("guest data limit")
+                        || low.equals("guest quota") || low.equals("guest traffic limit"))) {
+                    guestDataLimit = cleanLimitValue(next);
+                } else if (guestTimeLimit == null && (low.equals("guest time limit")
+                        || low.equals("guest duration") || low.equals("guest schedule"))) {
+                    guestTimeLimit = cleanLimitValue(next);
+                } else if (ssid == null && (low.equals("ssid") || low.equals("essid")
+                        || low.equals("network name") || low.equals("wlan name")
+                        || low.equals("wi-fi name") || low.equals("wifi name"))) {
+                    ssid = cleanSsidValue(next);
+                }
+            }
+        }
+        if (ssid == null) {
+            Matcher assigns = Pattern.compile(
+                    "(?is)\\b(?:frm_?)?(?:wlan_?|wifi_?)?e?ssid[0-9]*\\s*[:=]\\s*"
+                            + "(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\")")
+                    .matcher(html);
+            while (assigns.find() && ssid == null) {
+                String v = assigns.group(1) != null ? assigns.group(1) : assigns.group(2);
+                ssid = cleanSsidValue(jsUnescape(v));
+            }
+        }
+        WifiSnapshot out = new WifiSnapshot(atMs, source, ssid, guestSsid, guestEnabled,
+                guestSpeedLimit, guestDataLimit, guestTimeLimit);
+        return out.hasAny() ? out : null;
     }
 
     /** The confirmed login document: username + password + token machinery together. */
@@ -2073,7 +2348,7 @@ final class RealData {
         // var el = document.getElementById('id'); el.textContent = 'value';
         Map<String, String> aliases = new LinkedHashMap<String, String>();
         Matcher alias = Pattern.compile(
-                "(?is)(?:var|let|const)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*=\\s*"
+                "(?is)(?:var|let|const)\\s+([A-Za-z_$][A-Za-z0-9_$]{0,63})\\s*=\\s*"
                         + "(?:document\\.)?getElementById\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)")
                 .matcher(html);
         while (alias.find()) aliases.put(alias.group(1), alias.group(2));
@@ -2132,7 +2407,7 @@ final class RealData {
         }
 
         Matcher indexed = Pattern.compile(
-                "(?is)\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\[\\s*([0-9]{1,3})\\s*\\]\\s*=\\s*"
+                "(?is)\\b([A-Za-z_$][A-Za-z0-9_$]{0,63})\\s*\\[\\s*([0-9]{1,3})\\s*\\]\\s*=\\s*"
                         + "(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\")").matcher(html);
         Map<String, Map<String, String>> indexedClients =
                 new LinkedHashMap<String, Map<String, String>>();
@@ -2190,8 +2465,8 @@ final class RealData {
         }
         // Assignments: var actualRate = '3000/24000 kbps'; window.dsl.profile = '17a';
         Matcher assigns = Pattern.compile(
-                "(?is)(?:var|let|const|window\\.|[A-Za-z_$][A-Za-z0-9_$]*\\.)?\\s*"
-                        + "([A-Za-z_$][A-Za-z0-9_$]*)\\s*=\\s*"
+                "(?is)(?:var|let|const|window\\.|[A-Za-z_$][A-Za-z0-9_$]{0,63}\\.)?\\s*"
+                        + "([A-Za-z_$][A-Za-z0-9_$]{0,63})\\s*=\\s*"
                         + "(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\"|(-?[0-9]+(?:\\.[0-9]+)?))")
                 .matcher(html);
         while (assigns.find()) {
@@ -2226,7 +2501,7 @@ final class RealData {
         Map<String, String> fields = new LinkedHashMap<String, String>();
         Matcher m = Pattern.compile(
                 "(?is)(?:^|[,;])\\s*(?:'([A-Za-z0-9_\\- ]+)'|\"([A-Za-z0-9_\\- ]+)\""
-                        + "|([A-Za-z_$][A-Za-z0-9_$]*))\\s*:\\s*"
+                        + "|([A-Za-z_$][A-Za-z0-9_$]{0,63}))\\s*:\\s*"
                         + "(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\""
                         + "|(-?[0-9]+(?:\\.[0-9]+)?))").matcher(body);
         while (m.find()) {
@@ -2395,6 +2670,8 @@ final class RealData {
         String sessionErrorReason = "none";
         int clientBlocks;
         int devicesParsed;
+        boolean wifiSsidRead;
+        boolean guestKnown;
         int linkCandidates;
         int safeLinks;
         int rejectedLinks;
@@ -2414,6 +2691,7 @@ final class RealData {
     static final class Discovery {
         DslSnapshot dsl;
         DeviceSnapshot devices;
+        WifiSnapshot wifi;
         final List<String> readPages = new ArrayList<String>();
         final List<String> unreadPages = new ArrayList<String>();
         final List<PageTrace> trace = new ArrayList<PageTrace>();
@@ -2449,7 +2727,13 @@ final class RealData {
             out.append("resultDsl=").append(dsl != null)
                     .append(" resultDslDown=").append(dsl != null && dsl.downKbps != null)
                     .append(" resultDevices=")
-                    .append(devices == null ? 0 : devices.devices.size()).append('\n');
+                    .append(devices == null ? 0 : devices.devices.size())
+                    .append(" resultWifiSsid=").append(wifi != null && wifi.ssid != null)
+                    .append(" resultGuestKnown=")
+                    .append(wifi != null && wifi.guestEnabled != null)
+                    .append(" resultGuestLimitKnown=")
+                    .append(wifi != null && wifi.guestLimitKnown())
+                    .append('\n');
             out.append("stopReason=").append(stopReason).append('\n');
             out.append("summary=").append(summary).append('\n');
             for (PageTrace p : trace) {
@@ -2482,6 +2766,8 @@ final class RealData {
                         .append(" sessionErrorReason=").append(p.sessionErrorReason)
                         .append(" clientBlocks=").append(p.clientBlocks)
                         .append(" devicesParsed=").append(p.devicesParsed)
+                        .append(" wifiSsidRead=").append(p.wifiSsidRead)
+                        .append(" guestKnown=").append(p.guestKnown)
                         .append(" linkCandidates=").append(p.linkCandidates)
                         .append(" safeLinks=").append(p.safeLinks)
                         .append(" rejectedLinks=").append(p.rejectedLinks)
@@ -2590,6 +2876,14 @@ final class RealData {
                               long pageTimeoutMs, DiscoveryProgress progress,
                               CancelFlag cancel, String liveDomHtml,
                               String liveDomPath) {
+        return discover(reader, visited, nowMs, pageTimeoutMs, progress, cancel,
+                liveDomHtml, liveDomPath, 45000L);
+    }
+
+    static Discovery discover(final PageReader reader, List<String> visited, long nowMs,
+                              long pageTimeoutMs, DiscoveryProgress progress,
+                              CancelFlag cancel, String liveDomHtml,
+                              String liveDomPath, long overallTimeoutMs) {
         Discovery result = new Discovery();
         result.startedAtMs = nowMs;
         if (reader == null) {
@@ -2613,12 +2907,25 @@ final class RealData {
         }
         enqueue(queue, queued, "/", 0, 1000, "home", "router home");
         // Self-discovery seeds proven on this firmware family: safe GET status pages,
-        // queued without requiring the user to visit each page first.
-        String[] seeds = visited == null || visited.isEmpty() ? new String[] {"/internet_dsl_interface_lua.lua", "/wlanStatus_lua.lua",
-                "/Localnet_WLAN_AccessDev_lua.lua", "/home_wlanDevice_lua.lua",
-                "/home_lanDevice_lua.lua"} : new String[0];
-        for (int i = 0; i < seeds.length; i++)
-            enqueue(queue, queued, seeds[i], 1, -10 - i, "seed", "status page");
+        // ALWAYS queued (visited pages must never displace them, or data stays
+        // incomplete until the user visits every page by hand) and prioritised
+        // above visited/linked pages so the 12-page cap cannot starve them.
+        boolean luaSeen = false, gchSeen = false;
+        if (visited != null) for (String v : visited) {
+            if (v == null) continue;
+            if (v.contains(".lua")) luaSeen = true;
+            if (v.contains(".gch")) gchSeen = true;
+        }
+        // One firmware family per run: lua seeds and gch fallbacks together
+        // burn the 12-page cap before linked content pages are reached.
+        boolean gchFamily = gchSeen && !luaSeen;
+        if (!gchFamily) {
+            String[] seeds = {"/internet_dsl_interface_lua.lua", "/wlanStatus_lua.lua",
+                    "/Localnet_WLAN_AccessDev_lua.lua", "/home_wlanDevice_lua.lua",
+                    "/home_lanDevice_lua.lua"};
+            for (int i = 0; i < seeds.length; i++)
+                enqueue(queue, queued, seeds[i], 1, 500 - i, "seed", "status page");
+        }
         if (visited != null) {
             result.visitedSeen = visited.size();
             List<QueueEntry> visitedEntries = new ArrayList<QueueEntry>();
@@ -2646,12 +2953,7 @@ final class RealData {
                 else result.visitedRejected++;
             }
         }
-        // .gch fallbacks belong to another firmware generation: on a .lua device they
-        // only burn the session (phone trace: three empty responses), so skip them.
-        boolean luaSeen = false;
-        if (visited != null) for (String v : visited)
-            if (v != null && v.contains(".lua")) luaSeen = true;
-        if (!luaSeen) {
+        if (gchFamily) {
             enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=status_wan_t.gch", 1, 5,
                     "fallback", "documented fallback");
             enqueue(queue, queued, "/getpage.gch?pid=1002&nextpage=net_dhcp_t.gch", 1, 4,
@@ -2661,6 +2963,9 @@ final class RealData {
         }
         Map<String, LanDevice> devices = new LinkedHashMap<String, LanDevice>();
         DslSnapshot bestDsl = null;
+        WifiSnapshot bestWifi = null;
+        long overallDeadline = System.currentTimeMillis()
+                + Math.max(1L, overallTimeoutMs);
         java.util.concurrent.ExecutorService exec =
                 java.util.concurrent.Executors.newCachedThreadPool(
                         new java.util.concurrent.ThreadFactory() {
@@ -2673,7 +2978,11 @@ final class RealData {
         int done = 0;
         boolean homeRetried = false;
         try {
-            while (!queue.isEmpty() && done < 8) {
+            while (!queue.isEmpty() && done < 12) {
+                if (System.currentTimeMillis() >= overallDeadline) {
+                    result.stopReason = "overall_deadline";
+                    break;
+                }
                 if (cancel != null && cancel.cancelled()) {
                     result.cancelled = true;
                     result.stopReason = "cancelled_between_pages";
@@ -2708,7 +3017,9 @@ final class RealData {
                             }
                         });
                 try {
-                    if (page == null) page = future.get(Math.max(1L, pageTimeoutMs),
+                    if (page == null) page = future.get(Math.max(1L,
+                            Math.min(pageTimeoutMs,
+                                    overallDeadline - System.currentTimeMillis())),
                             java.util.concurrent.TimeUnit.MILLISECONDS);
                     trace.elapsedMs = System.currentTimeMillis() - pageStarted;
                 } catch (java.util.concurrent.TimeoutException e) {
@@ -2766,7 +3077,18 @@ final class RealData {
                         || dslScore(parsed) > dslScore(bestDsl))) bestDsl = parsed;
                 List<LanDevice> parsedDevices = parseDevicesHtml(page.body);
                 trace.devicesParsed = parsedDevices.size();
-                for (LanDevice device : parsedDevices) devices.put(device.key(), device);
+                for (LanDevice device : parsedDevices) {
+                    LanDevice prior = devices.get(device.key());
+                    devices.put(device.key(), prior == null ? device
+                            : mergeDevice(prior, device));
+                }
+                WifiSnapshot parsedWifi = parseWifiHtml(page.body, nowMs,
+                        Source.ROUTER_PAGE);
+                if (parsedWifi != null) {
+                    trace.wifiSsidRead = parsedWifi.ssid != null;
+                    trace.guestKnown = parsedWifi.guestEnabled != null;
+                    bestWifi = mergeWifi(bestWifi, parsedWifi);
+                }
                 trace.reason = pageReason(trace);
                 boolean homeLike = "/".equals(path) || "live-dom".equals(entry.source);
                 trace.homeShell = homeLike && trace.dslLabels == 0
@@ -2778,10 +3100,9 @@ final class RealData {
                             : "shell_without_frames_no_dsl_labels_or_values";
                     trace.reason += "; home shell incomplete (" + trace.homeShellReason + ")";
                 }
-                if (bestDsl != null && bestDsl.downKbps != null && !devices.isEmpty()) {
-                    result.stopReason = "dsl_and_devices_read";
-                    break;
-                }
+                // No early stop: DSL+devices alone used to end the run before the
+                // WLAN page carrying the real SSID/guest state was read. The
+                // allowlisted queue is bounded (12 pages, overall deadline).
                 if (entry.depth < 3) {
                     LinkScan scan = linkedStatusPages(page.body);
                     trace.linkCandidates = scan.candidates;
@@ -2789,6 +3110,13 @@ final class RealData {
                     trace.rejectedLinks = scan.rejected;
                     trace.duplicateLinks = scan.duplicates;
                     for (QueueEntry linked : scan.links) {
+                        // Menu junk must not burn the cap: non-frame links must be
+                        // relevant status pages; firmware frames stay exempt.
+                        if (!"frame".equals(linked.source)
+                                && !relevantDiscoveryPage(linked.path)) {
+                            trace.rejectedLinks++;
+                            continue;
+                        }
                         if (queue.size() + done >= 12) {
                             trace.reason += "; page cap reached before all safe links queued";
                             break;
@@ -2823,6 +3151,7 @@ final class RealData {
         if (result.sessionDropped) {
             result.dsl = null;
             result.devices = null;
+            result.wifi = null;
             result.summary = discoverySummary(result, bestDsl, devices.size());
             result.message = "جلسة الراوتر مش مسجّلة أو انتهت أثناء القراءة، فما اتحفظش أي "
                     + "بيانات جزئية. افتح صفحة الراوتر وسجّل الدخول، وبعدين جرّب الاكتشاف تاني. "
@@ -2830,6 +3159,7 @@ final class RealData {
             return result;
         }
         result.dsl = bestDsl;
+        result.wifi = bestWifi;
         if (!devices.isEmpty())
             result.devices = new DeviceSnapshot(nowMs, Source.ROUTER_PAGE,
                     new ArrayList<LanDevice>(devices.values()));
@@ -2842,14 +3172,17 @@ final class RealData {
             result.message = "اتلغى الاكتشاف؛ اللي اتقرأ قبل الإلغاء بس هو اللي اتحفظ."
                     + counts + slow + " تقدر تصدّر التشخيص من صفحة التشخيص.";
         } else if (result.dsl != null && result.devices != null) {
-            result.message = "اتقرأت بيانات الخط والأجهزة الحقيقية من صفحات الراوتر قراءة فقط."
+            result.message = "اتقرأت بيانات الخط والأجهزة"
+                    + (result.wifi != null && result.wifi.ssid != null
+                            ? " واسم شبكة الواي فاي" : "")
+                    + " الحقيقية من الراوتر قراءة فقط، ذاتيًا من غير زيارة صفحات يدويًا."
                     + counts + slow;
         } else if (result.dsl != null) {
             result.message = "اتقرأت بيانات الخط الحقيقية، لكن قائمة الأجهزة لسه غير متاحة "
-                    + "من صفحات الراوتر." + counts + slow
-                    + " افتح صفحة الراوتر ثم Local Network ثم WLAN Client Status، "
-                    + "وبعد ما جدول الأجهزة يظهر دوس «اكتشاف قراءة فقط» من الشريط العلوي."
-                    + " صدّر التشخيص من صفحة التشخيص لو عايز نعرف الصفحات اللي اتجربت.";
+                    + "من صفحات الراوتر الآمنة." + counts + slow
+                    + " الاكتشاف الذاتي هيعيد المحاولة تلقائيًا كل دقيقة طول ما التطبيق "
+                    + "في المقدمة. صدّر التشخيص من صفحة التشخيص لو عايز نعرف الصفحات "
+                    + "اللي اتجربت.";
         } else if (result.devices != null) {
             result.message = "اتقرأت قائمة الأجهزة الحقيقية، لكن بيانات الخط لسه غير متاحة "
                     + "من صفحات الراوتر." + counts + slow
@@ -2861,6 +3194,23 @@ final class RealData {
                     + "وفيه كل صفحة اتجربت وسبب رفضها من غير بيانات حساسة.";
         }
         return result;
+    }
+
+    private static LanDevice mergeDevice(LanDevice a, LanDevice b) {
+        return new LanDevice(first(a.hostname, b.hostname), first(a.ip, b.ip),
+                first(a.mac, b.mac), first(a.ssid, b.ssid),
+                first(a.connectionType, b.connectionType),
+                a.ipv6Present || b.ipv6Present);
+    }
+
+    private static WifiSnapshot mergeWifi(WifiSnapshot a, WifiSnapshot b) {
+        if (a == null) return b;
+        return new WifiSnapshot(b.atMs, b.source, first(a.ssid, b.ssid),
+                first(a.guestSsid, b.guestSsid),
+                a.guestEnabled != null ? a.guestEnabled : b.guestEnabled,
+                first(a.guestSpeedLimit, b.guestSpeedLimit),
+                first(a.guestDataLimit, b.guestDataLimit),
+                first(a.guestTimeLimit, b.guestTimeLimit));
     }
 
     private static int dslScore(DslSnapshot dsl) {

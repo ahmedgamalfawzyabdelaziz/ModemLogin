@@ -156,6 +156,7 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private boolean foreground;
     private static boolean autoRefreshRunning;
     private static long lastRouterRefreshAt;
+    private static long lastAutoAttemptAt;
     private final android.os.Handler autoRefreshHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable autoRefreshTick = new Runnable() {
@@ -479,6 +480,8 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                 if (updateManager != null) updateManager.secondaryAction();
             }
             public void onWifiChangeRequest() { showWifiChangeDialog(); }
+            public void onGuestToggleRequest() { showGuestToggleDialog(); }
+            public void onGuestLimitRequest() { showGuestLimitDialog(); }
             public void onRefreshRequested(ShellUi.Page page) {
                 if (page == ShellUi.Page.HOME || page == ShellUi.Page.LANDLINE)
                     discoverRouterData();
@@ -655,10 +658,11 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     }
 
     private void showWifiChangeDialog() {
-        String current = "غير مقروء بعد";
+        String current = "غير متاح";
         try {
             RealData.View v = snapshots.view(null, false);
-            if (v.devices != null) for (RealData.LanDevice d : v.devices.devices)
+            if (v.wifi != null && v.wifi.ssid != null) current = v.wifi.ssid;
+            else if (v.devices != null) for (RealData.LanDevice d : v.devices.devices)
                 if (d.ssid != null) { current = d.ssid; break; }
         } catch (Exception ignored) { }
         LinearLayout box = new LinearLayout(this);
@@ -700,6 +704,142 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
                                 .setNegativeButton("إلغاء", null)
                                 .setPositiveButton("فتح صفحة الراوتر", new DialogInterface.OnClickListener() {
                                     public void onClick(DialogInterface dd, int ww) { openRouterPage(); }
+                                }).show();
+                    }
+                }).show();
+    }
+
+    /**
+     * Guest-network toggle is a router WRITE. Until config backup AND rollback
+     * are proven on this firmware it is never executed from the app: the user
+     * sees current/proposed/risk, confirms explicitly, then gets the honest
+     * explanation and the original router page. No password is asked or stored.
+     */
+    private void showGuestToggleDialog() {
+        String guestName = "غير متاح";
+        String current = "غير متاح (لسه ما اتقرأتش من الراوتر)";
+        Boolean enabled = null;
+        try {
+            RealData.View v = snapshots.view(null, false);
+            if (v.wifi != null) {
+                enabled = v.wifi.guestEnabled;
+                if (v.wifi.guestSsid != null) guestName = v.wifi.guestSsid;
+            }
+        } catch (Exception ignored) { }
+        if (enabled != null) current = enabled ? "مفعّلة" : "ملغاة";
+        final String proposed = enabled != null && enabled
+                ? "إلغاء شبكة الزائر" : "تفعيل شبكة الزائر";
+        new AlertDialog.Builder(this)
+                .setTitle(proposed)
+                .setMessage("اسم شبكة الزائر: " + guestName
+                        + "\nالحالة الحالية: " + current
+                        + "\nالمقترح: " + proposed
+                        + "\nالمخاطرة: التغيير بيكتب إعدادات في الراوتر؛ لو فشل الحفظ "
+                        + "أو انقطع الاتصال أثناءه ممكن الشبكة تفضل في حالة غير مؤكدة، "
+                        + "وأجهزة الزائر هتتفصل عند الإلغاء.")
+                .setNegativeButton("إلغاء", null)
+                .setPositiveButton("تأكيد صريح: " + proposed,
+                        new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        // Backup/rollback are not proven on this firmware, so the
+                        // decision is always the original page in this build.
+                        if (RealData.guestToggleDecision(false, false)
+                                == RealData.GuestToggleDecision.EXECUTE_WITH_VERIFY) {
+                            Toast.makeText(MainActivity.this,
+                                    "التنفيذ غير متاح في هذه النسخة.",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("النسخ والاسترجاع غير مثبتين بعد")
+                                .setMessage("لن ينفذ التطبيق " + proposed
+                                        + " قبل إثبات نسخ إعدادات هذا الفيرموير "
+                                        + "واسترجاعها والتحقق من الحالة بعد التغيير. "
+                                        + "افتح صفحة الراوتر الأصلية ونفّذه هناك يدويًا "
+                                        + "إن اخترت؛ بعدها الاكتشاف الذاتي هيقرأ الحالة "
+                                        + "الجديدة ويعرضها هنا للتحقق.")
+                                .setNegativeButton("مش دلوقتي", null)
+                                .setPositiveButton("فتح صفحة الراوتر الأصلية",
+                                        new DialogInterface.OnClickListener() {
+                                    public void onClick(DialogInterface dd, int ww) {
+                                        openRouterPage();
+                                    }
+                                }).show();
+                    }
+                }).show();
+    }
+
+    /**
+     * Guest limit (speed/data/time) is a router WRITE and only meaningful for
+     * limit types the firmware actually exposes. Current values shown are what
+     * discovery read from explicit fields; unread types stay "غير متاح" and are
+     * never invented or claimed unsupported. Same backup/rollback gate as the
+     * guest toggle: explicit confirm, then explain + original page, no write.
+     */
+    private void showGuestLimitDialog() {
+        String speed = "غير متاح", data = "غير متاح", time = "غير متاح";
+        try {
+            RealData.View v = snapshots.view(null, false);
+            if (v.wifi != null) {
+                if (v.wifi.guestSpeedLimit != null) speed = v.wifi.guestSpeedLimit;
+                if (v.wifi.guestDataLimit != null) data = v.wifi.guestDataLimit;
+                if (v.wifi.guestTimeLimit != null) time = v.wifi.guestTimeLimit;
+            }
+        } catch (Exception ignored) { }
+        final EditText proposed = new EditText(this);
+        proposed.setHint("الحد المقترح كما ستكتبه في صفحة الراوتر (مثال: سرعة 5 Mbps)");
+        proposed.setSingleLine(true);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        box.setPadding(dp(20), dp(8), dp(20), dp(8));
+        TextView cur = new TextView(this);
+        cur.setText("الحالي كما قرأه الاكتشاف من الراوتر:"
+                + "\nحد السرعة: " + speed
+                + "\nحد البيانات: " + data
+                + "\nحد الوقت: " + time
+                + "\nغير المقروء «غير متاح» ولا يعني بالضرورة أن الفيرموير لا يدعمه؛ "
+                + "لن نخترع حدًا غير مدعوم."
+                + "\nالمخاطرة: كتابة إعدادات في الراوتر؛ حد خاطئ قد يبطئ أو يقطع "
+                + "أجهزة الزائر، وفشل الحفظ قد يترك الحالة غير مؤكدة.");
+        box.addView(cur);
+        box.addView(proposed);
+        new AlertDialog.Builder(this)
+                .setTitle("حد شبكة الزائر")
+                .setView(box)
+                .setNegativeButton("إلغاء", null)
+                .setPositiveButton("تأكيد صريح للمقترح",
+                        new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        String want = proposed.getText().toString().trim();
+                        if (want.length() == 0 || want.length() > 80) {
+                            Toast.makeText(MainActivity.this,
+                                    "اكتب الحد المقترح أولًا (حتى 80 حرفًا).",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        if (RealData.guestToggleDecision(false, false)
+                                == RealData.GuestToggleDecision.EXECUTE_WITH_VERIFY) {
+                            Toast.makeText(MainActivity.this,
+                                    "التنفيذ غير متاح في هذه النسخة.",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("النسخ والاسترجاع غير مثبتين بعد")
+                                .setMessage("المقترح: " + want
+                                        + "\nلن ينفذ التطبيق حد الزائر قبل إثبات "
+                                        + "نسخ إعدادات هذا الفيرموير واسترجاعها "
+                                        + "والتحقق من القيمة بعد التغيير. افتح صفحة "
+                                        + "الراوتر الأصلية ونفّذه هناك يدويًا إن "
+                                        + "اخترت؛ بعدها الاكتشاف الذاتي هيقرأ القيمة "
+                                        + "الجديدة ويعرضها هنا للتحقق.")
+                                .setNegativeButton("مش دلوقتي", null)
+                                .setPositiveButton("فتح صفحة الراوتر الأصلية",
+                                        new DialogInterface.OnClickListener() {
+                                    public void onClick(DialogInterface dd, int ww) {
+                                        openRouterPage();
+                                    }
                                 }).show();
                     }
                 }).show();
@@ -2481,13 +2621,13 @@ private void confirmClearCache() {
 
     private boolean canAutoRefreshRouter() {
         LegacyTlsProxy p = proxy;
-        return foreground && !routerOpen && !weOpen && !sheetOpen
-                && (diagOverlay == null || diagOverlay.getVisibility() != View.VISIBLE)
-                && (logOverlay == null || logOverlay.getVisibility() != View.VISIBLE)
+        // Foreground only. An open shell page/overlay/router page must not block
+        // self-discovery; only an in-flight router login/load or another check
+        // does, so two logins never race the same session.
+        return foreground
                 && ((p != null && p.loggedIn()) || (store != null && store.exists()))
                 && !discoveryBusy && !auditBusy && !diagBusy
-                && !routerState.isStarting() && !routerState.isLoading()
-                && !routerState.isFailed();
+                && !routerState.isStarting() && !routerState.isLoading();
     }
 
     private void scheduleAutoRefresh() {
@@ -2496,7 +2636,14 @@ private void confirmClearCache() {
     }
 
     private void discoverRouterData(final boolean automatic) {
-        if (automatic && !canAutoRefreshRouter()) return;
+        if (automatic) {
+            long nowMs = System.currentTimeMillis();
+            // One automatic attempt a minute at most, success or failure, so a
+            // wrong saved password is never hammered on every resume.
+            if (nowMs - lastAutoAttemptAt < 55000L) return; // tick is 60s; 55s avoids a 2-minute slip
+            if (!canAutoRefreshRouter()) return;
+            lastAutoAttemptAt = nowMs;
+        }
         if (discoveryBusy) {
             if (automatic) return;
             // The same button cancels: discovery stops between pages, session untouched.
@@ -2557,7 +2704,12 @@ private void confirmClearCache() {
      * synced first, which is exactly what the raw HTML was missing.
      */
     private void captureRouterDom(final LegacyTlsProxy p) {
-        if (web == null) { startDiscovery(p, null, null); return; }
+        // Self-discovery at app open has no router page yet: never wait on a
+        // blank WebView DOM, go straight to the allowlisted GET seeds.
+        if (web == null || !routerOpen || !routerState.isShown()) {
+            startDiscovery(p, null, null);
+            return;
+        }
         final boolean[] done = { false };
         // Recursive same-origin frame capture: ZTE firmware serves the visible
         // WLAN/LAN table inside a frame, so top-document-only snapshots missed it.
@@ -2701,10 +2853,13 @@ private void confirmClearCache() {
                     if (result.dsl != null) saved = snapshots.addDsl(result.dsl, now) && saved;
                     if (result.devices != null)
                         saved = snapshots.addDevices(result.devices, now) && saved;
+                    if (result.wifi != null)
+                        saved = snapshots.addWifi(result.wifi, now) && saved;
                 }
                 boolean traceSaved = diagnosticsTrace == null
                         || diagnosticsTrace.save(result.traceText());
-                boolean readSomething = result.dsl != null || result.devices != null;
+                boolean readSomething = result.dsl != null || result.devices != null
+                        || result.wifi != null;
                 if (readSomething && saved) lastRouterRefreshAt = now;
                 String refreshState = readSomething && saved
                         ? " آخر تحديث ناجح: " + TimeText.dateTime(lastRouterRefreshAt) + "."
@@ -2715,7 +2870,11 @@ private void confirmClearCache() {
                         : result.message + " لكن حفظ اللقطة محليًا فشل.") + refreshState;
                 if (!traceSaved) finalMessage += " وحفظ سجل التشخيص محليًا فشل.";
                 final String message = finalMessage;
-                AppLog.i("discovery", "attempted=" + result.trace.size()
+                AppLog.i("discovery", "wifiSsid=" + (result.wifi != null
+                        && result.wifi.ssid != null)
+                        + " guestKnown=" + (result.wifi != null
+                        && result.wifi.guestEnabled != null)
+                        + " attempted=" + result.trace.size()
                         + " read=" + result.readPages.size()
                         + " unread=" + result.unreadPages.size()
                         + " dsl=" + (result.dsl != null)
@@ -3482,7 +3641,10 @@ private void confirmClearCache() {
         scheduleAutoRefresh();
         refreshShellData();
         refreshRouterBar();
-        if (System.currentTimeMillis() - lastRouterRefreshAt > 60000L
+        // Self-discovery at app open and on return when stale: saved-login +
+        // allowlisted GET reads in the background, no manual page visits.
+        if ((lastAutoAttemptAt == 0
+                || System.currentTimeMillis() - lastRouterRefreshAt > 60000L)
                 && canAutoRefreshRouter()) discoverRouterData(true);
         // Returning from unknown-sources settings or the installer: refresh the card
         // only. Never launch the installer automatically on return.

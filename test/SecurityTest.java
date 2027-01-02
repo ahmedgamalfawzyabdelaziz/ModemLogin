@@ -199,7 +199,8 @@ public class SecurityTest {
                         && shell.contains("scroll.scrollTo(0, scrollY)"),
                 "account shows message, stale quota labelled, scroll preserved");
         check(main.contains("60000L") && main.contains("canAutoRefreshRouter()")
-                        && main.contains("foreground && !routerOpen")
+                        && main.contains("return foreground")
+                        && main.contains("lastAutoAttemptAt")
                         && main.contains("autoRefreshHandler.removeCallbacks(autoRefreshTick)")
                         && main.contains("autoRefreshRunning && discoveryBusy")
                         && shell.contains("تحديث الآن")
@@ -207,6 +208,12 @@ public class SecurityTest {
                         && main.contains("آخر تحديث ناجح")
                         && main.contains("آخر قراءة صحيحة لسه معروضة"),
                 "router auto-refresh is foreground-only, cancellable and keeps last good data");
+        check(main.contains("guestToggleDecision(false, false)")
+                        && main.contains("showGuestToggleDialog")
+                        && main.contains("showGuestLimitDialog")
+                        && shell.contains("شبكة الزائر")
+                        && shell.contains("حد سرعة الزائر"),
+                "guest toggle/limit gated on proven backup+rollback, original-page fallback");
         check(main.contains("discoveryBusy || auditBusy || diagBusy")
                         && main.contains("في فحص شغال دلوقتي"),
                 "discovery/audit/diagnostics/reconnect are mutually exclusive");
