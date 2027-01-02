@@ -729,7 +729,7 @@ public final class ShellUi {
             devicesCard.addView(valueRow("عدد الأجهزة المقروءة",
                     String.valueOf(data.devices.devices.size())), matchWrap());
             for (RealData.LanDevice device : data.devices.devices) {
-                String title = device.hostname == null ? "جهاز غير معروف الاسم" : device.hostname;
+                String title = device.hostname == null ? "الاسم غير متاح من الراوتر" : device.hostname;
                 if (device.connectionType != null) title += " · " + device.connectionType;
                 devicesCard.addView(valueRow(title,
                         (device.ip == null ? "IP غير متاح" : device.ip)

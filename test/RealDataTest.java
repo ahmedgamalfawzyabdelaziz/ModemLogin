@@ -1347,6 +1347,29 @@ public class RealDataTest {
                             && Boolean.TRUE.equals(guest458.wifi.guestEnabled)
                             && guest458.wifi.guestSpeedLimit != null,
                     guest458.wifi == null ? "null" : String.valueOf(guest458.wifi.ssid));
+            // 4.5.10: WLAN Device List, 4 devices, Name empty on the router
+            // itself, hyphen MACs; names stay unknown, never invented.
+            StringBuilder devList = new StringBuilder("<h2>WLAN Device List</h2><table>"
+                    + "<tr><th>Name</th><th>IP Address</th><th>MAC Address</th></tr>");
+            for (int i = 1; i <= 4; i++)
+                devList.append("<tr><td></td><td>192.168.1.").append(10 + i)
+                        .append("</td><td>AA-BB-CC-DD-EE-0").append(i).append("</td></tr>");
+            devList.append("</table>");
+            java.util.List<RealData.LanDevice> four =
+                    RealData.parseDevicesHtml(devList.toString());
+            check("WLAN device list reads 4 empty-name devices",
+                    four.size() == 4 && four.get(0).hostname == null
+                            && "192.168.1.11".equals(four.get(0).ip)
+                            && four.get(0).maskedMac().contains("••"),
+                    String.valueOf(four.size()));
+            RealData.WifiSnapshot embeddedWifi = RealData.parseWifiHtml(
+                    "<script>var Frm_SSID='HomeNet4510';"
+                            + "var GuestEnable='1';</script>", now,
+                    RealData.Source.ROUTER_PAGE);
+            check("embedded SSID/guest values read",
+                    embeddedWifi != null && "HomeNet4510".equals(embeddedWifi.ssid)
+                            && Boolean.TRUE.equals(embeddedWifi.guestEnabled),
+                    embeddedWifi == null ? "null" : String.valueOf(embeddedWifi.ssid));
         }
 
         // Wavy progress geometry: 0/50/100, indeterminate sentinel, wave bounds.

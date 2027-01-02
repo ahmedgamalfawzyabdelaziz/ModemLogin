@@ -1079,7 +1079,8 @@ public class LegacyTlsProxy {
                         // sanitized before disk, so no Set-Cookie is stored with it.
                         diskPut("p:" + pp, r);
                         loggedInThisRun = false; // the session is gone: the cached login page is good again
-                        synchronized (visitedPages) { visitedPages.clear(); synchronized (exactVisited) { exactVisited.clear(); } }
+                        // Keep visited menu paths across login: they are the
+                        // routing evidence discovery needs after self-login.
                         synchronized (discoveryCookies) { discoveryCookies.clear(); }
                         sessionTokenName = null;
                         sessionTokenValue = null;

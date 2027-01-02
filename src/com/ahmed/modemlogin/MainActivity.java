@@ -2862,7 +2862,6 @@ private void confirmClearCache() {
                     autoRefreshHandler.postDelayed(poll[0], 1000L);
                     return;
                 }
-                backgroundLogin = false;
                 backgroundLoginFailedAt = 0;
                 p.beginDiscovery();
                 captureRouterDom(p);
@@ -2894,7 +2893,8 @@ private void confirmClearCache() {
     private void captureRouterDom(final LegacyTlsProxy p) {
         // Self-discovery at app open has no router page yet: never wait on a
         // blank WebView DOM, go straight to the allowlisted GET seeds.
-        if (web == null || !routerOpen || !routerState.isShown()) {
+        if (web == null || (!routerOpen && !backgroundLogin)) {
+            backgroundLogin = false;
             startDiscovery(p, null, null);
             return;
         }
@@ -3041,6 +3041,7 @@ private void confirmClearCache() {
 
     private void startDiscovery(final LegacyTlsProxy p, final String domHtml,
                                 final String domPath) {
+        backgroundLogin = false;
         final int generation = ++discoveryGeneration;
         final int deletesAtStart = deleteGeneration;
         discoveryMessage = "جارٍ قراءة صفحات الراوتر قراءة فقط…";

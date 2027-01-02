@@ -311,9 +311,9 @@ final class RealData {
             return "••:••:••:••:" + mac.substring(mac.length() - 5);
         }
         String key() {
-            return (mac == null ? "" : mac) + "|" + (ip == null ? "" : ip) + "|"
-                    + (hostname == null ? "" : hostname) + "|"
-                    + (connectionType == null ? "" : connectionType);
+            if (mac != null) return "mac|" + mac;
+            if (ip != null) return "ip|" + ip;
+            return "name|" + (hostname == null ? "" : hostname);
         }
     }
 
@@ -561,6 +561,13 @@ final class RealData {
                     || s.source == Source.SYNTHETIC_FIXTURE || s.atMs <= 0
                     || s.atMs > nowMs + DAY_MS) return false;
             WifiSnapshot latest = latestWifi();
+            if (latest != null) s = new WifiSnapshot(s.atMs, s.source,
+                    s.ssid != null ? s.ssid : latest.ssid,
+                    s.guestSsid != null ? s.guestSsid : latest.guestSsid,
+                    s.guestEnabled != null ? s.guestEnabled : latest.guestEnabled,
+                    s.guestSpeedLimit != null ? s.guestSpeedLimit : latest.guestSpeedLimit,
+                    s.guestDataLimit != null ? s.guestDataLimit : latest.guestDataLimit,
+                    s.guestTimeLimit != null ? s.guestTimeLimit : latest.guestTimeLimit);
             if (latest != null && eq(latest.ssid, s.ssid)
                     && eq(latest.guestSsid, s.guestSsid)
                     && eq(latest.guestEnabled, s.guestEnabled)
@@ -1623,7 +1630,7 @@ final class RealData {
     private static final Pattern IPV4 = Pattern.compile(
             "\\b(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\b");
     private static final Pattern MAC = Pattern.compile(
-            "\\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\\b");
+            "\\b[0-9A-Fa-f]{2}(?:(?::[0-9A-Fa-f]{2}){5}|(?:-[0-9A-Fa-f]{2}){5})\\b");
 
     /**
      * Explicit Client-N blocks (the firmware's WLAN/LAN Client Status shape) plus the older
@@ -1670,7 +1677,7 @@ final class RealData {
                             if (m.find()) ip = m.group();
                         } else if (currentLow.startsWith("mac")) {
                             Matcher m = MAC.matcher(value);
-                            if (m.find()) mac = m.group().toUpperCase(Locale.ROOT);
+                            if (m.find()) mac = m.group().replace("-", ":").toUpperCase(Locale.ROOT);
                         } else if (currentLow.startsWith("ipv6")) {
                             ipv6 = isIpv6Value(value);
                         }
@@ -1692,7 +1699,7 @@ final class RealData {
             Matcher mac = MAC.matcher(rowText);
             if (!ip.find() || !mac.find()) continue;
             String ipValue = ip.group();
-            String macValue = mac.group().toUpperCase(Locale.ROOT);
+            String macValue = mac.group().replace("-", ":").toUpperCase(Locale.ROOT);
             if (!seen.add(macValue + "|" + ipValue)) continue;
             String hostname = null;
             Matcher cells = CELL.matcher(row);
@@ -1717,7 +1724,7 @@ final class RealData {
             Matcher macM = MAC.matcher(window);
             if (!ipM.find() || !macM.find()) continue;
             String ipValue = ipM.group();
-            String macValue = macM.group().toUpperCase(Locale.ROOT);
+            String macValue = macM.group().replace("-", ":").toUpperCase(Locale.ROOT);
             if ("192.168.1.1".equals(ipValue)) continue;
             if (!seen.add(macValue + "|" + ipValue)) continue;
             String hostname = null;
@@ -1778,7 +1785,7 @@ final class RealData {
         if ("192.168.1.1".equals(cleanIp)) return null; // the router itself
         Matcher macMatcher = mac == null ? null : MAC.matcher(mac);
         String cleanMac = macMatcher != null && macMatcher.find()
-                ? macMatcher.group().toUpperCase(Locale.ROOT) : null;
+                ? macMatcher.group().replace("-", ":").toUpperCase(Locale.ROOT) : null;
         boolean identity = (cleanMac != null
                 && (cleanIp != null || cleanName != null || cleanSsid != null))
                 || (cleanIp != null && (cleanName != null || cleanSsid != null));
@@ -2074,6 +2081,35 @@ final class RealData {
             while (assigns.find() && ssid == null) {
                 String v = assigns.group(1) != null ? assigns.group(1) : assigns.group(2);
                 ssid = cleanSsidValue(jsUnescape(v));
+            }
+        }
+        if (ssid == null || guestSsid == null || guestEnabled == null) {
+            EmbeddedValues embedded = extractEmbedded(html);
+            for (Map.Entry<String, String> e : embedded.byId.entrySet()) {
+                String key = normalizeKey(e.getKey());
+                if (isSecretName(e.getKey())) continue;
+                boolean guest = key.contains("guest");
+                if (guest && guestEnabled == null && (key.contains("enable")
+                        || key.contains("status") || key.contains("switch")))
+                    guestEnabled = parseEnabledValue(e.getValue());
+                else if (guest && guestSsid == null && key.contains("ssid"))
+                    guestSsid = cleanSsidValue(jsUnescape(e.getValue()));
+                else if (!guest && ssid == null && key.matches("(wlan|wifi|wireless)?(e?ssid)(name)?[0-9]*"))
+                    ssid = cleanSsidValue(jsUnescape(e.getValue()));
+            }
+        }
+        if (guestEnabled == null || guestSsid == null) {
+            Matcher ga = Pattern.compile("(?is)\\b([A-Za-z0-9_]*guest[A-Za-z0-9_]*)\\s*[:=]\\s*"
+                    + "(?:'([^']*)'|\"([^\"]*)\"|([0-9]+))").matcher(html);
+            while (ga.find()) {
+                String key = normalizeKey(ga.group(1));
+                String v = ga.group(2) != null ? ga.group(2)
+                        : ga.group(3) != null ? ga.group(3) : ga.group(4);
+                if (guestEnabled == null && (key.contains("enable")
+                        || key.contains("status") || key.contains("switch")))
+                    guestEnabled = parseEnabledValue(v);
+                else if (guestSsid == null && key.contains("ssid"))
+                    guestSsid = cleanSsidValue(jsUnescape(v));
             }
         }
         WifiSnapshot out = new WifiSnapshot(atMs, source, ssid, guestSsid, guestEnabled,
@@ -3100,7 +3136,7 @@ final class RealData {
         int done = 0;
         boolean homeRetried = false;
         try {
-            while (!queue.isEmpty() && done < 14) {
+            while (!queue.isEmpty() && done < 18) {
                 if (System.currentTimeMillis() >= overallDeadline) {
                     result.stopReason = "overall_deadline";
                     break;
@@ -3222,11 +3258,22 @@ final class RealData {
                             : "shell_without_frames_no_dsl_labels_or_values";
                     trace.reason += "; home shell incomplete (" + trace.homeShellReason + ")";
                 }
-                // No early stop: DSL+devices+SSID in hand still leaves guest
-                // state/limits and visited content pages unread. The bounded
-                // queue (14 pages, overall deadline) is the limit.
+                if (bestDsl != null && !devices.isEmpty() && bestWifi != null
+                        && bestWifi.ssid != null && bestWifi.guestEnabled != null) {
+                    result.stopReason = "complete";
+                    break;
+                }
                 if (entry.depth < 3) {
                     LinkScan scan = linkedStatusPages(page.body);
+                    if (!scan.links.isEmpty()) {
+                        // Real menu routing beats guessed bare .lua seeds (404 on
+                        // his phone); seeds must not eat the page cap.
+                        for (int qi = queue.size() - 1; qi >= 0; qi--)
+                            if ("seed".equals(queue.get(qi).source)) {
+                                queued.remove(queue.get(qi).path);
+                                queue.remove(qi);
+                            }
+                    }
                     trace.linkCandidates = scan.candidates;
                     trace.safeLinks = scan.links.size();
                     trace.rejectedLinks = scan.rejected;
@@ -3235,13 +3282,20 @@ final class RealData {
                         // Menu junk must not burn the cap: non-frame links must be
                         // relevant status pages; firmware frames stay exempt.
                         if (!"frame".equals(linked.source)
-                                && !relevantDiscoveryPage(linked.path)) {
+                                && !relevantDiscoveryPage(linked.path)
+                                && !relevantDiscoveryPage("/" + linked.label)) {
                             trace.rejectedLinks++;
                             continue;
                         }
-                        if (queue.size() + done >= 14) {
-                            trace.reason += "; page cap reached before all safe links queued";
-                            break;
+                        if (queue.size() + done >= 18) {
+                            int worst = -1;
+                            for (int qi = 0; qi < queue.size(); qi++)
+                                if (worst < 0 || queue.get(qi).score < queue.get(worst).score)
+                                    worst = qi;
+                            if (worst >= 0 && 650 + linked.score > queue.get(worst).score) {
+                                queued.remove(queue.get(worst).path);
+                                queue.remove(worst);
+                            } else continue;
                         }
                         // The router's own menu links are authoritative routing
                         // (getpage/pid/nextpage); guessed seeds and visited
@@ -3267,7 +3321,7 @@ final class RealData {
                 }
             }
             if (result.stopReason.equals("unknown")) {
-                result.stopReason = done >= 14 && !queue.isEmpty()
+                result.stopReason = done >= 18 && !queue.isEmpty()
                         ? "page_cap_reached" : "queue_exhausted";
             }
         } finally {
