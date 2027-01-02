@@ -507,7 +507,9 @@ final class RealData {
             return false;
         }
 
+        boolean lastDslKeptComplete;
         synchronized boolean addDsl(DslSnapshot s, long nowMs) {
+            lastDslKeptComplete = false;
             if (s == null || !s.hasAny() || s.source == null || isShiftedDsl(s)
                     || s.source == Source.SYNTHETIC_FIXTURE || s.atMs <= 0
                     || s.atMs > nowMs + DAY_MS) return false;
@@ -518,8 +520,10 @@ final class RealData {
                     && !"down".equalsIgnoreCase(s.linkStatus == null ? "" : s.linkStatus)
                     && (s.downKbps == null
                             || (latest.fieldCount() >= 8
-                                    && s.fieldCount() * 2 < latest.fieldCount())))
+                                    && s.fieldCount() * 2 < latest.fieldCount()))) {
+                lastDslKeptComplete = true;
                 return true; // kept last complete reading; not a save failure
+            }
             if (latest != null && sameDsl(latest, s)) {
                 // Same line values, newer read: replace the latest in place so its
                 // time and Showtime advance. Returning early kept a 7:41 م reading
@@ -2771,6 +2775,7 @@ final class RealData {
                 clientTables += t.clientBlocks;
                 safe += t.safeLinks; rejected += t.rejectedLinks;
             }
+            if (cancelled) return "cancelled_between_pages_before_device_pages";
             if (sessionDropped) return "session_dropped_login_document";
             if (read == 0 && sessionErrors > 0)
                 return "all_pages_session_error_http404_routing";
@@ -2780,6 +2785,38 @@ final class RealData {
             if (clientTables == 0)
                 return "pages_read_but_no_client_table_found";
             return "client_table_present_but_no_device_rows_parsed";
+        }
+
+        /** Why SSID/guest state/limits are missing, from traces alone. */
+        String wifiMissingReason() {
+            if (wifi != null && wifi.ssid != null && wifi.guestEnabled != null
+                    && wifi.guestLimitKnown()) return "none";
+            if (trace.isEmpty()) return "discovery_not_started";
+            if (cancelled) return "cancelled_between_pages_before_wifi_pages";
+            if (sessionDropped) return "session_dropped_login_document";
+            int sessionErrors = 0, read = 0, safe = 0, rejected = 0;
+            boolean wifiPageRead = false;
+            for (PageTrace t : trace) {
+                if (t.sessionError) sessionErrors++;
+                if ("read".equals(t.outcome)) {
+                    read++;
+                    String n = (t.page + " " + t.friendly).toLowerCase(Locale.ROOT);
+                    if (n.contains("wlan") || n.contains("wifi") || n.contains("guest")
+                            || n.contains("wireless") || n.contains("ssid")) wifiPageRead = true;
+                }
+                safe += t.safeLinks; rejected += t.rejectedLinks;
+            }
+            if (read == 0 && sessionErrors > 0)
+                return "all_pages_session_error_http404_routing";
+            if (read == 0) return "no_page_readable";
+            if (safe == 0 && rejected > 0)
+                return "home_links_all_rejected_by_allowlist";
+            if (!wifiPageRead) return "pages_read_but_no_wifi_guest_page_reached";
+            if (wifi == null) return "wifi_page_read_but_no_explicit_ssid_guest_fields";
+            if (wifi.ssid == null) return "wifi_page_read_but_ssid_value_not_explicit";
+            if (wifi.guestEnabled == null)
+                return "ssid_read_but_guest_state_not_explicit_on_firmware";
+            return "guest_state_read_but_no_explicit_guest_limit_fields";
         }
 
         String traceText() {
@@ -2811,6 +2848,7 @@ final class RealData {
                     .append('\n');
             out.append("stopReason=").append(stopReason).append('\n');
             out.append("devicesMissingReason=").append(devicesMissingReason()).append('\n');
+            out.append("wifiMissingReason=").append(wifiMissingReason()).append('\n');
             out.append("summary=").append(summary).append('\n');
             for (PageTrace p : trace) {
                 out.append("page[").append(p.index).append("] name=").append(p.page)
@@ -2936,6 +2974,8 @@ final class RealData {
         String lower = path.toLowerCase(Locale.ROOT);
         if (settingsDiscoveryPage(path)) return false;
         return lower.contains("dsl") || lower.contains("wan") || lower.contains("wlan")
+                || lower.contains("wifi") || lower.contains("wireless")
+                || lower.contains("guest") || lower.contains("ssid")
                 || lower.contains("dhcp") || lower.contains("client") || lower.contains("lan")
                 || lower.contains("status") || lower.contains("internet")
                 || lower.contains("network") || lower.contains("device")
@@ -3261,7 +3301,9 @@ final class RealData {
         String counts = " جرّب " + result.trace.size() + " صفحة واتقرأ منها "
                 + result.readPages.size() + ".";
         if (result.cancelled) {
-            result.message = "اتلغى الاكتشاف؛ اللي اتقرأ قبل الإلغاء بس هو اللي اتحفظ."
+            result.message = "اتلغى الاكتشاف بين الصفحات قبل ما يكمل قائمة الأجهزة "
+                    + "والواي فاي والزائر؛ اللي اتقرأ قبل الإلغاء بس هو اللي اتحفظ، "
+                    + "والاكتشاف الذاتي هيستأنف فورًا عند الرجوع للمقدمة."
                     + counts + slow + " تقدر تصدّر التشخيص من صفحة التشخيص.";
         } else if (result.dsl != null && result.devices != null) {
             result.message = "اتقرأت بيانات الخط والأجهزة"
@@ -3638,6 +3680,18 @@ final class RealData {
             addLink(scan, seen, url.group(1).trim().replaceAll("^['\"]|['\"]$", ""),
                     "status", "meta-refresh");
         }
+        Matcher onclick = Pattern.compile(
+                "(?is)onclick\\s*=\\s*[\"']([^\"']*)[\"']").matcher(html);
+        while (onclick.find()) {
+            Matcher pathIn = Pattern.compile(
+                    "(?is)([^'\"\\s()]*(?:getpage\\.(?:gch|lua)|[A-Za-z0-9_\\-]+\\.(?:gch|lua))[^'\"\\s()]*)")
+                    .matcher(onclick.group(1));
+            while (pathIn.find()) {
+                scan.candidates++;
+                addLink(scan, seen, pathIn.group(1).replace("&amp;", "&"),
+                        "onclick link", "onclick");
+            }
+        }
         Matcher js = Pattern.compile(
                 "(?is)['\"]([^'\"]*(?:getpage\\.(?:gch|lua)|[A-Za-z0-9_\\-]+\\.(?:gch|lua))[^'\"]*)['\"]")
                 .matcher(html);
@@ -3650,6 +3704,8 @@ final class RealData {
             if (!(nameLow.contains("status") || nameLow.contains("client")
                     || nameLow.contains("dsl") || nameLow.contains("internet")
                     || nameLow.contains("local") || nameLow.contains("wlan")
+                    || nameLow.contains("wifi") || nameLow.contains("wireless")
+                    || nameLow.contains("guest") || nameLow.contains("ssid")
                     || nameLow.contains("lan") || nameLow.contains("wan")
                     || nameLow.contains("device") || nameLow.contains("home_")
                     || nameLow.contains("eth") || nameLow.contains("arp")
@@ -3702,7 +3758,9 @@ final class RealData {
         if (hay.contains("device") || hay.contains("أجهزة")
                 || hay.contains("الاجهزة")) score += 60;
         if (hay.contains("client")) score += 45;
-        if (hay.contains("wlan")) score += 30;
+        if (hay.contains("wlan") || hay.contains("wifi")
+                || hay.contains("wireless") || hay.contains("ssid")) score += 30;
+        if (hay.contains("guest")) score += 35;
         if (hay.contains("internet")) score += 25;
         if (hay.contains("local network") || hay.contains("lan")) score += 20;
         if (hay.contains("status")) score += 10;
@@ -3746,7 +3804,8 @@ final class RealData {
                 || low.startsWith("javascript:") || low.startsWith("mailto:")
                 || low.startsWith("#")) return null;
         String hay = (value + " " + (label == null ? "" : label)).toLowerCase(Locale.ROOT);
-        if (isActionName(hay) || hay.contains("logintoken") || hay.contains("login_token"))
+        boolean wifiPage = wifiReadPage(hay);
+        if (isActionName(hay, wifiPage) || hay.contains("logintoken") || hay.contains("login_token"))
             return null;
         boolean status = hay.contains("internet") || hay.contains("local network")
                 || hay.contains("dsl") || hay.contains("wlan") || hay.contains("client")
@@ -3755,6 +3814,8 @@ final class RealData {
                 || hay.contains("device") || hay.contains("localnet")
                 || hay.contains("eth") || hay.contains("arp")
                 || hay.contains("terminal") || hay.contains("home_")
+                || hay.contains("wifi") || hay.contains("wireless")
+                || hay.contains("guest") || hay.contains("ssid")
                 || hay.contains("أجهزة");
         if (!status && !allowOpaqueVisited) return null;
         String path = value.split("#", 2)[0];
@@ -3769,7 +3830,7 @@ final class RealData {
         if (!(ext.equals("gch") || ext.equals("lua") || ext.equals("html")
                 || ext.equals("htm"))) return null;
         String base = path.substring(path.lastIndexOf('/') + 1);
-        if (isActionName(base.toLowerCase(Locale.ROOT))) return null;
+        if (isActionName(base.toLowerCase(Locale.ROOT), wifiPage)) return null;
         // Preserve only the non-secret parameters this firmware needs to route a status page.
         // The phone export proved dropping them turns real visited pages into 404
         // session_error documents; token/action/unknown parameters still never replay.
@@ -3784,7 +3845,7 @@ final class RealData {
                 String val = eq >= 0 ? pair.substring(eq + 1).trim() : "";
                 String keyLow = key.toLowerCase(Locale.ROOT);
                 if (!seenKeys.add(keyLow)) continue;
-                if (isSecretName(keyLow) || isActionName(keyLow)
+                if (isSecretName(keyLow) || isActionName(keyLow, wifiPage)
                         || keyLow.contains("token") || keyLow.contains("session")
                         || keyLow.contains("cookie") || keyLow.contains("auth")) continue;
                 boolean numericKey = keyLow.equals("pid") || keyLow.equals("id")
@@ -3797,21 +3858,23 @@ final class RealData {
                 if (numericKey && val.matches("[0-9]{1,8}")) {
                     kept.add(keyLow + "=" + val);
                 } else if (pageKey && val.matches("[A-Za-z0-9_\\-]{1,80}\\.(gch|lua|html?)")
-                        && !isActionName(val.toLowerCase(Locale.ROOT))
+                        && !isActionName(val.toLowerCase(Locale.ROOT),
+                                wifiReadPage(val.toLowerCase(Locale.ROOT)))
                         && !val.toLowerCase(Locale.ROOT).contains("logintoken")) {
                     kept.add(keyLow + "=" + val);
                     if (keyLow.equals("nextpage")) nextpage = val;
                 } else if (pageKey) {
                     return null;
                 } else if (wordKey && val.matches("[A-Za-z0-9_\\-]{1,24}")
-                        && !isActionName(val.toLowerCase(Locale.ROOT))) {
+                        && !isActionName(val.toLowerCase(Locale.ROOT), wifiPage)) {
                     kept.add(keyLow + "=" + val);
                 }
                 // Every other parameter is dropped, never replayed.
             }
         }
         String effective = nextpage != null ? nextpage : base;
-        if (isActionName(effective.toLowerCase(Locale.ROOT))
+        if (isActionName(effective.toLowerCase(Locale.ROOT),
+                wifiReadPage(effective.toLowerCase(Locale.ROOT)))
                 || effective.toLowerCase(Locale.ROOT).contains("logintoken")) return null;
         if (!status && !allowOpaqueVisited) return null;
         StringBuilder out = new StringBuilder(path);
@@ -3849,14 +3912,32 @@ final class RealData {
     }
 
     private static boolean isActionName(String low) {
+        return isActionName(low, false);
+    }
+
+    private static boolean isActionName(String low, boolean wifiReadPage) {
         String[] actions = {"logout", "delete", "apply", "reboot", "restart", "remove",
                 "save", "download", "export", "backup", "reset", "upgrade", "firmware",
                 "kick", "disconnect", "block", "enable", "disable", "toggle", "clear",
                 "release", "renew", "add_", "_add", "edit_", "_edit", "set_", "_set",
                 "config", "action=", "flush", "deauth", "factory", "restore", "wps",
                 "ping", "tracert", "diagnose_run"};
-        for (String action : actions) if (low.contains(action)) return true;
+        for (String action : actions) {
+            // WLAN/Guest settings pages carry SSID/guest state in their name
+            // (wlan_config, guest_enable): reading them GET-only is safe, and
+            // action parameters are still dropped/rejected below. Without
+            // this, SSID/guest stayed unavailable with no reachable page.
+            if (wifiReadPage && (action.equals("config") || action.equals("enable")
+                    || action.equals("disable") || action.equals("set_")
+                    || action.equals("_set"))) continue;
+            if (low.contains(action)) return true;
+        }
         return false;
+    }
+
+    private static boolean wifiReadPage(String hay) {
+        return hay.contains("wlan") || hay.contains("wifi") || hay.contains("guest")
+                || hay.contains("wireless") || hay.contains("ssid");
     }
 
     static boolean isDiscoverablePath(String path) {

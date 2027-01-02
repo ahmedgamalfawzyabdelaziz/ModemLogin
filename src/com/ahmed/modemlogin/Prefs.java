@@ -31,8 +31,10 @@ final class Prefs {
         // even found/submitted, so a phone can carry a bogus six-hour pause
         // (trace 2027-01-01: login_page_no_quota, 291 chars, saved data present).
         // Clear that counter once; real submissions count from now on.
-        if (sp.getInt(KEY_WE_ATTEMPT_GEN, 0) < 2) {
-            sp.edit().putInt(KEY_WE_ATTEMPT_GEN, 2)
+        // 4.5.8: attempts could be recorded for a submit whose LandLine type
+        // was never confirmed, pausing auto-login for hours. Clear once.
+        if (sp.getInt(KEY_WE_ATTEMPT_GEN, 0) < 3) {
+            sp.edit().putInt(KEY_WE_ATTEMPT_GEN, 3)
                     .putInt(KEY_WE_ATTEMPTS, 0).putLong(KEY_WE_LAST_ATTEMPT, 0L)
                     .putLong(KEY_WE_LAST_REFRESH, 0L).apply();
         }

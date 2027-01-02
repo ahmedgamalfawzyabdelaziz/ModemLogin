@@ -208,6 +208,13 @@ public class SecurityTest {
                         && main.contains("freshnessLabel")
                         && main.contains("آخر قراءة صحيحة لسه معروضة"),
                 "router auto-refresh is foreground-only, cancellable and keeps last good data");
+        check(main.contains("autoRefreshPending")
+                        && main.contains("resumePendingAutoRefresh()")
+                        && main.contains("markSessionDropped()")
+                        && main.contains("loginWithSaved(p)")
+                        && shell.contains("2f")
+                        && shell.contains("وقت القراءة"),
+                "pause-cancelled discovery resumes, session drop re-logins, time row weighted");
         check(main.contains("guestToggleDecision(false, false)")
                         && main.contains("showGuestToggleDialog")
                         && main.contains("showGuestLimitDialog")

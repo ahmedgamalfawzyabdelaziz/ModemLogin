@@ -373,6 +373,10 @@ public class LegacyTlsProxy {
     /** True once a POST in this session came back as anything other than the login page. */
     public boolean loggedIn() { return loggedInThisRun; }
 
+    /** Discovery proved the session is gone: next attempt must log in again
+     *  instead of trusting a stale loggedIn flag forever (4.5.7 stale live). */
+    public void markSessionDropped() { loggedInThisRun = false; }
+
     /** One bounded login with saved credentials for self-discovery; values never logged. */
     public boolean loginSaved(String user, String pass) {
         if (loggedInThisRun) return true;

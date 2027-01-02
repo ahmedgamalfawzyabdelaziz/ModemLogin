@@ -1300,6 +1300,55 @@ public class RealDataTest {
                     noDev.devicesMissingReason());
         }
 
+        // 4.5.8 same-case: cancelled after home (attempted1 read1) names the
+        // reason for devices AND wifi/guest; guest/wifi links are relevant.
+        {
+            final int[] calls458 = {0};
+            String home458 = "<html><body>"
+                    + "<a href=\"/getpage.lua?pid=1&nextpage=wlan_guest_lua.lua\">Guest</a>"
+                    + "<a href=\"/wifi_ssid_lua.lua\">WiFi</a></body></html>";
+            RealData.Discovery cancelled458 = RealData.discover(new RealData.PageReader() {
+                public LegacyTlsProxy.Page read(String path) {
+                    calls458[0]++;
+                    return page(home458);
+                }
+            }, null, now, 15000L, null, new RealData.CancelFlag() {
+                public boolean cancelled() { return calls458[0] >= 1; }
+            });
+            check("cancelled discovery names devices reason",
+                    "cancelled_between_pages_before_device_pages"
+                            .equals(cancelled458.devicesMissingReason()),
+                    cancelled458.devicesMissingReason());
+            check("cancelled discovery names wifi reason",
+                    "cancelled_between_pages_before_wifi_pages"
+                            .equals(cancelled458.wifiMissingReason())
+                            && cancelled458.traceText().contains("wifiMissingReason="),
+                    cancelled458.wifiMissingReason());
+            check("guest/wifi pages relevant to discovery",
+                    RealData.relevantDiscoveryPage("/wlan_guest_lua.lua")
+                            && RealData.relevantDiscoveryPage("/wifi_ssid_lua.lua")
+                            && RealData.safeStatusPath("/guest_network_lua.lua", "Guest") != null,
+                    "relevant");
+            String guestPage = "<input name='Frm_SSID' value='HomeNet458'>"
+                    + "<input name='GuestSSID' value='GuestNet458'>"
+                    + "<input name='GuestEnable' value='1'>"
+                    + "<input name='GuestBandwidthLimit' value='5 Mbps'>";
+            RealData.Discovery guest458 = RealData.discover(new RealData.PageReader() {
+                public LegacyTlsProxy.Page read(String path) {
+                    if (path.equals("/")) return page(home458);
+                    if (path.contains("guest") || path.contains("wifi")) return page(guestPage);
+                    return new LegacyTlsProxy.Page(404,
+                            "<IF_ERRORSTR>session_error</IF_ERRORSTR>", "HTTP 404", false);
+                }
+            }, null, now);
+            check("guest/ssid read from home-linked wifi page",
+                    guest458.wifi != null && "HomeNet458".equals(guest458.wifi.ssid)
+                            && "GuestNet458".equals(guest458.wifi.guestSsid)
+                            && Boolean.TRUE.equals(guest458.wifi.guestEnabled)
+                            && guest458.wifi.guestSpeedLimit != null,
+                    guest458.wifi == null ? "null" : String.valueOf(guest458.wifi.ssid));
+        }
+
         // Wavy progress geometry: 0/50/100, indeterminate sentinel, wave bounds.
         check("wavy 0/50/100 clamp", WavyProgressMath.clampFraction(0f) == 0f
                 && WavyProgressMath.clampFraction(0.5f) == 0.5f

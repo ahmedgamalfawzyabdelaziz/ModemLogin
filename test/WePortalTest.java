@@ -181,6 +181,12 @@ public class WePortalTest {
         check("autofill selects LandLine service type before submit",
                 script.contains("landline") && script.contains("select type")
                 && script.contains("selected-service"));
+        check("WE fills first, confirms LandLine, never unconfirmed submit",
+                script.indexOf("set(user,") >= 0
+                        && script.indexOf("set(user,") < script.indexOf("var want='landline'")
+                        && script.contains("typeConfirmed")
+                        && script.contains("service-type-unconfirmed")
+                        && !script.contains("requestSubmit"));
         check("js string decode", "a\nb\"c".equals(
                 WePortal.decodeJsString("\"a\\nb\\\"c\"")));
         check("js null decode", WePortal.decodeJsString("null") == null);

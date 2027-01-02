@@ -841,6 +841,7 @@ public final class ShellUi {
         LinearLayout page = pageBody(Page.ROUTER,
                 "مراجعة إعدادات الراوتر وتوصيات للقراءة فقط — لا تغيير تلقائي.");
 
+        if (data.message != null) page.addView(noteCard(data.message), spaced());
         LinearLayout info = card();
         info.addView(cardTitle("الراوتر"), matchWrap());
         info.addView(valueRow("الموديل", "ZTE ZXHN H168N"), matchWrap());
@@ -1265,12 +1266,20 @@ public final class ShellUi {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setMinimumHeight(dp(48));
-        row.addView(text(label, 15, p.textDim, false),
+        // Both sides weighted: a long freshness value measured wrap-content
+        // first and squeezed the label into one vertical letter per line
+        // (4.5.7 screenshot: وقت القراءة broken beside محفوظة منذ 37 دقيقة).
+        TextView labelView = text(label, 15, p.textDim, false);
+        labelView.setSingleLine(false);
+        row.addView(labelView,
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView valueView = text(ltr(value), 15, p.text, true);
         valueView.setTextDirection(View.TEXT_DIRECTION_LTR);
         valueView.setGravity(Gravity.END);
-        row.addView(valueView, wrapWrap());
+        valueView.setSingleLine(false);
+        valueView.setPadding(dp(8), 0, 0, 0);
+        row.addView(valueView,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
         return row;
     }
 
@@ -1326,9 +1335,16 @@ public final class ShellUi {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setMinimumHeight(dp(48));
-        row.addView(text(label, 15, p.textDim, false),
+        TextView labelView = text(label, 15, p.textDim, false);
+        labelView.setSingleLine(false);
+        row.addView(labelView,
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        row.addView(chip(status, bg, fg), wrapWrap());
+        TextView chipView = chip(status, bg, fg);
+        chipView.setSingleLine(false);
+        LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f);
+        chipLp.setMarginStart(dp(8));
+        row.addView(chipView, chipLp);
         return row;
     }
 

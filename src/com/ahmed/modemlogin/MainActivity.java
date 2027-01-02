@@ -155,6 +155,10 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private boolean routerOpen;
     private boolean foreground;
     private static boolean autoRefreshRunning;
+    // A pause-cancelled automatic discovery resumes immediately on return;
+    // a user-pressed cancel does not. Export 4.5.7: cancelled_between_pages
+    // after 1 page, then the 55s guard kept live data stale.
+    private static boolean autoRefreshPending;
     private static long lastRouterRefreshAt;
     private static long lastAutoAttemptAt;
     private final android.os.Handler autoRefreshHandler =
@@ -162,9 +166,14 @@ public class MainActivity extends Activity implements LegacyTlsProxy.Listener {
     private final Runnable autoRefreshTick = new Runnable() {
         public void run() {
             if (!foreground) return;
-            refreshShellData(); // age labels advance even between reads
-            if (canAutoRefreshRouter()) discoverRouterData(true);
-            scheduleAutoRefresh();
+            try {
+                refreshShellData(); // age labels advance even between reads
+                if (canAutoRefreshRouter()) discoverRouterData(true);
+            } catch (Exception ignored) {
+                // A UI exception must not kill the minute chain while foreground.
+            } finally {
+                scheduleAutoRefresh();
+            }
         }
     };
     private View weRoot;
@@ -1492,7 +1501,10 @@ private void confirmClearCache() {
         final String[] cred = store.load();
         new Thread(new Runnable() {
             public void run() {
-                final SettingsAudit.Result r = p == null ? null : SettingsAudit.run(p, cred == null ? null : cred[0]);
+                SettingsAudit.Result rr = null;
+                try { rr = p == null ? null : SettingsAudit.run(p, cred == null ? null : cred[0]); }
+                catch (Exception ignored) { rr = null; }
+                final SettingsAudit.Result r = rr;
                 final MainActivity target = current != null ? current : MainActivity.this;
                 target.runOnUiThread(new Runnable() {
                     public void run() { target.renderAudit(r); }
@@ -2603,11 +2615,13 @@ private void confirmClearCache() {
                     } });
                     return;
                 }
-                String report = p.diagnose(new TlsProbe.Progress() {
+                String report;
+                try { report = p.diagnose(new TlsProbe.Progress() {
                     public void step(final String text) {
                         runOnUiThread(new Runnable() { public void run() { if (generation == diagGeneration) diagText.setText(prefix + text); } });
                     }
-                });
+                }); } catch (Exception e) { report = "diagnostics failed: "
+                        + e.getClass().getSimpleName(); }
                 TlsProbe.Selection sel = p.getSelection();
                 if (sel != null) report = report + "\n" + getString(R.string.diag_selected) + " " + sel.describe();
                 final String out = prefix + "\n" + report;
@@ -2684,7 +2698,9 @@ private void confirmClearCache() {
         return foreground
                 && ((p != null && p.loggedIn()) || (store != null && store.exists()))
                 && !discoveryBusy && !auditBusy && !diagBusy
-                && !routerState.isStarting() && !routerState.isLoading()
+                // A hidden router page still loading must not block shell live
+                // refresh forever; only a visible load/login races discovery.
+                && !(routerOpen && (routerState.isStarting() || routerState.isLoading()))
                 // Never rotate the session under a visible login form: a background saved-login
                 // POST between the page load and the click invalidates its SID/token pair.
                 && !(routerOpen && routerState.isShown() && (p == null || !p.loggedIn()));
@@ -2704,18 +2720,25 @@ private void confirmClearCache() {
         autoRefreshHandler.postDelayed(autoRefreshTick, delay);
     }
 
+    private void resumePendingAutoRefresh() {
+        if (foreground && autoRefreshPending && !discoveryBusy
+                && canAutoRefreshRouter()) discoverRouterData(true);
+    }
+
     private void discoverRouterData(final boolean automatic) {
         if (automatic) {
             long nowMs = System.currentTimeMillis();
             // One automatic attempt a minute at most, success or failure, so a
             // wrong saved password is never hammered on every resume.
-            if (nowMs - lastAutoAttemptAt < 55000L) return; // tick is 60s; 55s avoids a 2-minute slip
+            if (!autoRefreshPending && nowMs - lastAutoAttemptAt < 55000L) return;
             if (!canAutoRefreshRouter()) return;
+            autoRefreshPending = false;
             lastAutoAttemptAt = nowMs;
         }
         if (discoveryBusy) {
             if (automatic) return;
             // The same button cancels: discovery stops between pages, session untouched.
+            autoRefreshPending = false;
             discoveryCancel.set(true);
             if (proxy != null) proxy.cancelDiscovery();
             discoveryMessage = "جارٍ إلغاء الاكتشاف…";
@@ -2732,7 +2755,7 @@ private void confirmClearCache() {
             refreshRouterBar();
             return;
         }
-        if (routerState.isStarting() || routerState.isLoading()) {
+        if (routerOpen && (routerState.isStarting() || routerState.isLoading())) {
             discoveryMessage = "صفحة الراوتر لسه بتحمّل أو بتسجّل الدخول؛ استنى لحظة وجرّب تاني.";
             refreshShellData(); refreshRouterBar(); return;
         }
@@ -2742,16 +2765,24 @@ private void confirmClearCache() {
         discoveryMessage = "جارٍ تسجيل الدخول بالبيانات المحفوظة واستكشاف صفحات الراوتر الآمنة ذاتيًا…";
         refreshShellData(); refreshRouterBar();
         new Thread(new Runnable() { public void run() {
-            LegacyTlsProxy p = ensureProxy();
-            boolean ok = p != null && (p.loggedIn() || loginWithSaved(p));
+            LegacyTlsProxy p = null;
+            boolean ok = false;
+            try {
+                p = ensureProxy();
+                ok = p != null && (p.loggedIn() || loginWithSaved(p));
+            } catch (Exception ignored) { ok = false; }
             final LegacyTlsProxy fp = p;
+            final boolean loginOk = ok;
             runOnUiThread(new Runnable() { public void run() {
                 if (discoveryCancel.get()) {
                     discoveryBusy = false; autoRefreshRunning = false;
                     discoveryMessage = "اتلغى الاكتشاف.";
-                    refreshShellData(); refreshRouterBar(); return;
+                    scheduleAutoRefresh();
+                    refreshShellData(); refreshRouterBar();
+                    resumePendingAutoRefresh();
+                    return;
                 }
-                if (!ok || fp == null) {
+                if (!loginOk || fp == null) {
                     discoveryBusy = false; autoRefreshRunning = false;
                     discoveryMessage = store != null && store.exists()
                             ? "تعذر تسجيل الدخول الذاتي بالبيانات المحفوظة؛ افتح صفحة الراوتر للتحقق منها، وآخر قراءة صحيحة لسه معروضة."
@@ -2824,7 +2855,16 @@ private void confirmClearCache() {
                 + "}catch(e){return '';}})()";
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
             public void run() {
-                if (!done[0]) { done[0] = true; startDiscovery(p, null, null); }
+                if (done[0]) return;
+                done[0] = true;
+                if (discoveryCancel.get()) {
+                    discoveryBusy = false; autoRefreshRunning = false;
+                    discoveryMessage = "اتلغى الاكتشاف.";
+                    scheduleAutoRefresh(); refreshShellData(); refreshRouterBar();
+                    resumePendingAutoRefresh();
+                    return;
+                }
+                startDiscovery(p, null, null);
             }
         }, 3000);
         try {
@@ -2868,8 +2908,10 @@ private void confirmClearCache() {
                         discoveryBusy = false;
                         autoRefreshRunning = false;
                         discoveryMessage = "اتلغى الاكتشاف.";
+                        scheduleAutoRefresh();
                         refreshShellData();
                         refreshRouterBar();
+                        resumePendingAutoRefresh();
                         return;
                     }
                     startDiscovery(p, dom, domPath);
@@ -2878,6 +2920,35 @@ private void confirmClearCache() {
         } catch (Exception e) {
             if (!done[0]) { done[0] = true; startDiscovery(p, null, null); }
         }
+    }
+
+    private RealData.Discovery runDiscoveryOnce(final LegacyTlsProxy p,
+            final String domHtml, final String domPath, final int generation) {
+        return RealData.discover(
+                new RealData.PageReader() {
+                    public LegacyTlsProxy.Page read(String path) {
+                        return p.readPageDiscovery(path);
+                    }
+                }, p.visitedPages(), System.currentTimeMillis(), 15000L,
+                new RealData.DiscoveryProgress() {
+                    public void onPage(final String name, final int done,
+                                       final int queued) {
+                        final MainActivity t = current != null ? current : MainActivity.this;
+                        t.runOnUiThread(new Runnable() {
+                            public void run() {
+                                if (generation != discoveryGeneration || !discoveryBusy)
+                                    return;
+                                discoveryMessage = "بيقرأ " + name + "… ("
+                                        + (done + 1) + " من " + (done + queued)
+                                        + " صفحة كحد أقصى) — دوس إلغاء الاكتشاف لو عايز توقف.";
+                                t.refreshShellData();
+                            }
+                        });
+                    }
+                },
+                new RealData.CancelFlag() {
+                    public boolean cancelled() { return discoveryCancel.get(); }
+                }, domHtml, domPath);
     }
 
     private void startDiscovery(final LegacyTlsProxy p, final String domHtml,
@@ -2889,93 +2960,104 @@ private void confirmClearCache() {
         refreshRouterBar();
         new Thread(new Runnable() {
             public void run() {
-                final long now = System.currentTimeMillis();
-                final RealData.Discovery result = RealData.discover(
-                        new RealData.PageReader() {
-                            public LegacyTlsProxy.Page read(String path) {
-                                return p.readPageDiscovery(path);
-                            }
-                        }, p.visitedPages(), now, 15000L,
-                        new RealData.DiscoveryProgress() {
-                            public void onPage(final String name, final int done,
-                                               final int queued) {
-                                final MainActivity t = current != null ? current : MainActivity.this;
-                                t.runOnUiThread(new Runnable() {
-                                    public void run() {
-                                        if (generation != discoveryGeneration || !discoveryBusy)
-                                            return;
-                                        discoveryMessage = "بيقرأ " + name + "… ("
-                                                + (done + 1) + " من " + (done + queued)
-                                                + " صفحة كحد أقصى) — دوس إلغاء الاكتشاف لو عايز توقف.";
-                                        t.refreshShellData();
-                                    }
-                                });
-                            }
-                        },
-                        new RealData.CancelFlag() {
-                            public boolean cancelled() { return discoveryCancel.get(); }
-                        }, domHtml, domPath);
-                boolean saved = true;
-                if (deletesAtStart != deleteGeneration) {
-                    saved = false;
-                } else {
-                    if (result.dsl != null) saved = snapshots.addDsl(result.dsl, now) && saved;
-                    if (result.devices != null)
-                        saved = snapshots.addDevices(result.devices, now) && saved;
-                    if (result.wifi != null)
-                        saved = snapshots.addWifi(result.wifi, now) && saved;
+                String message;
+                try {
+                    RealData.Discovery result =
+                            runDiscoveryOnce(p, domHtml, domPath, generation);
+                    // Session proved gone mid-read: re-login once with the saved
+                    // credentials and re-read in the same minute, instead of
+                    // trusting a stale loggedIn flag and ageing for 37 minutes.
+                    if (result.sessionDropped && !discoveryCancel.get()) {
+                        p.markSessionDropped();
+                        if (loginWithSaved(p)) {
+                            p.beginDiscovery();
+                            result = runDiscoveryOnce(p, null, null, generation);
+                        }
+                    } else if (result.dsl == null && result.devices == null
+                            && result.wifi == null && result.readPages.isEmpty()
+                            && !result.cancelled) {
+                        p.markSessionDropped();
+                    }
+                    final long now = System.currentTimeMillis();
+                    boolean saved = true;
+                    if (deletesAtStart != deleteGeneration) {
+                        saved = false;
+                    } else {
+                        if (result.dsl != null) saved = snapshots.addDsl(result.dsl, now) && saved;
+                        if (result.devices != null)
+                            saved = snapshots.addDevices(result.devices, now) && saved;
+                        if (result.wifi != null)
+                            saved = snapshots.addWifi(result.wifi, now) && saved;
+                    }
+                    boolean traceSaved = diagnosticsTrace == null
+                            || diagnosticsTrace.save(result.traceText());
+                    boolean readSomething = result.dsl != null || result.devices != null
+                            || result.wifi != null;
+                    if (readSomething && saved) {
+                        long latest = 0;
+                        if (snapshots.latestDsl() != null)
+                            latest = Math.max(latest, snapshots.latestDsl().atMs);
+                        if (snapshots.latestDevices() != null)
+                            latest = Math.max(latest, snapshots.latestDevices().atMs);
+                        if (snapshots.latestWifi() != null)
+                            latest = Math.max(latest, snapshots.latestWifi().atMs);
+                        if (latest > 0) lastRouterRefreshAt = latest;
+                    }
+                    String refreshState = readSomething && saved
+                            ? " " + RealData.freshnessLabel(lastRouterRefreshAt,
+                                    System.currentTimeMillis()) + "."
+                            : " التحديث ما جابش قراءة جديدة؛ آخر قراءة صحيحة لسه معروضة"
+                                    + (lastRouterRefreshAt > 0
+                                            ? " (" + RealData.freshnessLabel(
+                                                    lastRouterRefreshAt,
+                                                    System.currentTimeMillis()) + ")."
+                                            : ".");
+                    message = (saved ? result.message
+                            : result.message + " لكن حفظ اللقطة محليًا فشل.") + refreshState;
+                    if (snapshots.lastDslKeptComplete)
+                        message += " القراءة الجديدة جزئية، فأُبقيت آخر قراءة كاملة "
+                                + "بوقتها بدل تقديم الجزئية كحية.";
+                    if (!"none".equals(result.wifiMissingReason()))
+                        message += " سبب عدم اكتمال الواي فاي/الزائر: "
+                                + result.wifiMissingReason() + ".";
+                    if (!traceSaved) message += " وحفظ سجل التشخيص محليًا فشل.";
+                    AppLog.i("discovery", "wifiSsid=" + (result.wifi != null
+                            && result.wifi.ssid != null)
+                            + " guestKnown=" + (result.wifi != null
+                            && result.wifi.guestEnabled != null)
+                            + " attempted=" + result.trace.size()
+                            + " read=" + result.readPages.size()
+                            + " unread=" + result.unreadPages.size()
+                            + " dsl=" + (result.dsl != null)
+                            + " devices=" + (result.devices == null ? 0 : result.devices.devices.size())
+                            + " sessionDropped=" + result.sessionDropped
+                            + " stop=" + result.stopReason
+                            + " wifiMissing=" + result.wifiMissingReason());
+                } catch (Exception e) {
+                    // A thrown discovery must never leave discoveryBusy set:
+                    // that silently killed every later minute refresh.
+                    message = "الاكتشاف وقف بخطأ داخلي (" + e.getClass().getSimpleName()
+                            + ")؛ آخر قراءة صحيحة لسه معروضة وهيعيد المحاولة تلقائيًا.";
+                    AppLog.w("discovery", "discovery failed: "
+                            + e.getClass().getSimpleName());
                 }
-                boolean traceSaved = diagnosticsTrace == null
-                        || diagnosticsTrace.save(result.traceText());
-                boolean readSomething = result.dsl != null || result.devices != null
-                        || result.wifi != null;
-                if (readSomething && saved) {
-                    long latest = 0;
-                    if (snapshots.latestDsl() != null)
-                        latest = Math.max(latest, snapshots.latestDsl().atMs);
-                    if (snapshots.latestDevices() != null)
-                        latest = Math.max(latest, snapshots.latestDevices().atMs);
-                    if (latest > 0) lastRouterRefreshAt = latest;
-                }
-                String refreshState = readSomething && saved
-                        ? " " + RealData.freshnessLabel(lastRouterRefreshAt,
-                                System.currentTimeMillis()) + "."
-                        : " التحديث ما جابش قراءة جديدة؛ آخر قراءة صحيحة لسه معروضة"
-                                + (lastRouterRefreshAt > 0
-                                        ? " (" + RealData.freshnessLabel(
-                                                lastRouterRefreshAt,
-                                                System.currentTimeMillis()) + ")."
-                                        : ".");
-                String finalMessage = (saved ? result.message
-                        : result.message + " لكن حفظ اللقطة محليًا فشل.") + refreshState;
-                if (!traceSaved) finalMessage += " وحفظ سجل التشخيص محليًا فشل.";
-                final String message = finalMessage;
-                AppLog.i("discovery", "wifiSsid=" + (result.wifi != null
-                        && result.wifi.ssid != null)
-                        + " guestKnown=" + (result.wifi != null
-                        && result.wifi.guestEnabled != null)
-                        + " attempted=" + result.trace.size()
-                        + " read=" + result.readPages.size()
-                        + " unread=" + result.unreadPages.size()
-                        + " dsl=" + (result.dsl != null)
-                        + " devices=" + (result.devices == null ? 0 : result.devices.devices.size())
-                        + " sessionDropped=" + result.sessionDropped
-                        + " stop=" + result.stopReason);
+                final String finalMessage = message;
                 final MainActivity target = current != null ? current : MainActivity.this;
                 target.runOnUiThread(new Runnable() {
                     public void run() {
                         if (generation != discoveryGeneration) return;
                         discoveryBusy = false;
                         autoRefreshRunning = false;
-                        discoveryMessage = message;
+                        discoveryMessage = finalMessage;
                         scheduleAutoRefresh();
                         target.refreshShellData();
                         target.refreshRouterBar();
+                        target.resumePendingAutoRefresh();
                     }
                 });
             }
         }).start();
-        }
+    }
 
     private void exportSnapshots() {
         if (snapshots == null || snapshots.count() == 0) return;
@@ -3442,7 +3524,7 @@ private void confirmClearCache() {
             return;
         }
         if (login) {
-            if (weAutoSubmittedThisLoad && weInspectRetries < 4) {
+            if (weAutoSubmittedThisLoad && weInspectRetries < 8) {
                 weInspectRetries++;
                 if (weStatus != null) weStatus.setText(
                         "بعيد تسجيل الدخول تلقائيًا على WE الرسمي، مستني الصفحة تكمل…");
@@ -3496,10 +3578,16 @@ private void confirmClearCache() {
                             scheduleWeInspect(6000);
                             scheduleWeInspect(11000);
                         } else if ("selected-service".equals(result)) {
-                            // Service Type just chosen (LandLine); let the form enable Login,
-                            // then inspect again and fill/submit. Not an attempt.
+                            // LandLine option clicked; verify it stuck, then fill/submit.
+                            // Bounded: a dropdown that never sticks must not loop.
                             weAutoSubmittedThisLoad = false;
-                            scheduleWeInspect(1500);
+                            if (weInspectRetries < 6) {
+                                weInspectRetries++;
+                                scheduleWeInspect(1500);
+                            } else if (weStatus != null) {
+                                weStatus.setText("اختيار LandLine في نوع الخدمة ما ثبتش؛ "
+                                        + "اختاره بنفسك هنا المرة دي وبعدين دوس دخول.");
+                            }
                         } else {
                             weAutoSubmittedThisLoad = false;
                             if (weInspectRetries < 4) {
@@ -3728,7 +3816,7 @@ private void confirmClearCache() {
         refreshRouterBar();
         // Self-discovery at app open and on return when stale: saved-login +
         // allowlisted GET reads in the background, no manual page visits.
-        if ((lastAutoAttemptAt == 0
+        if ((autoRefreshPending || lastAutoAttemptAt == 0
                 || System.currentTimeMillis() - lastRouterRefreshAt > 60000L)
                 && canAutoRefreshRouter()) discoverRouterData(true);
         // Returning from unknown-sources settings or the installer: refresh the card
@@ -3736,6 +3824,7 @@ private void confirmClearCache() {
         if (updateManager != null) updateManager.noteReturnedFromInstaller();
         if (updateManager != null) updateManager.maybeAutoInstall(this);
         if (updateManager != null && shell != null) shell.setUpdateView(updateManager.view());
+        maybeSilentWeRefresh();
     }
 
     @Override
@@ -3745,6 +3834,11 @@ private void confirmClearCache() {
         try { CookieManager.getInstance().flush(); } catch (Exception ignored) { }
         autoRefreshHandler.removeCallbacks(autoRefreshTick);
         if (autoRefreshRunning && discoveryBusy) {
+            // Pause cancels the in-flight read (foreground-only), but it is
+            // pending work, not a user cancel: resume it immediately on return
+            // instead of letting the 55s guard age live data (4.5.7 export:
+            // cancelled_between_pages after one page).
+            autoRefreshPending = true;
             discoveryCancel.set(true);
             if (proxy != null) proxy.cancelDiscovery();
         }
